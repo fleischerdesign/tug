@@ -29,6 +29,7 @@ import {
   compileMatcherDigest,
   connectHost,
   downloadFile,
+  getRemoteBytes,
   openWorkspaceReadOnly,
   execCommand,
   recoverWorkspace,
@@ -40,6 +41,7 @@ import {
 } from '../protocol/operations.js';
 import type { ExecProgress, SyncProgress, TransferProgress } from '../protocol/operations.js';
 import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
+import { decodeText, lineWindow, REMOTE_READ_DEFAULT_LINES, REMOTE_TEXT_MAX_FILE_BYTES } from '../remote-text.js';
 import { BackgroundJobs } from './background.js';
 import type { PermissionInput, PluginContext, SessionInfo, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
 
@@ -165,6 +167,14 @@ function targetOf(input: Record<string, unknown>): 'workspace' | 'scratch' | und
   if (input.target === 'scratch') return 'scratch';
   if (input.target === 'workspace') return 'workspace';
   return undefined;
+}
+
+function positiveInteger(value: unknown, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new AgentError('INVALID_REQUEST', `${name} must be a positive integer`);
+  }
+  return value;
 }
 
 /** Resolve the explicit target; absent target means the session's project. */
@@ -1489,6 +1499,109 @@ export default {
             digest: result.digest,
             statusLabel: 'Verified',
           }, { host: host.alias, bytes: result.bytes, digest: result.digest });
+        },
+      });
+
+      tools.add({
+        name: 'tug_read',
+        description: 'Read one UTF-8 text file from the session scratch space or a managed replica. target is required: scratch reads the session scratch space, workspace reads a replica (a held claim is WORKSPACE_BUSY). Returns at most 64 Ki characters per call (2000 lines by default); files above 8 MiB are refused with TOO_LARGE and a hint to tug_run head/tail/grep or tug_download. Digest and size describe the whole file.',
+        options: { codemode: false, permission: 'tug.read' },
+        input: schema({
+          host: string,
+          target,
+          path: string,
+          offset: { type: 'number', minimum: 1 },
+          limit: { type: 'number', minimum: 1 },
+          replicaId: { type: 'number', minimum: 0 },
+        }, ['host', 'target', 'path']),
+        output: output({
+          workspace: string,
+          target: string,
+          host: string,
+          path: string,
+          replicaId: { type: ['number', 'null'] },
+          size: { type: 'number' },
+          digest: string,
+          totalLines: { type: 'number' },
+          startLine: { type: 'number' },
+          endLine: { type: 'number' },
+          truncated: boolean,
+          nextOffset: { type: ['number', 'null'] },
+          bom: boolean,
+          lineEnding: string,
+          statusLabel: string,
+          text: string,
+        }, ['workspace', 'target', 'host', 'path', 'replicaId', 'size', 'digest', 'totalLines', 'startLine', 'endLine', 'truncated', 'nextOffset', 'bom', 'lineEnding', 'statusLabel', 'text']),
+        async execute(input, context) {
+          const selected = targetOf(input);
+          if (selected === undefined) {
+            throw new AgentError('INVALID_REQUEST', 'target is required and must be "workspace" or "scratch"');
+          }
+          if (typeof input.path !== 'string') {
+            throw new AgentError('INVALID_REQUEST', 'path is required');
+          }
+          let remotePath: string;
+          try {
+            remotePath = assertRelativePath(input.path);
+          } catch (error) {
+            throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
+          }
+          const offset = positiveInteger(input.offset, 'offset');
+          const limit = positiveInteger(input.limit, 'limit');
+          if (input.replicaId !== undefined
+            && (typeof input.replicaId !== 'number' || !Number.isInteger(input.replicaId) || input.replicaId < 0)) {
+            throw new AgentError('INVALID_REQUEST', 'replicaId must be a non-negative integer');
+          }
+          const replicaId = typeof input.replicaId === 'number' ? input.replicaId : undefined;
+          const config = await workspaceOfTarget(ctx, context, selected);
+          const host = hostOf(config, input, 'transfer');
+          const endpoint = endpointIdentity(host.transport);
+          await assertPermission(ctx, context, 'tug.read', [
+            `${host.alias}@${endpoint}:${host.root}:${remotePath}:replica:${replicaId ?? 'auto'}`,
+          ], {
+            workspace: workspaceLabel(config),
+            target: selected,
+            host: host.alias,
+            path: remotePath,
+            replicaId: replicaId ?? null,
+          });
+          const result = await withClient(host, context, async (client) => {
+            const fetched = await getRemoteBytes(client, {
+              workspaceId: config.name,
+              root: host.root,
+              path: remotePath,
+              unmanaged: selected === 'scratch',
+              ...(replicaId === undefined ? {} : { replicaId }),
+              maxBytes: REMOTE_TEXT_MAX_FILE_BYTES,
+              ...(context?.signal === undefined ? {} : { signal: context.signal }),
+            });
+            const decoded = decodeText(fetched.bytes);
+            const window = lineWindow(decoded.text, offset ?? 1, limit ?? REMOTE_READ_DEFAULT_LINES);
+            return { fetched, decoded, window };
+          });
+          return jsonResult({
+            workspace: workspaceLabel(config),
+            target: selected,
+            host: host.alias,
+            path: remotePath,
+            replicaId: result.fetched.replicaId ?? null,
+            size: result.fetched.size,
+            digest: result.fetched.digest,
+            totalLines: result.window.totalLines,
+            startLine: result.window.startLine,
+            endLine: result.window.endLine,
+            truncated: result.window.truncated,
+            nextOffset: result.window.nextOffset,
+            bom: result.decoded.bom,
+            lineEnding: result.decoded.lineEnding,
+            statusLabel: result.window.truncated ? 'Partial' : 'Read',
+            text: result.window.text,
+          }, {
+            host: host.alias,
+            target: selected,
+            bytes: result.fetched.size,
+            digest: result.fetched.digest,
+          });
         },
       });
 

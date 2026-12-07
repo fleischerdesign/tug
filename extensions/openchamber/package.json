@@ -215,6 +215,43 @@
           }
         },
         {
+          "match": "tug_read",
+          "name": "Tug read",
+          "icon": "file-text",
+          "title": "Tug read \u00b7 {input.host}",
+          "subtitle": "{output.path} \u00b7 lines {output.startLine}-{output.endLine} of {output.totalLines}",
+          "output": "card",
+          "card": {
+            "label": "{output.path}",
+            "title": "{output.statusLabel}",
+            "status": {
+              "value": "{output.statusLabel}",
+              "tones": {
+                "Read": "success",
+                "Partial": "warning"
+              }
+            },
+            "fields": [
+              {
+                "label": "Target",
+                "value": "{output.target}"
+              },
+              {
+                "label": "Size",
+                "value": "{output.size} bytes"
+              },
+              {
+                "label": "Line ending",
+                "value": "{output.lineEnding}"
+              },
+              {
+                "label": "SHA-256",
+                "value": "{output.digest}"
+              }
+            ]
+          }
+        },
+        {
           "match": "tug_job_status",
           "name": "Tug job",
           "icon": "time",

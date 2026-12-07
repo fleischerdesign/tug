@@ -29,6 +29,7 @@ describe('OpenChamber extension package', () => {
       'tug_job_cancel',
       'tug_job_status',
       'tug_jobs',
+      'tug_read',
       'tug_recover',
       'tug_run',
       'tug_status',
@@ -53,7 +54,7 @@ describe('OpenChamber extension package', () => {
       session: { get: async () => ({ location: { directory: process.cwd() } }), synthetic: async () => ({}) },
     });
     try {
-      assert.equal(tools.length, 13);
+      assert.equal(tools.length, 14);
       assert.equal(tools.some((tool) => tool.name === 'tug_exec'), false);
       assert.ok(tools.every((tool) => tool.output));
     } finally {

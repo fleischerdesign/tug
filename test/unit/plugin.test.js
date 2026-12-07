@@ -119,7 +119,7 @@ describe('plugin scan cache adapter policy', () => {
 });
 
 describe('OpenCode plugin surface', () => {
-  test('registers the thirteen V2 tools with input and output schemas', async () => {
+  test('registers the fourteen V2 tools with input and output schemas', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
@@ -131,6 +131,7 @@ describe('OpenCode plugin surface', () => {
         'tug_job_cancel',
         'tug_job_status',
         'tug_jobs',
+        'tug_read',
         'tug_recover',
         'tug_run',
         'tug_status',
@@ -480,6 +481,29 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(permissions[0].resources, [target]);
       assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/tug/plugin-tests:out.txt->${target}:replica:auto`]);
       assert.equal(permissions[1].metadata.replicaId, null);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_read requires target and asks tug.read with the replica-qualified resource', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      await assert.rejects(
+        tool(tools, 'tug_read').execute({ host: 'node', path: 'a.txt' }, context),
+        (error) => error.code === 'INVALID_REQUEST' && /target is required/.test(error.message),
+      );
+      assert.equal(permissions.length, 0);
+      await assert.rejects(tool(tools, 'tug_read').execute({
+        host: 'node',
+        target: 'scratch',
+        path: 'a.txt',
+      }, context));
+      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.read']);
+      const root = `~/.cache/tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}`;
+      assert.deepEqual(permissions[0].resources, [`node@test@127.0.0.1:1:${root}:a.txt:replica:auto`]);
+      assert.equal(permissions[0].metadata.target, 'scratch');
+      assert.equal(permissions[0].metadata.replicaId, null);
     } finally {
       await cleanup();
     }
