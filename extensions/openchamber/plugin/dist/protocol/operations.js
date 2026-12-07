@@ -1199,6 +1199,30 @@ async function sha256Fd(fd) {
     }
     return `sha256:${hash.digest('hex')}`;
 }
+/**
+ * Open the target workspace, start a `transfer.put`, stream the bytes and end the stream.
+ * The send callback owns the bytes and receives the stream id; its result is `stream.end`'s reply.
+ */
+export async function putStream(client, target, size, digest, send, signal) {
+    throwIfAborted(signal);
+    requireCapability(client, 'transfer');
+    // An upload is a write: scratch has no sync lifecycle and no managed state.
+    if (target.unmanaged) {
+        await openWorkspaceUnmanaged(client, target.workspaceId, target.root, signal);
+    }
+    else {
+        await openWorkspace(client, target.workspaceId, target.root, false, signal);
+    }
+    const put = (await client.request('transfer.put', {
+        workspaceId: target.workspaceId,
+        path: target.path,
+        size,
+        digest,
+        overwrite: target.overwrite,
+    }));
+    throwIfAborted(signal);
+    return send(put.streamId);
+}
 export async function uploadFile(client, options) {
     throwIfAborted(options.signal);
     requireCapability(client, 'transfer');
@@ -1227,22 +1251,16 @@ export async function uploadFile(client, options) {
         const digest = await sha256Fd(fd);
         throwIfAborted(options.signal);
         await report(options.onProgress, { phase: 'opening', bytes: 0 });
-        // An upload is a write: scratch has no sync lifecycle and no managed state.
-        if (options.unmanaged === true) {
-            await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
-        }
-        else {
-            await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
-        }
-        const put = (await client.request('transfer.put', {
+        await putStream(client, {
             workspaceId: options.workspaceId,
+            root: options.root,
             path: options.path,
-            size: metadata.size,
-            digest,
+            unmanaged: options.unmanaged === true,
             overwrite: options.overwrite === true,
-        }));
-        await report(options.onProgress, { phase: 'uploading', bytes: 0, digest });
-        await client.uploadFd(put.streamId, fd, options.signal);
+        }, metadata.size, digest, async (streamId) => {
+            await report(options.onProgress, { phase: 'uploading', bytes: 0, digest });
+            return client.uploadFd(streamId, fd, options.signal);
+        }, options.signal);
         const after = fs.fstatSync(fd);
         if (after.size !== metadata.size || after.mtimeMs !== metadata.mtimeMs) {
             throw new AgentError('BLOB_CORRUPT', `local file ${source} changed during upload`);
@@ -1287,6 +1305,38 @@ export async function resolveReadReplica(client, workspaceId, root, replicaId, s
         .map((replica) => replica.replicaId)
         .join(', ')})`, false, { replicas: summaries });
 }
+/**
+ * Open one file for reading and return the agent's stream. A managed read resolves the replica
+ * first (a held claim is `WORKSPACE_BUSY`); a scratch read keeps the download-friendly open that
+ * does not refuse a full node.
+ */
+export async function openRemoteFile(client, options) {
+    throwIfAborted(options.signal);
+    requireCapability(client, 'transfer');
+    let replicaId;
+    if (options.unmanaged) {
+        // A full node must still be able to deliver results; keep the warning, skip the refusal.
+        await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal, undefined, {
+            refuseLowSpace: false,
+        });
+    }
+    else {
+        // Never gate a pool read on replica 0 being READY: a stale c0 may sit beside a healthy c1.
+        replicaId = await resolveReadReplica(client, options.workspaceId, options.root, options.replicaId, options.signal);
+    }
+    const opened = (await client.request('transfer.get', {
+        workspaceId: options.workspaceId,
+        path: options.path,
+        ...(replicaId === undefined ? {} : { replicaId }),
+    }));
+    throwIfAborted(options.signal);
+    return {
+        streamId: opened.streamId,
+        size: opened.size,
+        digest: opened.digest,
+        ...(replicaId === undefined ? {} : { replicaId }),
+    };
+}
 export async function downloadFile(client, options) {
     throwIfAborted(options.signal);
     requireCapability(client, 'transfer');
@@ -1308,30 +1358,22 @@ export async function downloadFile(client, options) {
     if (fs.existsSync(target) && options.overwrite !== true) {
         throw new AgentError('DEST_EXISTS', `${target} exists; pass overwrite`);
     }
-    const unmanaged = options.unmanaged === true;
-    let replicaId;
-    if (!unmanaged) {
-        // Never gate a pool read on replica 0 being READY: a stale c0 may sit beside a healthy c1.
-        replicaId = await resolveReadReplica(client, options.workspaceId, options.root, options.replicaId, options.signal);
-    }
     if (options.expectedParentDev !== undefined
         && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {
         throw new AgentError('PATH_UNSAFE', `download parent changed after permission check: ${parentPath}`);
     }
-    if (unmanaged) {
-        // A full node must still be able to deliver results; keep the warning, skip the refusal.
-        await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal, undefined, {
-            refuseLowSpace: false,
-        });
-    }
     const parent = path.dirname(target);
     const temporary = path.join(parent, `.tug-download-${process.pid}-${crypto.randomBytes(8).toString('hex')}`);
     await report(options.onProgress, { phase: 'opening', bytes: 0 });
-    const opened = (await client.request('transfer.get', {
+    const opened = await openRemoteFile(client, {
         workspaceId: options.workspaceId,
+        root: options.root,
         path: options.path,
-        ...(replicaId === undefined ? {} : { replicaId }),
-    }));
+        unmanaged: options.unmanaged === true,
+        ...(options.replicaId === undefined ? {} : { replicaId: options.replicaId }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    const replicaId = opened.replicaId;
     throwIfAborted(options.signal);
     await report(options.onProgress, { phase: 'downloading', bytes: 0, digest: opened.digest });
     const currentParent = fs.lstatSync(parent);
