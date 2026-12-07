@@ -5,4 +5,4 @@
  * keeps working when it is installed without the package root. The release
  * test compares it with package.json and the extension manifest.
  */
-export const TUG_VERSION = '0.17.0';
+export const TUG_VERSION = '0.17.1';
