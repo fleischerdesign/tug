@@ -59,7 +59,7 @@ describe('friendly errors', () => {
   });
 
   test('explains DEST_EXISTS from the agent and from the controller pre-check', () => {
-    const expected = 'remote-text-check/note.txt already exists and was not overwritten. Use tug_edit to change it (or a tool with an overwrite option).';
+    const expected = 'remote-text-check/note.txt already exists and was not overwritten. Remove it first, or use an overwrite option where the tool offers one.';
     assert.equal(
       friendlyErrorMessage(new AgentError('DEST_EXISTS', 'remote-text-check/note.txt')),
       expected,
@@ -70,6 +70,7 @@ describe('friendly errors', () => {
       'the controller message must not be repeated into a double "exists"',
     );
     assert.doesNotMatch(expected, /pass overwrite/);
+    assert.doesNotMatch(expected, /tug_edit/, 'the advice must fit upload, download and fetch alike');
   });
 });
 

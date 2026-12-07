@@ -269,8 +269,11 @@ export async function openWorkspaceUnmanaged(
       ...(idleMs === undefined ? {} : { idleMs }),
     })) as WorkspaceInfo;
   } catch (error) {
+    // A pre-0.16 entry can be an unmanaged `scratch.json` (WORKSPACE_ROOT_CONFLICT) or older
+    // managed state (WORKSPACE_MANAGED); both name the root the agent registered. An old managed
+    // scratch entry converts to unmanaged once the retry opens it at that root.
     if (!(error instanceof AgentError)
-      || error.code !== 'WORKSPACE_ROOT_CONFLICT'
+      || (error.code !== 'WORKSPACE_ROOT_CONFLICT' && error.code !== 'WORKSPACE_MANAGED')
       || !error.message.includes('is registered at')) {
       throw error;
     }

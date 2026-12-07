@@ -57,6 +57,10 @@ describe('pre-0.16 scratch root adoption', () => {
     'WORKSPACE_ROOT_CONFLICT',
     `scratch workspace ${workspaceId} is registered at ${oldRoot} not ${newRoot}`,
   );
+  const managedConflict = (oldRoot, newRoot) => new AgentError(
+    'WORKSPACE_MANAGED',
+    `scratch workspace ${workspaceId} is registered at ${oldRoot} not ${newRoot}`,
+  );
 
   function scripted(handler) {
     const calls = [];
@@ -96,6 +100,46 @@ describe('pre-0.16 scratch root adoption', () => {
     assert.equal(calls.filter(([method]) => method === 'workspace.list').length, 1);
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /pre-0\.16 scratch root/);
+  });
+
+  test('adopts the registered root of an old managed scratch entry and retries', async () => {
+    resetScratchRootWarningsForTest();
+    const { client, calls } = scripted((method, params) => {
+      if (method === 'workspace.open') {
+        if (params.root === configured) throw managedConflict(registered, configured);
+        return opened(params.root);
+      }
+      if (method === 'workspace.list') return { workspaces: [{ workspaceId, root: registered, kind: 'managed' }] };
+      throw new Error(`unexpected ${method}`);
+    });
+    const { result, warnings } = await warnOnce(
+      () => openWorkspaceUnmanaged(client, workspaceId, configured),
+    );
+    assert.equal(result.root, registered);
+    const opens = calls.filter(([method]) => method === 'workspace.open');
+    assert.deepEqual(opens.map(([, params]) => params.root), [configured, registered]);
+    assert.deepEqual(opens.map(([, params]) => params.unmanaged), [true, true]);
+    assert.equal(calls.filter(([method]) => method === 'workspace.list').length, 1);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /pre-0\.16 scratch root/);
+  });
+
+  test('a non-scratch managed workspace keeps the original error and calls no list', async () => {
+    const managedId = 'project';
+    const { client, calls } = scripted((method) => {
+      if (method === 'workspace.open') {
+        throw new AgentError(
+          'WORKSPACE_MANAGED',
+          `workspace ${managedId} is already managed; refusing to make it unmanaged`,
+        );
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+    await assert.rejects(
+      openWorkspaceUnmanaged(client, managedId, configured),
+      (error) => error.code === 'WORKSPACE_MANAGED' && /is already managed/.test(error.message),
+    );
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.open']);
   });
 
   test('warns once per workspace id across repeated opens', async () => {

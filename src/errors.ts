@@ -155,7 +155,7 @@ export function friendlyErrorMessage(error: unknown): string {
       }
       case 'DEST_EXISTS': {
         const path = error.message.trim().replace(/ exists; pass overwrite$/, '') || 'The target file';
-        return `${path} already exists and was not overwritten. Use tug_edit to change it (or a tool with an overwrite option).`;
+        return `${path} already exists and was not overwritten. Remove it first, or use an overwrite option where the tool offers one.`;
       }
       default:
         return error.message;
