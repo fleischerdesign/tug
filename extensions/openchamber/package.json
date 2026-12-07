@@ -1,6 +1,6 @@
 {
   "name": "@fleischerdesign/tug-extension",
-  "version": "0.16.7",
+  "version": "0.17.0",
   "private": true,
   "type": "module",
   "openchamber": {
@@ -206,6 +206,120 @@
               {
                 "label": "Size",
                 "value": "{output.bytes} bytes"
+              },
+              {
+                "label": "SHA-256",
+                "value": "{output.digest}"
+              }
+            ]
+          }
+        },
+        {
+          "match": "tug_read",
+          "name": "Tug read",
+          "icon": "file-text",
+          "title": "Tug read \u00b7 {input.host}",
+          "subtitle": "{output.path} \u00b7 lines {output.startLine}-{output.endLine} of {output.totalLines}",
+          "output": "card",
+          "card": {
+            "label": "{output.path}",
+            "title": "{output.statusLabel}",
+            "status": {
+              "value": "{output.statusLabel}",
+              "tones": {
+                "Read": "success",
+                "Partial": "warning"
+              }
+            },
+            "fields": [
+              {
+                "label": "Target",
+                "value": "{output.target}"
+              },
+              {
+                "label": "Size",
+                "value": "{output.size} bytes"
+              },
+              {
+                "label": "Line ending",
+                "value": "{output.lineEnding}"
+              },
+              {
+                "label": "SHA-256",
+                "value": "{output.digest}"
+              }
+            ]
+          }
+        },
+        {
+          "match": "tug_write",
+          "name": "Tug write",
+          "icon": "file-plus",
+          "title": "Tug write \u00b7 {input.host}",
+          "subtitle": "{output.path} \u00b7 {output.bytes} bytes",
+          "output": "card",
+          "card": {
+            "label": "{output.path}",
+            "title": "{output.statusLabel}",
+            "status": {
+              "value": "{output.statusLabel}",
+              "tones": {
+                "Written": "success",
+                "Overwritten": "warning"
+              }
+            },
+            "fields": [
+              {
+                "label": "Target",
+                "value": "{output.target}"
+              },
+              {
+                "label": "Lines",
+                "value": "{output.lines}"
+              },
+              {
+                "label": "Size",
+                "value": "{output.bytes} bytes"
+              },
+              {
+                "label": "SHA-256",
+                "value": "{output.digest}"
+              }
+            ]
+          }
+        },
+        {
+          "match": "tug_edit",
+          "name": "Tug edit",
+          "icon": "file-edit",
+          "title": "Tug edit \u00b7 {input.host}",
+          "subtitle": "{output.path} \u00b7 line {output.startLine}",
+          "output": "card",
+          "card": {
+            "label": "{output.path}",
+            "title": "{output.statusLabel}",
+            "status": {
+              "value": "{output.statusLabel}",
+              "tones": {
+                "Edited": "success"
+              }
+            },
+            "fields": [
+              {
+                "label": "Target",
+                "value": "{output.target}"
+              },
+              {
+                "label": "Lines",
+                "value": "{output.startLine}-{output.endLine} of {output.totalLines}"
+              },
+              {
+                "label": "Size",
+                "value": "{output.bytes} bytes"
+              },
+              {
+                "label": "Previous SHA-256",
+                "value": "{output.previousDigest}"
               },
               {
                 "label": "SHA-256",

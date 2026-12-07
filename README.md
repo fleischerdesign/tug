@@ -47,7 +47,7 @@ SSH stdio or tug-iroh  ───────────────────
    `cargo install --path agent`, and put it on the SSH user's `PATH`. `ssh` and `git` are required
    there. For an iroh host, install `tug-connector` and enable the NixOS module instead; see
    [docs/connector.md](docs/connector.md).
-4. Open the Tug panel, add the host and project, and use the thirteen tools from any OpenCode session.
+4. Open the Tug panel, add the host and project, and use the sixteen tools from any OpenCode session.
    Normal work uses `tug_run`: it scans the local checkout once, synchronizes the workspace when it
    changed, then executes one command there.
 
@@ -124,8 +124,20 @@ replicas are evicted opportunistically at claim time, not by a background timer;
 eviction rechecks identity and never takes a recreated empty tree. Foreground `never` on an adopted
 workspace verifies without a store; an unpublished filtered manifest is `SYNC_REQUIRED`. The
 agent-facing tools are `tug_init`, `tug_run`, `tug_sync`, `tug_fetch`,
-`tug_upload`, `tug_download`, `tug_hosts`, `tug_status`, `tug_jobs`, `tug_job_status`,
-`tug_job_cancel`, `tug_recover` and `tug_gc`.
+`tug_upload`, `tug_download`, `tug_read`, `tug_write`, `tug_edit`, `tug_hosts`, `tug_status`,
+`tug_jobs`, `tug_job_status`, `tug_job_cancel`, `tug_recover` and `tug_gc`.
+
+The remote text tools work in a per-session scratch space without a project and never write a
+managed replica: `sync` remains the managed tree's only writer. `tug_read` accepts
+`target: "workspace"|"scratch"` and returns at most 64 Ki characters per call, 2000 lines by
+default; a file above 8 MiB is `TOO_LARGE` and points at `tug_run` with head/tail/grep or at
+`tug_download`. `tug_write` and `tug_edit` are scratch-only and publish at mode 0600 (an edited
+0755 script becomes 0600); write previews are 2048 characters and edit previews are 1024
+characters per side, with the edit snippet capped at 2 KiB; the snippet contains the changed text
+and marks elisions with `…`. An edit replaces exactly one occurrence, never creates a file, and
+accepts an optional `expectedDigest`; the published target is always either the previous or the new
+content, never partial, and an abort before the commit request leaves it unchanged. It is not a
+compare-and-swap (a foreign writer between the read and the publish wins).
 
 ### Nix (optional)
 
@@ -163,7 +175,7 @@ until `tug init` or `tug_init`; it never silently borrows another project. A leg
 is never required.
 
 Without OpenChamber, install the npm package and add `@fleischerdesign/tug/plugin` to OpenCode's plugin
-list. That path provides the thirteen tools and the CLI, but not the OpenChamber panel or status section.
+list. That path provides the sixteen tools and the CLI, but not the OpenChamber panel or status section.
 
 `tug_run` accepts `background: true`. The tool returns a `jobId`, the agent can end its turn, and
 the plugin resumes the same session through OpenCode's official `session.synthetic` API when the job
@@ -206,15 +218,17 @@ for 90 seconds and no job is active. If a crash is followed by a downgrade to 0.
 it itself.
 
 Permissions follow OpenCode rules. The policy-driven tool actions are `tug.init`, `tug.sync`,
-`tug.own`, `tug.run`, `tug.recover`, `tug.job.cancel`, `tug.gc`, `tug.processes`, `tug.upload` and
-`tug.download`; `shell`, `read`, `edit` and `external_directory` remain the standard host
-permissions. `tug_init` asks `tug.init` before writing the project file; an existing file asks for
-nothing. `tug_run` evaluates the combined sync-and-run descriptor under `tug.run` and the exact
-command under `shell`. Fetch evaluates `edit` and `external_directory`; sync apply asks
-`tug.sync`, and an ownership grant additionally asks `tug.own` with the plan's matcher digest,
-foreign digest, count and sample paths. A strict user can allow `tug.sync` but deny `tug.own`.
-`tug_status` with `processes: true` asks `tug.processes`. Status, planning and recovery inspection
-are read-only.
+`tug.own`, `tug.run`, `tug.read`, `tug.write`, `tug.recover`, `tug.job.cancel`, `tug.gc`,
+`tug.processes`, `tug.upload` and `tug.download`; `shell`, `read`, `edit` and `external_directory`
+remain the standard host permissions. `tug_init` asks `tug.init` before writing the project file;
+an existing file asks for nothing. `tug_run` evaluates the combined sync-and-run descriptor under
+`tug.run` and the exact command under `shell`. Fetch evaluates `edit` and `external_directory`;
+sync apply asks `tug.sync`, and an ownership grant additionally asks `tug.own` with the plan's
+matcher digest, foreign digest, count and sample paths. A strict user can allow `tug.sync` but deny
+`tug.own`. `tug_read` asks `tug.read` with the endpoint, root, path and replica; `tug_write` and
+`tug_edit` ask `tug.write` with the endpoint, root and path, and an edit adds the old and new
+previews, byte counts and expected digest. Both writes are scratch-only. `tug_status` with
+`processes: true` asks `tug.processes`. Status, planning and recovery inspection are read-only.
 
 0.16.3 removes the model-facing `tug_exec` tool. A session that still calls it receives OpenCode's
 unknown-tool error; use `tug_run` with `sync: "never"` for the same no-sync execution. The CLI keeps
@@ -231,7 +245,8 @@ there is no per-run switch in the UI.
 
 ## Guarantees
 
-- One writer: canonical → replica; conflicts cannot occur.
+- One writer for the managed tree: canonical → replica; conflicts cannot occur. `tug_write` and
+  `tug_edit` write only scratch, at mode 0600.
 - A command runs only at the generation the caller expected (`GENERATION_MISMATCH` otherwise).
 - Excluded paths are never deleted or repaired; unmanaged files are never touched.
 - An unreachable node fails; there is no local fallback.

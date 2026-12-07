@@ -93,6 +93,36 @@ export function friendlyErrorMessage(error) {
                 return 'The operation was cancelled.';
             case 'RESOURCE_EXHAUSTED':
                 return 'The remote agent ran out of resources. Retry when it has capacity.';
+            case 'TOO_LARGE': {
+                const size = typeof error.details.size === 'number' ? error.details.size : undefined;
+                const max = typeof error.details.max === 'number' ? error.details.max : undefined;
+                const detail = size !== undefined && max !== undefined ? ` (${size} bytes > ${max} bytes)` : '';
+                return `The file is too large for a model-facing text operation${detail}. Use tug_run with head/tail/grep, or tug_download for the whole file.`;
+            }
+            case 'NOT_TEXT':
+                return 'The file is not UTF-8 text (it contains NUL bytes or invalid UTF-8). Use tug_download or tug_run.';
+            case 'NO_MATCH': {
+                const candidates = Array.isArray(error.details.candidates)
+                    ? error.details.candidates.filter((value) => typeof value === 'number')
+                    : [];
+                const hint = candidates.length > 0
+                    ? ` The first line of oldString appears near line ${candidates.join(', ')}; read the file again and copy the exact text.`
+                    : ' Read the file again and copy the exact text.';
+                return `oldString was not found in the file.${hint}`;
+            }
+            case 'AMBIGUOUS_MATCH': {
+                const count = typeof error.details.count === 'number' ? error.details.count : 'several';
+                const lines = Array.isArray(error.details.lines)
+                    ? error.details.lines.filter((value) => typeof value === 'number')
+                    : [];
+                const where = lines.length > 0 ? ` (lines ${lines.join(', ')})` : '';
+                return `oldString occurs ${count} times${where}; include more surrounding text so exactly one occurrence matches.`;
+            }
+            case 'CONTENT_CHANGED': {
+                const expected = typeof error.details.expected === 'string' ? error.details.expected : 'unknown';
+                const actual = typeof error.details.actual === 'string' ? error.details.actual : 'unknown';
+                return `The file changed since it was read (expected ${expected}, got ${actual}). Read it again and retry; nothing was written.`;
+            }
             default:
                 return error.message;
         }

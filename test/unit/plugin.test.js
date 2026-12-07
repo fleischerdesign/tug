@@ -119,11 +119,12 @@ describe('plugin scan cache adapter policy', () => {
 });
 
 describe('OpenCode plugin surface', () => {
-  test('registers the thirteen V2 tools with input and output schemas', async () => {
+  test('registers the sixteen V2 tools with input and output schemas', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
         'tug_download',
+        'tug_edit',
         'tug_fetch',
         'tug_gc',
         'tug_hosts',
@@ -131,11 +132,13 @@ describe('OpenCode plugin surface', () => {
         'tug_job_cancel',
         'tug_job_status',
         'tug_jobs',
+        'tug_read',
         'tug_recover',
         'tug_run',
         'tug_status',
         'tug_sync',
         'tug_upload',
+        'tug_write',
       ]);
       for (const entry of tools) {
         assert.equal(entry.input.type, 'object');
@@ -480,6 +483,146 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(permissions[0].resources, [target]);
       assert.deepEqual(permissions[1].resources, [`node@test@127.0.0.1:1:~/.cache/tug/plugin-tests:out.txt->${target}:replica:auto`]);
       assert.equal(permissions[1].metadata.replicaId, null);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_read requires target and asks tug.read with the replica-qualified resource', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      const readTool = tool(tools, 'tug_read');
+      assert.match(readTool.description, /cut mid-line/);
+      assert.match(readTool.description, /nextOffset: null/);
+      await assert.rejects(
+        readTool.execute({ host: 'node', path: 'a.txt' }, context),
+        (error) => error.code === 'INVALID_REQUEST' && /target is required/.test(error.message),
+      );
+      assert.equal(permissions.length, 0);
+      await assert.rejects(readTool.execute({
+        host: 'node',
+        target: 'scratch',
+        path: 'a.txt',
+      }, context));
+      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.read']);
+      const root = `~/.cache/tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}`;
+      assert.deepEqual(permissions[0].resources, [`node@test@127.0.0.1:1:${root}:a.txt:replica:auto`]);
+      assert.equal(permissions[0].metadata.target, 'scratch');
+      assert.equal(permissions[0].metadata.replicaId, null);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_write asks tug.write with bytes, digest, lines and a capped preview', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      const content = 'hello\nworld\n';
+      await assert.rejects(tool(tools, 'tug_write').execute({
+        host: 'node',
+        path: 'notes.txt',
+        content,
+      }, context));
+      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.write']);
+      const root = `~/.cache/tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}`;
+      assert.deepEqual(permissions[0].resources, [`node@test@127.0.0.1:1:${root}:notes.txt`]);
+      assert.equal(permissions[0].metadata.target, 'scratch');
+      assert.equal(permissions[0].metadata.bytes, 12);
+      assert.equal(permissions[0].metadata.lines, 2);
+      assert.equal(permissions[0].metadata.digest, `sha256:${crypto.createHash('sha256').update(content).digest('hex')}`);
+      assert.equal(permissions[0].metadata.overwrite, false);
+      assert.equal(permissions[0].metadata.preview, content);
+      assert.equal(permissions[0].metadata.previewTruncated, false);
+
+      const long = 'a'.repeat(3000);
+      await assert.rejects(tool(tools, 'tug_write').execute({
+        host: 'node',
+        path: 'long.txt',
+        content: long,
+      }, context));
+      assert.equal(permissions[1].metadata.preview.length, 2048);
+      assert.equal(permissions[1].metadata.previewTruncated, true);
+      assert.equal(permissions[1].metadata.lines, 1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_write refuses over-cap or unrepresentable content before asking', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      await assert.rejects(
+        tool(tools, 'tug_write').execute({
+          host: 'node',
+          path: 'big.txt',
+          content: 'a'.repeat(8 * 1024 * 1024 + 1),
+        }, context),
+        (error) => error.code === 'TOO_LARGE',
+      );
+      await assert.rejects(
+        tool(tools, 'tug_write').execute({ host: 'node', path: 'nul.txt', content: 'a\0b' }, context),
+        (error) => error.code === 'INVALID_REQUEST' && /NUL/.test(error.message),
+      );
+      await assert.rejects(
+        tool(tools, 'tug_write').execute({
+          host: 'node',
+          path: 'surrogate.txt',
+          content: 'a\uD800b',
+        }, context),
+        (error) => error.code === 'INVALID_REQUEST' && /surrogate/.test(error.message),
+      );
+      assert.equal(permissions.length, 0);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_edit reuses tug.write and describes the edit', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      await assert.rejects(tool(tools, 'tug_edit').execute({
+        host: 'node',
+        path: 'notes.txt',
+        oldString: 'old\n',
+        newString: 'new\n',
+      }, context));
+      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.write']);
+      const root = `~/.cache/tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}`;
+      assert.deepEqual(permissions[0].resources, [`node@test@127.0.0.1:1:${root}:notes.txt`]);
+      assert.equal(permissions[0].metadata.operation, 'edit');
+      assert.equal(permissions[0].metadata.target, 'scratch');
+      assert.equal(permissions[0].metadata.oldPreview, 'old\n');
+      assert.equal(permissions[0].metadata.newPreview, 'new\n');
+      assert.equal(permissions[0].metadata.oldBytes, 4);
+      assert.equal(permissions[0].metadata.newBytes, 4);
+      assert.equal(permissions[0].metadata.expectedDigest, null);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_edit validates before asking for permission', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      // node points at 127.0.0.1:1; reaching withClient would fail with a transport error.
+      // INVALID_REQUEST here and permissions.length === 0 prove validation stopped before both
+      // the permission prompt and any client method.
+      const cases = [
+        { input: { host: 'node', path: 'a.txt', oldString: '', newString: 'x' }, pattern: /must not be empty/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'x', newString: 'x' }, pattern: /must differ/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'x', newString: 'y', expectedDigest: 'nope' }, pattern: /expectedDigest/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'a\0b', newString: 'x' }, pattern: /NUL/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'x', newString: 'a\0b' }, pattern: /NUL/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'a\uD800b', newString: 'x' }, pattern: /surrogate/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'x', newString: 'a\uD800b' }, pattern: /surrogate/ },
+      ];
+      for (const { input, pattern } of cases) {
+        await assert.rejects(
+          tool(tools, 'tug_edit').execute(input, context),
+          (error) => error.code === 'INVALID_REQUEST' && pattern.test(error.message),
+        );
+      }
+      assert.equal(permissions.length, 0);
     } finally {
       await cleanup();
     }

@@ -1,7 +1,8 @@
 # ADR-0004: Tools, one core, no daemon in the plugin
 
-**Status:** accepted; amended by ADR-0006 (protocol-first surface) and ADR-0013 (`tug_init` and
-`tug.own`). The v1 tool set is listed below.
+**Status:** accepted; amended by ADR-0006 (protocol-first surface), ADR-0013 (`tug_init` and
+`tug.own`) and ADR-0015 (scratch-only remote text tools). `tug_exec` was removed in 0.16.3. The v1
+tool set is listed below.
 
 ## Context
 
@@ -17,19 +18,19 @@ Ship an **OpenCode plugin** that registers the Tug tools, backed by the same cor
 | `tug_status` | the agent must be able to see replicas, revisions and drift before deciding |
 | `tug_init` | create the local project file from the existing host registry; never writes the repository or registry |
 | `tug_sync` | plan first, apply second — never an unconditional mirror; an ownership grant also asks `tug.own` |
-| `tug_exec` | low-level remote execution, with timeout and exit code |
 | `tug_run` | the normal path: synchronize when needed, then execute |
 | `tug_hosts` | machine aliases, tags and operations |
 | `tug_jobs`, `tug_job_status`, `tug_job_cancel` | background jobs and their bounded lifecycle |
 | `tug_fetch` | results, explicitly named |
 | `tug_upload`, `tug_download` | single-file scratch and replica transfers |
+| `tug_read`, `tug_write`, `tug_edit` | model-facing text in scratch or a replica; writes are scratch-only |
 | `tug_recover` | resolve an interrupted transaction |
 | `tug_gc` | bounded store garbage collection |
 
-`tug_own` is a permission action, not a separately callable model tool. The fourteen registered
-tools are `tug_status`, `tug_init`, `tug_sync`, `tug_exec`, `tug_run`, `tug_hosts`, `tug_jobs`,
-`tug_job_status`, `tug_job_cancel`, `tug_fetch`, `tug_upload`, `tug_download`, `tug_recover` and
-`tug_gc`.
+`tug_own` is a permission action, not a separately callable model tool. The sixteen registered
+tools are `tug_status`, `tug_init`, `tug_sync`, `tug_run`, `tug_hosts`, `tug_jobs`,
+`tug_job_status`, `tug_job_cancel`, `tug_fetch`, `tug_upload`, `tug_download`, `tug_read`,
+`tug_write`, `tug_edit`, `tug_recover` and `tug_gc`.
 
 Rules:
 
@@ -39,8 +40,11 @@ Rules:
 - `tug_sync` defaults to `plan`, not `apply`. A destructive default is a design error.
 - `tug_init` is the only tool that writes local project configuration. It writes only
   `$XDG_CONFIG_HOME/tug/workspaces/<projectId>.json`, never the repository or `hosts.json`.
-- `tug_exec` and `tug_run` cap the text they return to the model and point at the spill file; the
-  full log always exists on disk.
+- `tug_run` caps the text it returns to the model and points at the spill file; the full log always
+  exists on disk.
+- `tug_read` returns at most 64 Ki characters per call (2000 lines by default) and refuses a file
+  above 8 MiB before collecting it. `tug_write` and `tug_edit` publish only into scratch at mode
+  0600; the managed tree keeps `sync` as its only writer.
 - No daemon, no background watcher, no panel. The plugin does nothing until a tool is called.
 
 ### Session workspace (amended)

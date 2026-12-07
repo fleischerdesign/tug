@@ -13,12 +13,15 @@ import { createFileScanCacheStore } from '../protocol/scan-cache.js';
 import { emptyScanStats } from '../protocol/workspace.js';
 import { commandLabelOf, exitLabelOf, stateLabelOf } from '../labels.js';
 import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
+import { MODEL_TEXT_MAX_CHARS } from '../remote-text.js';
 import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../protocol/errors.js';
 import { PhaseTimings } from '../timing.js';
-import { transferSourceIdentity, transferTargetIdentity, compileMatcherDigest, connectHost, downloadFile, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
+import { transferSourceIdentity, transferTargetIdentity, compileMatcherDigest, connectHost, downloadFile, getRemoteBytes, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, putRemoteBytes, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
 import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
+import { countTextLines, decodeText, encodeText, applyEdit, assertEditableText, editSnippet, EDIT_PREVIEW_CHARS, lineWindow, PERMISSION_PREVIEW_CHARS, REMOTE_READ_DEFAULT_LINES, REMOTE_TEXT_MAX_FILE_BYTES, } from '../remote-text.js';
+import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
@@ -33,7 +36,7 @@ function output(properties, required = []) {
 function jsonResult(value, metadata) {
     return { content: JSON.stringify(value), output: value, metadata };
 }
-function truncated(value, max = 64 * 1024) {
+function truncated(value, max = MODEL_TEXT_MAX_CHARS) {
     return value.length <= max ? value : `${value.slice(0, max)}\n…[truncated]`;
 }
 function shellQuote(value) {
@@ -128,6 +131,14 @@ function targetOf(input) {
         return 'workspace';
     return undefined;
 }
+function positiveInteger(value, name) {
+    if (value === undefined)
+        return undefined;
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+        throw new AgentError('INVALID_REQUEST', `${name} must be a positive integer`);
+    }
+    return value;
+}
 /** Resolve the explicit target; absent target means the session's project. */
 async function workspaceOfTarget(ctx, context, target) {
     if (target === 'scratch') {
@@ -204,8 +215,9 @@ function progressReporter(context) {
         await context?.progress?.(update);
     };
 }
-async function withClient(host, context, run, options = {}) {
-    const client = await connectHost(host, connectionOptionsFor(host.transport, agentPath()));
+async function withClientBase(host, context, run, options = {}) {
+    const connect = options.connect ?? connectHost;
+    const client = await connect(host, connectionOptionsFor(host.transport, agentPath()));
     if (context?.signal?.aborted) {
         client.close();
         throw new AgentError('CANCELLED', 'operation cancelled');
@@ -389,9 +401,11 @@ export function storedJobOutput(record) {
 }
 export default {
     id: 'tug',
-    async setup(ctx) {
+    async setup(ctx, options = {}) {
         migrateControllerState();
         const scanOptions = scanCacheOptionsFor();
+        const connect = options.connect ?? connectHost;
+        const withClient = (host, context, run, clientOptions = {}) => withClientBase(host, context, run, { ...clientOptions, connect });
         const registry = new BackgroundJobs(ctx, agentPath());
         await registry.recoverInterrupted();
         registry.watchSessionDeletion();
@@ -1233,7 +1247,7 @@ export default {
                         });
                     }
                     const progress = progressReporter(context);
-                    const result = await withClient(host, context, (client) => uploadFile(client, {
+                    const result = await withRemotePathLock(remotePathKey(host, remotePath), () => withClient(host, context, (client) => uploadFile(client, {
                         workspaceId: config.name,
                         root: host.root,
                         path: remotePath,
@@ -1244,7 +1258,7 @@ export default {
                         overwrite: input.overwrite === true,
                         signal: context?.signal,
                         onProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
-                    }));
+                    })));
                     return jsonResult({
                         workspace: workspaceLabel(config),
                         target: 'scratch',
@@ -1357,6 +1371,330 @@ export default {
                         digest: result.digest,
                         statusLabel: 'Verified',
                     }, { host: host.alias, bytes: result.bytes, digest: result.digest });
+                },
+            });
+            tools.add({
+                name: 'tug_read',
+                description: 'Read one UTF-8 text file from the session scratch space or a managed replica. target is required: scratch reads the session scratch space, workspace reads a replica (a held claim is WORKSPACE_BUSY). Returns at most 64 Ki characters per call (2000 lines by default); files above 8 MiB are refused with TOO_LARGE and a hint to tug_run head/tail/grep or tug_download. A single line longer than the character cap is cut mid-line and reported truncated with no continuation (nextOffset: null); use tug_run with line-breaking tools such as fold, cut or grep for such files. Digest and size describe the whole file.',
+                options: { codemode: false, permission: 'tug.read' },
+                input: schema({
+                    host: string,
+                    target,
+                    path: string,
+                    offset: { type: 'number', minimum: 1 },
+                    limit: { type: 'number', minimum: 1 },
+                    replicaId: { type: 'number', minimum: 0 },
+                }, ['host', 'target', 'path']),
+                output: output({
+                    workspace: string,
+                    target: string,
+                    host: string,
+                    path: string,
+                    replicaId: { type: ['number', 'null'] },
+                    size: { type: 'number' },
+                    digest: string,
+                    totalLines: { type: 'number' },
+                    startLine: { type: 'number' },
+                    endLine: { type: 'number' },
+                    truncated: boolean,
+                    nextOffset: { type: ['number', 'null'] },
+                    bom: boolean,
+                    lineEnding: string,
+                    statusLabel: string,
+                    text: string,
+                }, ['workspace', 'target', 'host', 'path', 'replicaId', 'size', 'digest', 'totalLines', 'startLine', 'endLine', 'truncated', 'nextOffset', 'bom', 'lineEnding', 'statusLabel', 'text']),
+                async execute(input, context) {
+                    const selected = targetOf(input);
+                    if (selected === undefined) {
+                        throw new AgentError('INVALID_REQUEST', 'target is required and must be "workspace" or "scratch"');
+                    }
+                    if (typeof input.path !== 'string') {
+                        throw new AgentError('INVALID_REQUEST', 'path is required');
+                    }
+                    let remotePath;
+                    try {
+                        remotePath = assertRelativePath(input.path);
+                    }
+                    catch (error) {
+                        throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
+                    }
+                    const offset = positiveInteger(input.offset, 'offset');
+                    const limit = positiveInteger(input.limit, 'limit');
+                    if (input.replicaId !== undefined
+                        && (typeof input.replicaId !== 'number' || !Number.isInteger(input.replicaId) || input.replicaId < 0)) {
+                        throw new AgentError('INVALID_REQUEST', 'replicaId must be a non-negative integer');
+                    }
+                    const replicaId = typeof input.replicaId === 'number' ? input.replicaId : undefined;
+                    const config = await workspaceOfTarget(ctx, context, selected);
+                    const host = hostOf(config, input, 'transfer');
+                    const endpoint = endpointIdentity(host.transport);
+                    await assertPermission(ctx, context, 'tug.read', [
+                        `${host.alias}@${endpoint}:${host.root}:${remotePath}:replica:${replicaId ?? 'auto'}`,
+                    ], {
+                        workspace: workspaceLabel(config),
+                        target: selected,
+                        host: host.alias,
+                        path: remotePath,
+                        replicaId: replicaId ?? null,
+                    });
+                    const result = await withClient(host, context, async (client) => {
+                        const fetched = await getRemoteBytes(client, {
+                            workspaceId: config.name,
+                            root: host.root,
+                            path: remotePath,
+                            unmanaged: selected === 'scratch',
+                            ...(replicaId === undefined ? {} : { replicaId }),
+                            maxBytes: REMOTE_TEXT_MAX_FILE_BYTES,
+                            ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                        });
+                        const decoded = decodeText(fetched.bytes);
+                        const window = lineWindow(decoded.text, offset ?? 1, limit ?? REMOTE_READ_DEFAULT_LINES);
+                        return { fetched, decoded, window };
+                    });
+                    return jsonResult({
+                        workspace: workspaceLabel(config),
+                        target: selected,
+                        host: host.alias,
+                        path: remotePath,
+                        replicaId: result.fetched.replicaId ?? null,
+                        size: result.fetched.size,
+                        digest: result.fetched.digest,
+                        totalLines: result.window.totalLines,
+                        startLine: result.window.startLine,
+                        endLine: result.window.endLine,
+                        truncated: result.window.truncated,
+                        nextOffset: result.window.nextOffset,
+                        bom: result.decoded.bom,
+                        lineEnding: result.decoded.lineEnding,
+                        statusLabel: result.window.truncated ? 'Partial' : 'Read',
+                        text: result.window.text,
+                    }, {
+                        host: host.alias,
+                        target: selected,
+                        bytes: result.fetched.size,
+                        digest: result.fetched.digest,
+                    });
+                },
+            });
+            tools.add({
+                name: 'tug_write',
+                description: 'Write one UTF-8 text file into the session scratch space on a host. Scratch only: the managed tree is written only by sync. The publish is atomic (temporary file at mode 0600, fsync, rename or no-clobber hard link); overwrite=false refuses an existing path with DEST_EXISTS. The parent directory must already exist; create it with tug_run target="scratch" argv ["mkdir","-p",...]. Content is capped at 8 MiB and must be valid UTF-8 without NUL.',
+                options: { codemode: false, permission: 'tug.write' },
+                input: schema({
+                    host: string,
+                    path: string,
+                    content: string,
+                    overwrite: boolean,
+                }, ['host', 'path', 'content']),
+                output: output({
+                    workspace: string,
+                    target: string,
+                    host: string,
+                    path: string,
+                    bytes: { type: 'number' },
+                    digest: string,
+                    lines: { type: 'number' },
+                    overwrite: boolean,
+                    statusLabel: string,
+                }, ['workspace', 'target', 'host', 'path', 'bytes', 'digest', 'lines', 'overwrite', 'statusLabel']),
+                async execute(input, context) {
+                    if (typeof input.path !== 'string') {
+                        throw new AgentError('INVALID_REQUEST', 'path is required');
+                    }
+                    if (typeof input.content !== 'string') {
+                        throw new AgentError('INVALID_REQUEST', 'content is required');
+                    }
+                    const content = input.content;
+                    if (input.overwrite !== undefined && typeof input.overwrite !== 'boolean') {
+                        throw new AgentError('INVALID_REQUEST', 'overwrite must be a boolean');
+                    }
+                    let remotePath;
+                    try {
+                        remotePath = assertRelativePath(input.path);
+                    }
+                    catch (error) {
+                        throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
+                    }
+                    // Validate representability before the permission prompt; encodeText owns the same rule.
+                    assertEditableText(content);
+                    const bytes = encodeText(content);
+                    const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+                    const lines = countTextLines(content);
+                    const overwrite = input.overwrite === true;
+                    const config = await workspaceOfTarget(ctx, context, 'scratch');
+                    const host = hostOf(config, input, 'transfer');
+                    const endpoint = endpointIdentity(host.transport);
+                    const preview = content.slice(0, PERMISSION_PREVIEW_CHARS);
+                    await assertPermission(ctx, context, 'tug.write', [
+                        `${host.alias}@${endpoint}:${host.root}:${remotePath}`,
+                    ], {
+                        workspace: workspaceLabel(config),
+                        target: 'scratch',
+                        host: host.alias,
+                        path: remotePath,
+                        bytes: bytes.length,
+                        digest,
+                        lines,
+                        overwrite,
+                        preview,
+                        previewTruncated: content.length > PERMISSION_PREVIEW_CHARS,
+                    });
+                    const result = await withRemotePathLock(remotePathKey(host, remotePath), () => withClient(host, context, (client) => putRemoteBytes(client, {
+                        workspaceId: config.name,
+                        root: host.root,
+                        path: remotePath,
+                        bytes,
+                        overwrite,
+                        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                    })));
+                    return jsonResult({
+                        workspace: workspaceLabel(config),
+                        target: 'scratch',
+                        host: host.alias,
+                        path: remotePath,
+                        bytes: result.bytes,
+                        digest: result.digest,
+                        lines,
+                        overwrite,
+                        statusLabel: overwrite ? 'Overwritten' : 'Written',
+                    }, {
+                        host: host.alias,
+                        target: 'scratch',
+                        path: remotePath,
+                        bytes: result.bytes,
+                        digest: result.digest,
+                    });
+                },
+            });
+            tools.add({
+                name: 'tug_edit',
+                description: 'Edit one UTF-8 text file in the session scratch space by replacing exactly one occurrence of oldString with newString. Scratch only; never creates a file (NOT_FOUND). The content basis is the digest-verified bytes returned by the agent\'s transfer.get plus one replacement. The published target is always either the previous or the new content, never partial; an abort before the commit request leaves it unchanged; after the commit request the agent may still publish. The file is published at mode 0600, so an edited 0755 script becomes 0600. Tug serializes its own writes to one path in this process, but this is not a compare-and-swap: a foreign process writing between the read and the publish wins (last writer wins). Pass expectedDigest from a prior read/edit/write to refuse a changed file before writing; without it the edit applies to the current bytes. No fuzzy or whitespace matching, and no replaceAll in this version.',
+                options: { codemode: false, permission: 'tug.write' },
+                input: schema({
+                    host: string,
+                    path: string,
+                    oldString: string,
+                    newString: string,
+                    expectedDigest: string,
+                }, ['host', 'path', 'oldString', 'newString']),
+                output: output({
+                    workspace: string,
+                    target: string,
+                    host: string,
+                    path: string,
+                    bytes: { type: 'number' },
+                    digest: string,
+                    previousDigest: string,
+                    replacements: { type: 'number' },
+                    startLine: { type: 'number' },
+                    endLine: { type: 'number' },
+                    totalLines: { type: 'number' },
+                    lineEndingAdapted: boolean,
+                    snippet: string,
+                    statusLabel: string,
+                }, ['workspace', 'target', 'host', 'path', 'bytes', 'digest', 'previousDigest', 'replacements', 'startLine', 'endLine', 'totalLines', 'lineEndingAdapted', 'snippet', 'statusLabel']),
+                async execute(input, context) {
+                    if (typeof input.path !== 'string') {
+                        throw new AgentError('INVALID_REQUEST', 'path is required');
+                    }
+                    if (typeof input.oldString !== 'string' || typeof input.newString !== 'string') {
+                        throw new AgentError('INVALID_REQUEST', 'oldString and newString are required');
+                    }
+                    const oldString = input.oldString;
+                    const newString = input.newString;
+                    if (oldString.length === 0) {
+                        throw new AgentError('INVALID_REQUEST', 'oldString must not be empty');
+                    }
+                    if (oldString === newString) {
+                        throw new AgentError('INVALID_REQUEST', 'oldString and newString must differ');
+                    }
+                    // Validate representability before the permission prompt; encodeText owns the same rule.
+                    assertEditableText(oldString);
+                    assertEditableText(newString);
+                    if (input.expectedDigest !== undefined
+                        && (typeof input.expectedDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(input.expectedDigest))) {
+                        throw new AgentError('INVALID_REQUEST', 'expectedDigest must be a sha256:<hex> digest');
+                    }
+                    let remotePath;
+                    try {
+                        remotePath = assertRelativePath(input.path);
+                    }
+                    catch (error) {
+                        throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
+                    }
+                    const expectedDigest = typeof input.expectedDigest === 'string' ? input.expectedDigest : undefined;
+                    const config = await workspaceOfTarget(ctx, context, 'scratch');
+                    const host = hostOf(config, input, 'transfer');
+                    const endpoint = endpointIdentity(host.transport);
+                    await assertPermission(ctx, context, 'tug.write', [
+                        `${host.alias}@${endpoint}:${host.root}:${remotePath}`,
+                    ], {
+                        workspace: workspaceLabel(config),
+                        operation: 'edit',
+                        target: 'scratch',
+                        host: host.alias,
+                        endpoint,
+                        path: remotePath,
+                        oldPreview: oldString.slice(0, EDIT_PREVIEW_CHARS),
+                        newPreview: newString.slice(0, EDIT_PREVIEW_CHARS),
+                        oldBytes: Buffer.byteLength(oldString),
+                        newBytes: Buffer.byteLength(newString),
+                        expectedDigest: expectedDigest ?? null,
+                    });
+                    const result = await withRemotePathLock(remotePathKey(host, remotePath), () => withClient(host, context, async (client) => {
+                        const fetched = await getRemoteBytes(client, {
+                            workspaceId: config.name,
+                            root: host.root,
+                            path: remotePath,
+                            unmanaged: true,
+                            maxBytes: REMOTE_TEXT_MAX_FILE_BYTES,
+                            ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                        });
+                        if (expectedDigest !== undefined && fetched.digest !== expectedDigest) {
+                            throw new AgentError('CONTENT_CHANGED', 'the file changed since it was read', false, {
+                                expected: expectedDigest,
+                                actual: fetched.digest,
+                            });
+                        }
+                        const decoded = decodeText(fetched.bytes);
+                        const applied = applyEdit({ ...decoded, size: fetched.size, digest: fetched.digest }, oldString, newString);
+                        const bytes = encodeText(applied.text);
+                        const put = await putRemoteBytes(client, {
+                            workspaceId: config.name,
+                            root: host.root,
+                            path: remotePath,
+                            bytes,
+                            overwrite: true,
+                            ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                        });
+                        return { fetched, applied, put, bytes };
+                    }));
+                    return jsonResult({
+                        workspace: workspaceLabel(config),
+                        target: 'scratch',
+                        host: host.alias,
+                        path: remotePath,
+                        bytes: result.put.bytes,
+                        digest: result.put.digest,
+                        previousDigest: result.fetched.digest,
+                        replacements: 1,
+                        startLine: result.applied.startLine,
+                        endLine: result.applied.endLine,
+                        totalLines: result.applied.totalLines,
+                        lineEndingAdapted: result.applied.lineEndingAdapted,
+                        snippet: editSnippet(result.applied.text, result.applied.startLine, result.applied.endLine, {
+                            changedStart: result.applied.changedStart,
+                            changedEnd: result.applied.changedEnd,
+                        }),
+                        statusLabel: 'Edited',
+                    }, {
+                        host: host.alias,
+                        target: 'scratch',
+                        path: remotePath,
+                        bytes: result.put.bytes,
+                        digest: result.put.digest,
+                        previousDigest: result.fetched.digest,
+                    });
                 },
             });
             tools.add({

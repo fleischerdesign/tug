@@ -1883,6 +1883,104 @@ async function sha256Fd(fd: number): Promise<string> {
   return `sha256:${hash.digest('hex')}`;
 }
 
+/** Where a streamed upload is published. Scratch is an unmanaged root. */
+export interface PutStreamTarget {
+  readonly workspaceId: string;
+  readonly root: string;
+  readonly path: string;
+  readonly unmanaged: boolean;
+  readonly overwrite: boolean;
+}
+
+/**
+ * Open the target workspace, start a `transfer.put`, stream the bytes and end the stream.
+ * The send callback owns the bytes and receives the stream id; its result is `stream.end`'s reply.
+ */
+export async function putStream(
+  client: AgentClient,
+  target: PutStreamTarget,
+  size: number,
+  digest: string,
+  send: (streamId: number) => Promise<unknown>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  throwIfAborted(signal);
+  requireCapability(client, 'transfer');
+  // An upload is a write: scratch has no sync lifecycle and no managed state.
+  if (target.unmanaged) {
+    await openWorkspaceUnmanaged(client, target.workspaceId, target.root, signal);
+  } else {
+    await openWorkspace(client, target.workspaceId, target.root, false, signal);
+  }
+  let streamId: number;
+  try {
+    const put = (await client.request('transfer.put', {
+      workspaceId: target.workspaceId,
+      path: target.path,
+      size,
+      digest,
+      overwrite: target.overwrite,
+    })) as { streamId: number };
+    streamId = put.streamId;
+  } catch (error) {
+    if (error instanceof AgentError
+      && error.code === 'PATH_UNSAFE'
+      && /is not accessible below the root/.test(error.message)
+      && /os error 2\b/.test(error.message)) {
+      throw new AgentError(
+        'PATH_UNSAFE',
+        `${error.message} (the parent directory must already exist; create it with tug_run argv ["mkdir","-p",...])`,
+        error.retryable,
+        error.details,
+      );
+    }
+    throw error;
+  }
+  throwIfAborted(signal);
+  return send(streamId);
+}
+
+export interface PutRemoteBytesOptions {
+  readonly workspaceId: string;
+  readonly root: string;
+  readonly path: string;
+  readonly bytes: Buffer;
+  readonly overwrite?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface PutRemoteBytesResult {
+  readonly bytes: number;
+  readonly digest: string;
+  readonly path: string;
+}
+
+/**
+ * Publish bytes into scratch. Scratch only: the type has no `unmanaged` switch, so a managed tree
+ * can never be written here; `sync` stays its only writer. The agent's transfer publish is atomic
+ * (temporary file at mode 0600, fsync, rename or no-clobber hard link).
+ */
+export async function putRemoteBytes(
+  client: AgentClient,
+  options: PutRemoteBytesOptions,
+): Promise<PutRemoteBytesResult> {
+  throwIfAborted(options.signal);
+  const digest = `sha256:${crypto.createHash('sha256').update(options.bytes).digest('hex')}`;
+  const reply = await putStream(client, {
+    workspaceId: options.workspaceId,
+    root: options.root,
+    path: options.path,
+    unmanaged: true,
+    overwrite: options.overwrite === true,
+  }, options.bytes.length, digest, (streamId) => client.upload(streamId, options.bytes), options.signal);
+  const result = (reply ?? {}) as { digest?: unknown; size?: unknown; path?: unknown };
+  return {
+    bytes: typeof result.size === 'number' ? result.size : options.bytes.length,
+    digest: typeof result.digest === 'string' ? result.digest : digest,
+    path: typeof result.path === 'string' ? result.path : options.path,
+  };
+}
+
 export async function uploadFile(client: AgentClient, options: UploadOptions): Promise<TransferResult> {
   throwIfAborted(options.signal);
   requireCapability(client, 'transfer');
@@ -1909,21 +2007,16 @@ export async function uploadFile(client: AgentClient, options: UploadOptions): P
     const digest = await sha256Fd(fd);
     throwIfAborted(options.signal);
     await report(options.onProgress, { phase: 'opening', bytes: 0 });
-    // An upload is a write: scratch has no sync lifecycle and no managed state.
-    if (options.unmanaged === true) {
-      await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
-    } else {
-      await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
-    }
-    const put = (await client.request('transfer.put', {
+    await putStream(client, {
       workspaceId: options.workspaceId,
+      root: options.root,
       path: options.path,
-      size: metadata.size,
-      digest,
+      unmanaged: options.unmanaged === true,
       overwrite: options.overwrite === true,
-    })) as { streamId: number };
-    await report(options.onProgress, { phase: 'uploading', bytes: 0, digest });
-    await client.uploadFd(put.streamId, fd, options.signal);
+    }, metadata.size, digest, async (streamId) => {
+      await report(options.onProgress, { phase: 'uploading', bytes: 0, digest });
+      return client.uploadFd(streamId, fd, options.signal);
+    }, options.signal);
     const after = fs.fstatSync(fd);
     if (after.size !== metadata.size || after.mtimeMs !== metadata.mtimeMs) {
       throw new AgentError('BLOB_CORRUPT', `local file ${source} changed during upload`);
@@ -1978,6 +2071,138 @@ export async function resolveReadReplica(
   );
 }
 
+export interface OpenRemoteFileOptions {
+  readonly workspaceId: string;
+  readonly root: string;
+  readonly path: string;
+  readonly unmanaged: boolean;
+  readonly replicaId?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface RemoteFileStream {
+  readonly streamId: number;
+  readonly size: number;
+  readonly digest: string;
+  readonly replicaId?: number;
+}
+
+/**
+ * Open one file for reading and return the agent's stream. A managed read resolves the replica
+ * first (a held claim is `WORKSPACE_BUSY`); a scratch read keeps the download-friendly open that
+ * does not refuse a full node.
+ */
+export async function openRemoteFile(
+  client: AgentClient,
+  options: OpenRemoteFileOptions,
+): Promise<RemoteFileStream> {
+  throwIfAborted(options.signal);
+  requireCapability(client, 'transfer');
+  let replicaId: number | undefined;
+  if (options.unmanaged) {
+    // A full node must still be able to deliver results; keep the warning, skip the refusal.
+    await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal, undefined, {
+      refuseLowSpace: false,
+    });
+  } else {
+    // Never gate a pool read on replica 0 being READY: a stale c0 may sit beside a healthy c1.
+    replicaId = await resolveReadReplica(
+      client,
+      options.workspaceId,
+      options.root,
+      options.replicaId,
+      options.signal,
+    );
+  }
+  let opened: { streamId: number; size: number; digest: string };
+  try {
+    opened = (await client.request('transfer.get', {
+      workspaceId: options.workspaceId,
+      path: options.path,
+      ...(replicaId === undefined ? {} : { replicaId }),
+    })) as { streamId: number; size: number; digest: string };
+  } catch (error) {
+    // `transfer.get` uses safe_join(..., false): a missing leaf is PATH_UNSAFE with this message.
+    // Map only ENOENT/ENOTDIR to NOT_FOUND; a permission error or a symlink stays PATH_UNSAFE.
+    if (error instanceof AgentError
+      && error.code === 'PATH_UNSAFE'
+      && /is not accessible below the root/.test(error.message)
+      && /os error (2|20)\b/.test(error.message)) {
+      throw new AgentError('NOT_FOUND', `remote file ${options.path} does not exist`, false, {
+        path: options.path,
+      });
+    }
+    throw error;
+  }
+  throwIfAborted(options.signal);
+  return {
+    streamId: opened.streamId,
+    size: opened.size,
+    digest: opened.digest,
+    ...(replicaId === undefined ? {} : { replicaId }),
+  };
+}
+
+export interface GetRemoteBytesOptions {
+  readonly workspaceId: string;
+  readonly root: string;
+  readonly path: string;
+  readonly unmanaged: boolean;
+  readonly replicaId?: number;
+  readonly maxBytes: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface GetRemoteBytesResult {
+  readonly bytes: Buffer;
+  readonly size: number;
+  readonly digest: string;
+  readonly replicaId?: number;
+}
+
+/**
+ * Read one file into memory. The size from the `transfer.get` reply is checked before any data is
+ * collected, so an over-cap file costs no model text and no buffer. Collected bytes are re-hashed
+ * against the digest the agent reported.
+ */
+export async function getRemoteBytes(
+  client: AgentClient,
+  options: GetRemoteBytesOptions,
+): Promise<GetRemoteBytesResult> {
+  throwIfAborted(options.signal);
+  if (!Number.isInteger(options.maxBytes) || options.maxBytes < 0) {
+    throw new AgentError('INVALID_REQUEST', 'maxBytes must be a non-negative integer');
+  }
+  const opened = await openRemoteFile(client, options);
+  if (opened.size > options.maxBytes) {
+    throw new AgentError(
+      'TOO_LARGE',
+      `the file is ${opened.size} bytes; the limit is ${options.maxBytes} bytes`,
+      false,
+      { size: opened.size, max: options.maxBytes },
+    );
+  }
+  const bytes = await client.collect(opened.streamId, {
+    initialCredit: 8 * 1024 * 1024,
+    timeoutMs: 1_800_000,
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  throwIfAborted(options.signal);
+  const digest = `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+  if (bytes.length !== opened.size || digest !== opened.digest) {
+    throw new AgentError('BLOB_CORRUPT', `read verification failed for ${options.path}`, false, {
+      expected: opened.digest,
+      actual: digest,
+    });
+  }
+  return {
+    bytes,
+    size: opened.size,
+    digest: opened.digest,
+    ...(opened.replicaId === undefined ? {} : { replicaId: opened.replicaId }),
+  };
+}
+
 export async function downloadFile(client: AgentClient, options: DownloadOptions): Promise<TransferResult> {
   throwIfAborted(options.signal);
   requireCapability(client, 'transfer');
@@ -1998,27 +2223,9 @@ export async function downloadFile(client: AgentClient, options: DownloadOptions
   if (fs.existsSync(target) && options.overwrite !== true) {
     throw new AgentError('DEST_EXISTS', `${target} exists; pass overwrite`);
   }
-  const unmanaged = options.unmanaged === true;
-  let replicaId: number | undefined;
-  if (!unmanaged) {
-    // Never gate a pool read on replica 0 being READY: a stale c0 may sit beside a healthy c1.
-    replicaId = await resolveReadReplica(
-      client,
-      options.workspaceId,
-      options.root,
-      options.replicaId,
-      options.signal,
-    );
-  }
   if (options.expectedParentDev !== undefined
     && (parentIdentity.dev !== options.expectedParentDev || parentIdentity.ino !== options.expectedParentIno)) {
     throw new AgentError('PATH_UNSAFE', `download parent changed after permission check: ${parentPath}`);
-  }
-  if (unmanaged) {
-    // A full node must still be able to deliver results; keep the warning, skip the refusal.
-    await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal, undefined, {
-      refuseLowSpace: false,
-    });
   }
   const parent = path.dirname(target);
   const temporary = path.join(
@@ -2026,11 +2233,15 @@ export async function downloadFile(client: AgentClient, options: DownloadOptions
     `.tug-download-${process.pid}-${crypto.randomBytes(8).toString('hex')}`,
   );
   await report(options.onProgress, { phase: 'opening', bytes: 0 });
-  const opened = (await client.request('transfer.get', {
+  const opened = await openRemoteFile(client, {
     workspaceId: options.workspaceId,
+    root: options.root,
     path: options.path,
-    ...(replicaId === undefined ? {} : { replicaId }),
-  })) as { streamId: number; size: number; digest: string };
+    unmanaged: options.unmanaged === true,
+    ...(options.replicaId === undefined ? {} : { replicaId: options.replicaId }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  const replicaId = opened.replicaId;
   throwIfAborted(options.signal);
   await report(options.onProgress, { phase: 'downloading', bytes: 0, digest: opened.digest });
   const currentParent = fs.lstatSync(parent);
