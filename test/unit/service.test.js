@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
+import { guestStatusViewSchema } from '@openchamber/sdk/schemas';
 import { initProjectConfig, saveDefaults } from '../../dist/config.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-service-'));
@@ -68,6 +69,17 @@ async function request(service, method, route, body) {
   return { status: response.status, body: await response.json() };
 }
 
+/** Every status view the service serves must parse in OpenChamber; a mismatch hides the section. */
+function assertViewContract(body) {
+  const parsed = guestStatusViewSchema.safeParse(body);
+  assert.equal(
+    parsed.success,
+    true,
+    parsed.success ? undefined : parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; '),
+  );
+  return body;
+}
+
 describe('Tug service configuration route', () => {
   test('status view distinguishes a chat location from an unconfigured project', async () => {
     const service = await startService();
@@ -78,12 +90,14 @@ describe('Tug service configuration route', () => {
     try {
       const chatView = await request(service, 'GET', `/status-view?directory=${encodeURIComponent(chat)}`);
       assert.equal(chatView.status, 200);
+      assertViewContract(chatView.body);
       assert.equal(chatView.body.rows[0].tone, 'muted');
       assert.match(chatView.body.rows[0].text, /No project selected/);
       assert.match(chatView.body.rows[0].text, /tug init/);
 
       const projectView = await request(service, 'GET', `/status-view?directory=${encodeURIComponent(project)}`);
       assert.equal(projectView.status, 200);
+      assertViewContract(projectView.body);
       assert.equal(projectView.body.rows[0].tone, 'warning');
       assert.match(projectView.body.rows[0].text, /Tug is not configured/);
       assert.match(projectView.body.rows[0].text, /legacy tug\.json is not required/);
@@ -102,9 +116,10 @@ describe('Tug service configuration route', () => {
     try {
       const view = await request(service, 'GET', `/status-view?directory=${encodeURIComponent(chat)}`);
       assert.equal(view.status, 200);
+      assertViewContract(view.body);
       assert.equal(view.body.rows[0].id, 'default');
       assert.match(view.body.rows[0].text, /Default workspace: defaulted/);
-      assert.ok(view.body.rows.some((row) => row.id === 'mob'));
+      assert.ok(view.body.rows.some((row) => row.id === 'host-mob'));
     } finally {
       service.child.kill();
     }
