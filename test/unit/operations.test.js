@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
 import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 
@@ -903,5 +904,111 @@ describe('exec materialization policy', () => {
       },
     );
     assert.deepEqual(calls.map(([method]) => method), ['sync.begin', 'sync.plan', 'sync.abort']);
+  });
+});
+
+describe('remote text bytes', () => {
+  const digestOf = (bytes) => `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+
+  test('putRemoteBytes opens scratch, sends the exact bytes and returns the agent digest', async () => {
+    const calls = [];
+    const uploads = [];
+    const client = {
+      info: { capabilities: { transfer: 1 } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'workspace.open') {
+          return { generation: 0, manifestDigest: '', recovery: false, root: params.root, state: 'UNMANAGED' };
+        }
+        if (method === 'transfer.put') return { streamId: 7 };
+        throw new Error(`unexpected ${method}`);
+      },
+      upload: async (streamId, bytes) => {
+        uploads.push([streamId, bytes]);
+        return { digest: digestOf(bytes), size: bytes.length, path: 'a.txt' };
+      },
+    };
+    const bytes = Buffer.from('hello\n');
+    const result = await putRemoteBytes(client, {
+      workspaceId: 'w',
+      root: '/scratch',
+      path: 'a.txt',
+      bytes,
+    });
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.open', 'transfer.put']);
+    assert.equal(calls[0][1].unmanaged, true);
+    assert.equal(calls[1][1].overwrite, false);
+    assert.equal(calls[1][1].size, bytes.length);
+    assert.equal(calls[1][1].digest, digestOf(bytes));
+    assert.deepEqual(uploads, [[7, bytes]]);
+    assert.equal(result.digest, digestOf(bytes));
+    assert.equal(result.bytes, bytes.length);
+    assert.equal(result.path, 'a.txt');
+  });
+
+  test('getRemoteBytes refuses an over-cap size before collecting', async () => {
+    let collected = false;
+    const client = {
+      info: { capabilities: { transfer: 1 } },
+      request: async (method, params) => {
+        if (method === 'workspace.open') {
+          return { generation: 0, manifestDigest: '', recovery: false, root: params.root, state: 'UNMANAGED' };
+        }
+        if (method === 'transfer.get') return { streamId: 3, size: 10, digest: digestOf(Buffer.alloc(10)) };
+        throw new Error(`unexpected ${method}`);
+      },
+      collect: async () => {
+        collected = true;
+        return Buffer.alloc(10);
+      },
+    };
+    await assert.rejects(
+      getRemoteBytes(client, {
+        workspaceId: 'w',
+        root: '/scratch',
+        path: 'big.txt',
+        unmanaged: true,
+        maxBytes: 4,
+      }),
+      (error) => error.code === 'TOO_LARGE'
+        && error.details.size === 10
+        && error.details.max === 4,
+    );
+    assert.equal(collected, false, 'an over-cap file must not be collected');
+  });
+
+  test('getRemoteBytes verifies the collected bytes', async () => {
+    const expected = Buffer.from('hello\n');
+    const makeClient = (returned) => ({
+      info: { capabilities: { transfer: 1 } },
+      request: async (method, params) => {
+        if (method === 'workspace.open') {
+          return { generation: 0, manifestDigest: '', recovery: false, root: params.root, state: 'UNMANAGED' };
+        }
+        if (method === 'transfer.get') return { streamId: 3, size: expected.length, digest: digestOf(expected) };
+        throw new Error(`unexpected ${method}`);
+      },
+      collect: async () => returned,
+    });
+    const ok = await getRemoteBytes(makeClient(expected), {
+      workspaceId: 'w',
+      root: '/scratch',
+      path: 'a.txt',
+      unmanaged: true,
+      maxBytes: 1024,
+    });
+    assert.equal(ok.digest, digestOf(expected));
+    assert.equal(ok.size, expected.length);
+    assert.deepEqual(ok.bytes, expected);
+    await assert.rejects(
+      getRemoteBytes(makeClient(Buffer.from('HELLO\n')), {
+        workspaceId: 'w',
+        root: '/scratch',
+        path: 'a.txt',
+        unmanaged: true,
+        maxBytes: 1024,
+      }),
+      (error) => error.code === 'BLOB_CORRUPT',
+    );
   });
 });

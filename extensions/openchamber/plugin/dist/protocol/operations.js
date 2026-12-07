@@ -1223,6 +1223,28 @@ export async function putStream(client, target, size, digest, send, signal) {
     throwIfAborted(signal);
     return send(put.streamId);
 }
+/**
+ * Publish bytes into scratch. Scratch only: the type has no `unmanaged` switch, so a managed tree
+ * can never be written here; `sync` stays its only writer. The agent's transfer publish is atomic
+ * (temporary file at mode 0600, fsync, rename or no-clobber hard link).
+ */
+export async function putRemoteBytes(client, options) {
+    throwIfAborted(options.signal);
+    const digest = `sha256:${crypto.createHash('sha256').update(options.bytes).digest('hex')}`;
+    const reply = await putStream(client, {
+        workspaceId: options.workspaceId,
+        root: options.root,
+        path: options.path,
+        unmanaged: true,
+        overwrite: options.overwrite === true,
+    }, options.bytes.length, digest, (streamId) => client.upload(streamId, options.bytes), options.signal);
+    const result = (reply ?? {});
+    return {
+        bytes: typeof result.size === 'number' ? result.size : options.bytes.length,
+        digest: typeof result.digest === 'string' ? result.digest : digest,
+        path: typeof result.path === 'string' ? result.path : options.path,
+    };
+}
 export async function uploadFile(client, options) {
     throwIfAborted(options.signal);
     requireCapability(client, 'transfer');
@@ -1335,6 +1357,40 @@ export async function openRemoteFile(client, options) {
         size: opened.size,
         digest: opened.digest,
         ...(replicaId === undefined ? {} : { replicaId }),
+    };
+}
+/**
+ * Read one file into memory. The size from the `transfer.get` reply is checked before any data is
+ * collected, so an over-cap file costs no model text and no buffer. Collected bytes are re-hashed
+ * against the digest the agent reported.
+ */
+export async function getRemoteBytes(client, options) {
+    throwIfAborted(options.signal);
+    if (!Number.isInteger(options.maxBytes) || options.maxBytes < 0) {
+        throw new AgentError('INVALID_REQUEST', 'maxBytes must be a non-negative integer');
+    }
+    const opened = await openRemoteFile(client, options);
+    if (opened.size > options.maxBytes) {
+        throw new AgentError('TOO_LARGE', `the file is ${opened.size} bytes; the limit is ${options.maxBytes} bytes`, false, { size: opened.size, max: options.maxBytes });
+    }
+    const bytes = await client.collect(opened.streamId, {
+        initialCredit: 8 * 1024 * 1024,
+        timeoutMs: 1_800_000,
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    throwIfAborted(options.signal);
+    const digest = `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+    if (bytes.length !== opened.size || digest !== opened.digest) {
+        throw new AgentError('BLOB_CORRUPT', `read verification failed for ${options.path}`, false, {
+            expected: opened.digest,
+            actual: digest,
+        });
+    }
+    return {
+        bytes,
+        size: opened.size,
+        digest: opened.digest,
+        ...(opened.replicaId === undefined ? {} : { replicaId: opened.replicaId }),
     };
 }
 export async function downloadFile(client, options) {
