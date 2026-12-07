@@ -274,8 +274,10 @@ function candidateLines(text: string, oldString: string): number[] {
 export interface AppliedEdit {
   readonly text: string;
   readonly lineEndingAdapted: boolean;
-  /** Index of the inserted text in `text`. */
-  readonly index: number;
+  /** Start of the inserted text in `text`. */
+  readonly changedStart: number;
+  /** End (exclusive) of the inserted text in `text`. */
+  readonly changedEnd: number;
   readonly startLine: number;
   readonly endLine: number;
   readonly totalLines: number;
@@ -323,40 +325,76 @@ export function applyEdit(file: TextFile, oldString: string, newString: string):
   return {
     text,
     lineEndingAdapted,
-    index,
+    changedStart: index,
+    changedEnd: index + newText.length,
     startLine,
     endLine,
     totalLines: countTextLines(text),
   };
 }
 
-/** The new region plus three lines of context, capped at `maxChars`. The region is included first. */
+export interface EditSnippetOptions {
+  readonly contextLines?: number;
+  readonly maxChars?: number;
+  /** Start of the changed text in `text`; defaults to the start of `startLine`. */
+  readonly changedStart?: number;
+  /** End (exclusive) of the changed text in `text`; defaults to the end of `endLine`. */
+  readonly changedEnd?: number;
+}
+
+/**
+ * The changed text plus up to three lines of context on each side, capped at `maxChars`.
+ * A changed line longer than the cap is shown as a window around the changed span and elided
+ * with `…`; trailing context is never appended after a cut.
+ */
 export function editSnippet(
   text: string,
   startLine: number,
   endLine: number,
-  contextLines = 3,
-  maxChars = EDIT_SNIPPET_MAX_CHARS,
+  options: EditSnippetOptions = {},
 ): string {
+  const contextLines = options.contextLines ?? 3;
+  const maxChars = options.maxChars ?? EDIT_SNIPPET_MAX_CHARS;
   const total = countTextLines(text);
   if (total === 0 || maxChars < 1) return '';
-  const regionStart = Math.min(Math.max(1, startLine), total);
-  const regionEnd = Math.min(Math.max(regionStart, endLine), total);
-  const region = lineWindow(text, regionStart, regionEnd - regionStart + 1, maxChars).text;
-  if (region.length >= maxChars) return region;
-  let snippet = region;
-  // Context closest to the region wins the remaining budget.
-  const firstContext = Math.max(1, regionStart - contextLines);
-  for (let line = regionStart - 1; line >= firstContext; line -= 1) {
-    const lineText = lineWindow(text, line, 1, text.length + 1).text;
-    if (snippet.length + lineText.length > maxChars) break;
-    snippet = lineText + snippet;
+  const starts = lineStarts(text);
+  const first = Math.min(Math.max(1, startLine), total);
+  const last = Math.min(Math.max(first, endLine), total);
+  const contextStart = Math.max(1, first - contextLines);
+  const contextEnd = Math.min(total, last + contextLines);
+  const rangeStart = starts[contextStart - 1] ?? 0;
+  const rangeEnd = starts[contextEnd] ?? text.length;
+  const full = text.slice(rangeStart, rangeEnd);
+  if (full.length <= maxChars) return full;
+
+  const lineStart = starts[first - 1] ?? 0;
+  const lineEnd = starts[last] ?? text.length;
+  const changedStart = Math.min(Math.max(rangeStart, options.changedStart ?? lineStart), rangeEnd);
+  const changedEnd = Math.min(Math.max(changedStart, options.changedEnd ?? lineEnd), rangeEnd);
+  const changed = text.slice(changedStart, changedEnd);
+  if (changed.length >= maxChars) {
+    return `${changed.slice(0, maxChars - 1)}…`;
   }
-  const lastContext = Math.min(total, regionEnd + contextLines);
-  for (let line = regionEnd + 1; line <= lastContext; line += 1) {
-    const lineText = lineWindow(text, line, 1, text.length + 1).text;
-    if (snippet.length + lineText.length > maxChars) break;
-    snippet += lineText;
+  let cutBefore = changedStart > rangeStart;
+  let cutAfter = changedEnd < rangeEnd;
+  let budget = maxChars - changed.length - (cutBefore ? 1 : 0) - (cutAfter ? 1 : 0);
+  if (budget < 0) {
+    cutAfter = false;
+    budget = maxChars - changed.length - (cutBefore ? 1 : 0);
   }
-  return snippet;
+  if (budget < 0) {
+    cutBefore = false;
+    budget = maxChars - changed.length;
+  }
+  const beforeAvailable = cutBefore ? changedStart - rangeStart : 0;
+  const afterAvailable = cutAfter ? rangeEnd - changedEnd : 0;
+  let before = Math.min(budget, 80, beforeAvailable);
+  let after = Math.min(budget - before, 80, afterAvailable);
+  let remaining = budget - before - after;
+  const extraBefore = Math.min(remaining, beforeAvailable - before);
+  before += extraBefore;
+  remaining -= extraBefore;
+  const extraAfter = Math.min(remaining, afterAvailable - after);
+  after += extraAfter;
+  return `${cutBefore ? '…' : ''}${text.slice(changedStart - before, changedEnd + after)}${cutAfter ? '…' : ''}`;
 }

@@ -1037,6 +1037,26 @@ describe('remote text bytes', () => {
       (error) => error.code === 'NOT_FOUND' && error.details.path === 'missing.txt',
     );
     await assert.rejects(
+      getRemoteBytes(makeClient('path "file/child" is not accessible below the root: Not a directory (os error 20)'), {
+        workspaceId: 'w',
+        root: '/scratch',
+        path: 'file/child',
+        unmanaged: true,
+        maxBytes: 1024,
+      }),
+      (error) => error.code === 'NOT_FOUND' && error.details.path === 'file/child',
+    );
+    await assert.rejects(
+      getRemoteBytes(makeClient('path "secret.txt" is not accessible below the root: Permission denied (os error 13)'), {
+        workspaceId: 'w',
+        root: '/scratch',
+        path: 'secret.txt',
+        unmanaged: true,
+        maxBytes: 1024,
+      }),
+      (error) => error.code === 'PATH_UNSAFE',
+    );
+    await assert.rejects(
       getRemoteBytes(makeClient('path "link.txt" contains a symlink'), {
         workspaceId: 'w',
         root: '/scratch',
@@ -1049,32 +1069,36 @@ describe('remote text bytes', () => {
   });
 
   test('a write with a missing parent keeps PATH_UNSAFE and the mkdir hint', async () => {
-    const client = {
+    const makeClient = (message) => ({
       info: { capabilities: { transfer: 1 } },
       request: async (method, params) => {
         if (method === 'workspace.open') {
           return { generation: 0, manifestDigest: '', recovery: false, root: params.root, state: 'UNMANAGED' };
         }
-        if (method === 'transfer.put') {
-          throw new AgentError(
-            'PATH_UNSAFE',
-            'path "missing/dir/file.txt" is not accessible below the root: No such file or directory (os error 2)',
-          );
-        }
+        if (method === 'transfer.put') throw new AgentError('PATH_UNSAFE', message);
         throw new Error(`unexpected ${method}`);
       },
       upload: async () => {
         throw new Error('a failed put must not upload');
       },
-    };
+    });
     await assert.rejects(
-      putRemoteBytes(client, {
+      putRemoteBytes(makeClient('path "missing/dir/file.txt" is not accessible below the root: No such file or directory (os error 2)'), {
         workspaceId: 'w',
         root: '/scratch',
         path: 'missing/dir/file.txt',
         bytes: Buffer.from('x'),
       }),
       (error) => error.code === 'PATH_UNSAFE' && /mkdir/.test(error.message),
+    );
+    await assert.rejects(
+      putRemoteBytes(makeClient('path "secret/file.txt" is not accessible below the root: Permission denied (os error 13)'), {
+        workspaceId: 'w',
+        root: '/scratch',
+        path: 'secret/file.txt',
+        bytes: Buffer.from('x'),
+      }),
+      (error) => error.code === 'PATH_UNSAFE' && !/mkdir/.test(error.message),
     );
   });
 });

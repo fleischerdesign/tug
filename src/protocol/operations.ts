@@ -1925,7 +1925,8 @@ export async function putStream(
   } catch (error) {
     if (error instanceof AgentError
       && error.code === 'PATH_UNSAFE'
-      && /is not accessible below the root/.test(error.message)) {
+      && /is not accessible below the root/.test(error.message)
+      && /os error 2\b/.test(error.message)) {
       throw new AgentError(
         'PATH_UNSAFE',
         `${error.message} (the parent directory must already exist; create it with tug_run argv ["mkdir","-p",...])`,
@@ -2122,10 +2123,11 @@ export async function openRemoteFile(
     })) as { streamId: number; size: number; digest: string };
   } catch (error) {
     // `transfer.get` uses safe_join(..., false): a missing leaf is PATH_UNSAFE with this message.
-    // A read of a missing path is NOT_FOUND; symlinks and non-directory parents stay PATH_UNSAFE.
+    // Map only ENOENT/ENOTDIR to NOT_FOUND; a permission error or a symlink stays PATH_UNSAFE.
     if (error instanceof AgentError
       && error.code === 'PATH_UNSAFE'
-      && /is not accessible below the root/.test(error.message)) {
+      && /is not accessible below the root/.test(error.message)
+      && /os error (2|20)\b/.test(error.message)) {
       throw new AgentError('NOT_FOUND', `remote file ${options.path} does not exist`, false, {
         path: options.path,
       });

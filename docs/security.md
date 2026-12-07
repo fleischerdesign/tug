@@ -150,9 +150,10 @@ by default since 0.16.5); `verify` hashes every file on every scan and reports a
   script becomes 0600); the managed tree keeps `sync` as its only writer. An edit's content basis
   is the digest-verified `transfer.get` bytes plus one replacement. The published target is always
   either the previous or the new content, never partial; an abort before the commit request leaves
-  it unchanged; after the commit request the agent may still publish. Tug's own writes to one path
-  serialize in this process. It is not a compare-and-swap: a foreign process writing between the
-  read and the publish wins (last writer wins). `tug_fetch`
+  it unchanged; after the commit request the agent may still publish. The edit result's snippet
+  contains the changed text and marks elisions with `…`, capped at 2 KiB. Tug's own writes to one
+  path serialize in this process. It is not a compare-and-swap: a foreign process writing between
+  the read and the publish wins (last writer wins). `tug_fetch`
   canonicalizes the final local path and evaluates it under `edit` and `external_directory`.
   `tug_status` with `processes: true` asks `tug.processes` before it connects. `tug_sync` apply
   asks `tug.sync`; an ownership grant additionally asks `tug.own` with the read-only plan's

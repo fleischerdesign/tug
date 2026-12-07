@@ -1682,7 +1682,10 @@ export default {
                         endLine: result.applied.endLine,
                         totalLines: result.applied.totalLines,
                         lineEndingAdapted: result.applied.lineEndingAdapted,
-                        snippet: editSnippet(result.applied.text, result.applied.startLine, result.applied.endLine),
+                        snippet: editSnippet(result.applied.text, result.applied.startLine, result.applied.endLine, {
+                            changedStart: result.applied.changedStart,
+                            changedEnd: result.applied.changedEnd,
+                        }),
                         statusLabel: 'Edited',
                     }, {
                         host: host.alias,

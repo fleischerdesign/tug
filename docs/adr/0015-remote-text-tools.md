@@ -44,7 +44,8 @@ require a protocol change. Protocol 1.3 must keep working against 0.16.x agents.
    through `withRemotePathLock`; different paths never block each other. The optional
    `expectedDigest` refuses a file that changed before the edit (`CONTENT_CHANGED`, nothing
    written), but the whole operation is **not** a compare-and-swap: a foreign process writing
-   between the read and the publish wins (last writer wins).
+   between the read and the publish wins (last writer wins). The edit result's snippet contains the
+   changed text and marks elisions with `…`, capped at 2 KiB.
 5. **Permissions.** `tug_read` asks `tug.read` with the endpoint identity, root, path and replica.
    `tug_write` and `tug_edit` share `tug.write` with the endpoint identity, root and path; an edit's
    metadata adds the old and new previews (1024 characters each), byte counts and expected digest.

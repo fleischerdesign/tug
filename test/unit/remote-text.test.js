@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { performance } from 'node:perf_hooks';
 import { describe, test } from 'node:test';
 import {
   EDIT_PREVIEW_CHARS,
@@ -201,11 +202,16 @@ describe('findOccurrences', () => {
     assert.deepEqual(findOccurrences('abc', ''), { count: 0, lines: [] });
   });
 
-  test('stays linear on one very long line with many matches', { timeout: 5000 }, () => {
-    const text = 'a'.repeat(1024 * 1024);
+  test('stays linear on one very long line with many matches', () => {
+    // The old implementation scanned from offset 0 for every match; 200 KiB on one line measured
+    // ~79 s. Measure elapsed time here: node:test cannot interrupt a synchronous test.
+    const text = 'a'.repeat(200 * 1024);
+    const started = performance.now();
     const result = findOccurrences(text, 'a');
-    assert.equal(result.count, 1024 * 1024);
+    const elapsed = performance.now() - started;
+    assert.equal(result.count, 204800);
     assert.deepEqual(result.lines, [1]);
+    assert.ok(elapsed < 5000, `findOccurrences took ${elapsed.toFixed(1)} ms; the old scan took ~79 s`);
   });
 });
 
@@ -246,14 +252,18 @@ describe('applyEdit', () => {
     );
   });
 
-  test('NO_MATCH candidates stay linear on one very long line', { timeout: 5000 }, () => {
-    const text = `${'x'.repeat(1024 * 1024)}\n`;
+  test('NO_MATCH candidates stay linear on one very long line', () => {
+    // Same 200 KiB input as the findOccurrences test; the old candidate scan measured ~79 s.
+    const text = `${'x'.repeat(200 * 1024)}\n`;
+    const started = performance.now();
     assert.throws(
       () => applyEdit(textFile(text), 'x\nmissing', 'y'),
       (error) => error.code === 'NO_MATCH'
         && error.details.candidates.length === 1
         && error.details.candidates[0] === 1,
     );
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 5000, `NO_MATCH candidates took ${elapsed.toFixed(1)} ms; the old scan took ~79 s`);
   });
 
   test('AMBIGUOUS_MATCH reports the count and start lines', () => {
@@ -327,6 +337,23 @@ describe('editSnippet', () => {
     const snippet = editSnippet(text, 4, 4);
     assert.ok(snippet.includes('changed'), 'the edited line must be in the snippet');
     assert.ok(snippet.length <= EDIT_SNIPPET_MAX_CHARS);
+  });
+
+  test('shows the changed text when the changed line is longer than the budget', () => {
+    const text = `${'a'.repeat(5000)}NEW${'b'.repeat(2997)}\n`;
+    const snippet = editSnippet(text, 1, 1, { changedStart: 5000, changedEnd: 5003 });
+    assert.ok(snippet.includes('NEW'), 'the changed text must be in the snippet');
+    assert.ok(snippet.includes('…'), 'the elided line must be marked');
+    assert.ok(snippet.length <= EDIT_SNIPPET_MAX_CHARS);
+  });
+
+  test('does not append trailing context after a cut changed region', () => {
+    const text = `line1\n${'X'.repeat(3000)}\nline3\n`;
+    const snippet = editSnippet(text, 2, 2, { changedStart: 6, changedEnd: 3006 });
+    assert.ok(snippet.includes('X'));
+    assert.ok(snippet.endsWith('…'), 'the cut must be marked');
+    assert.equal(snippet.includes('line3'), false, 'a cut changed region must not show line 3');
+    assert.equal(snippet.length, EDIT_SNIPPET_MAX_CHARS);
   });
 });
 
