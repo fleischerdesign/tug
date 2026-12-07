@@ -33,7 +33,8 @@ import {
   status,
   syncWorkspace,
 } from '../../../src/protocol/operations.js';
-import type { GuestStatusRow, GuestStatusView } from '@openchamber/sdk';
+import type { GuestStatusView } from '@openchamber/sdk';
+import { statusView, type HostProbe } from '../../../src/status-view.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
@@ -179,23 +180,18 @@ async function refresh(directory: string): Promise<GuestStatusView> {
           ? 'No project selected. Run `tug init` in a project, set a default workspace for sync, or use target="scratch" remotely.'
           : 'Tug is not configured for this project. Use the Tug panel or run `tug init`; a legacy tug.json is not required.'
         : `${fields.code}: ${fields.message}`;
-    const view: GuestStatusView = {
-      rows: [{ kind: 'note', id: 'config', text, tone: internal && !defaultFailure ? 'muted' : 'warning' }],
-    };
+    const view = statusView({
+      kind: 'config-failure',
+      text,
+      tone: internal && !defaultFailure ? 'muted' : 'warning',
+    });
     cache.set(directory, { at: Date.now(), view });
     return view;
   }
 
-  const rows: GuestStatusRow[] = fallback
-    ? [{ kind: 'note', id: 'default', text: `Default workspace: ${workspaceLabel(config)} (no project selected).`, tone: 'muted' }]
-    : [];
-  const aliases = Object.keys(config.hosts)
-    .filter((alias) => hostAllows(config.hosts[alias]!, 'workspace'))
-    .slice(0, 12);
-  if (aliases.length === 0) {
-    rows.push({ kind: 'note', id: 'host-policy', text: 'No configured host is allowed for workspace operations.', tone: 'warning' });
-  }
-  const results = await Promise.allSettled(aliases.map(async (alias) => {
+  const allowed = Object.keys(config.hosts).filter((alias) => hostAllows(config.hosts[alias]!, 'workspace'));
+  const shown = allowed.slice(0, 12);
+  const results = await Promise.allSettled(shown.map(async (alias) => {
     const host = config.hosts[alias]!;
     const client = await connectSsh(host, connectionOptionsFor(host.transport, agentPath()));
     try {
@@ -213,52 +209,23 @@ async function refresh(directory: string): Promise<GuestStatusView> {
           // A replica.list failure must not turn the host row into an error.
         }
       }
-      return { alias, info, summary: poolSummary({ supported: true, pool }) };
+      return { info, summary: poolSummary({ supported: true, pool }) };
     } finally {
       client.close();
     }
   }));
-  results.forEach((result, index) => {
-    const alias = aliases[index]!;
-    if (result.status === 'fulfilled') {
-      const state = replicaState(result.value.info);
-      rows.push({
-        kind: 'line',
-        id: alias,
-        label: alias,
-        value: state.label,
-        dot: state.tone,
-        tooltip: state.tooltip,
-      });
-      // The host view accepts at most 16 rows. Reserve one row for every
-      // remaining host (and the truncation note) before adding pool detail.
-      const remainingHosts = aliases.length - index - 1;
-      const limitedNote = aliases.length < Object.keys(config.hosts).length ? 1 : 0;
-      const roomForDetail = rows.length + 1 + remainingHosts + limitedNote <= 16;
-      if (result.value.summary.supported && result.value.summary.label !== '' && roomForDetail) {
-        rows.push({
-          kind: 'note',
-          id: `${alias}:pool`,
-          text: result.value.summary.label,
-          tone: 'muted',
-        });
-      }
-    } else {
-      const fields = errorFields(result.reason);
-      rows.push({
-        kind: 'line',
-        id: alias,
-        label: alias,
-        value: errorLabel(result.reason),
-        dot: 'error',
-        tooltip: fields.message.slice(0, 300),
-      });
-    }
+  const probes: HostProbe[] = results.map((result, index) => {
+    const alias = shown[index]!;
+    return result.status === 'fulfilled'
+      ? { alias, ok: true, state: replicaState(result.value.info), pool: result.value.summary.label }
+      : { alias, ok: false, label: errorLabel(result.reason), message: errorFields(result.reason).message };
   });
-  if (aliases.length < Object.keys(config.hosts).length) {
-    rows.push({ kind: 'note', id: 'limited', text: 'Showing the first 12 configured hosts.', tone: 'muted' });
-  }
-  const view: GuestStatusView = { rows };
+  const view = statusView({
+    kind: 'hosts',
+    fallbackLabel: fallback ? workspaceLabel(config) : null,
+    probes,
+    hidden: allowed.length - shown.length,
+  });
   cache.set(directory, { at: Date.now(), view });
   return view;
 }
@@ -275,7 +242,7 @@ const server = http.createServer(async (request, response) => {
     if (request.method === 'GET' && url.pathname === '/status-view') {
       const directory = url.searchParams.get('directory');
       if (!directory || !path.isAbsolute(directory)) {
-        return reply(response, 200, { rows: [{ kind: 'note', id: 'project', text: 'Open a project to inspect its Tug hosts.', tone: 'muted' }] });
+        return reply(response, 200, statusView({ kind: 'no-directory' }));
       }
       const cached = cache.get(directory);
       const view = cached && Date.now() - cached.at < 15_000 ? cached.view : await refresh(directory);
