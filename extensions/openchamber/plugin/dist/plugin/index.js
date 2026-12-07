@@ -20,7 +20,7 @@ import { AgentError } from '../protocol/errors.js';
 import { PhaseTimings } from '../timing.js';
 import { transferSourceIdentity, transferTargetIdentity, compileMatcherDigest, connectHost, downloadFile, getRemoteBytes, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, putRemoteBytes, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
 import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
-import { countTextLines, decodeText, encodeText, applyEdit, editSnippet, lineWindow, PERMISSION_PREVIEW_CHARS, REMOTE_READ_DEFAULT_LINES, REMOTE_TEXT_MAX_FILE_BYTES, } from '../remote-text.js';
+import { countTextLines, decodeText, encodeText, applyEdit, assertEditableText, editSnippet, lineWindow, PERMISSION_PREVIEW_CHARS, REMOTE_READ_DEFAULT_LINES, REMOTE_TEXT_MAX_FILE_BYTES, } from '../remote-text.js';
 import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
 const string = { type: 'string' };
@@ -1372,7 +1372,7 @@ export default {
             });
             tools.add({
                 name: 'tug_read',
-                description: 'Read one UTF-8 text file from the session scratch space or a managed replica. target is required: scratch reads the session scratch space, workspace reads a replica (a held claim is WORKSPACE_BUSY). Returns at most 64 Ki characters per call (2000 lines by default); files above 8 MiB are refused with TOO_LARGE and a hint to tug_run head/tail/grep or tug_download. Digest and size describe the whole file.',
+                description: 'Read one UTF-8 text file from the session scratch space or a managed replica. target is required: scratch reads the session scratch space, workspace reads a replica (a held claim is WORKSPACE_BUSY). Returns at most 64 Ki characters per call (2000 lines by default); files above 8 MiB are refused with TOO_LARGE and a hint to tug_run head/tail/grep or tug_download. A single line longer than the character cap is cut mid-line and reported truncated with no continuation (nextOffset: null); use tug_run with line-breaking tools such as fold, cut or grep for such files. Digest and size describe the whole file.',
                 options: { codemode: false, permission: 'tug.read' },
                 input: schema({
                     host: string,
@@ -1501,6 +1501,7 @@ export default {
                     if (typeof input.content !== 'string') {
                         throw new AgentError('INVALID_REQUEST', 'content is required');
                     }
+                    const content = input.content;
                     if (input.overwrite !== undefined && typeof input.overwrite !== 'boolean') {
                         throw new AgentError('INVALID_REQUEST', 'overwrite must be a boolean');
                     }
@@ -1511,14 +1512,16 @@ export default {
                     catch (error) {
                         throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
                     }
-                    const bytes = encodeText(input.content);
+                    // Validate representability before the permission prompt; encodeText owns the same rule.
+                    assertEditableText(content);
+                    const bytes = encodeText(content);
                     const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-                    const lines = countTextLines(input.content);
+                    const lines = countTextLines(content);
                     const overwrite = input.overwrite === true;
                     const config = await workspaceOfTarget(ctx, context, 'scratch');
                     const host = hostOf(config, input, 'transfer');
                     const endpoint = endpointIdentity(host.transport);
-                    const preview = input.content.slice(0, PERMISSION_PREVIEW_CHARS);
+                    const preview = content.slice(0, PERMISSION_PREVIEW_CHARS);
                     await assertPermission(ctx, context, 'tug.write', [
                         `${host.alias}@${endpoint}:${host.root}:${remotePath}`,
                     ], {
@@ -1531,7 +1534,7 @@ export default {
                         lines,
                         overwrite,
                         preview,
-                        previewTruncated: input.content.length > PERMISSION_PREVIEW_CHARS,
+                        previewTruncated: content.length > PERMISSION_PREVIEW_CHARS,
                     });
                     const result = await withClient(host, context, (client) => withRemotePathLock(remotePathKey(host, remotePath), () => putRemoteBytes(client, {
                         workspaceId: config.name,
@@ -1594,12 +1597,17 @@ export default {
                     if (typeof input.oldString !== 'string' || typeof input.newString !== 'string') {
                         throw new AgentError('INVALID_REQUEST', 'oldString and newString are required');
                     }
-                    if (input.oldString.length === 0) {
+                    const oldString = input.oldString;
+                    const newString = input.newString;
+                    if (oldString.length === 0) {
                         throw new AgentError('INVALID_REQUEST', 'oldString must not be empty');
                     }
-                    if (input.oldString === input.newString) {
+                    if (oldString === newString) {
                         throw new AgentError('INVALID_REQUEST', 'oldString and newString must differ');
                     }
+                    // Validate representability before the permission prompt; encodeText owns the same rule.
+                    assertEditableText(oldString);
+                    assertEditableText(newString);
                     if (input.expectedDigest !== undefined
                         && (typeof input.expectedDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(input.expectedDigest))) {
                         throw new AgentError('INVALID_REQUEST', 'expectedDigest must be a sha256:<hex> digest');
@@ -1612,8 +1620,6 @@ export default {
                         throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
                     }
                     const expectedDigest = typeof input.expectedDigest === 'string' ? input.expectedDigest : undefined;
-                    const oldString = input.oldString;
-                    const newString = input.newString;
                     const config = await workspaceOfTarget(ctx, context, 'scratch');
                     const host = hostOf(config, input, 'transfer');
                     const endpoint = endpointIdentity(host.transport);

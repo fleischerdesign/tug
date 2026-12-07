@@ -36,6 +36,7 @@ export {
   REMOTE_READ_DEFAULT_LINES,
   REMOTE_TEXT_MAX_FILE_BYTES,
   applyEdit,
+  assertEditableText,
   countTextLines,
   decodeText,
   editSnippet,

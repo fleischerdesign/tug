@@ -6,6 +6,7 @@ import {
   REMOTE_READ_DEFAULT_LINES,
   REMOTE_TEXT_MAX_FILE_BYTES,
   applyEdit,
+  assertEditableText,
   countTextLines,
   decodeText,
   editSnippet,
@@ -74,6 +75,22 @@ describe('encodeText', () => {
       (error) => error.code === 'TOO_LARGE'
         && error.details.size === REMOTE_TEXT_MAX_FILE_BYTES + 1
         && error.details.max === REMOTE_TEXT_MAX_FILE_BYTES,
+    );
+  });
+
+  test('assertEditableText owns the NUL and lone-surrogate rule', () => {
+    assert.doesNotThrow(() => assertEditableText('ok \u{1f600}\n'));
+    assert.throws(
+      () => assertEditableText('a\0b'),
+      (error) => error.code === 'INVALID_REQUEST' && /NUL/.test(error.message),
+    );
+    assert.throws(
+      () => assertEditableText('\uD800'),
+      (error) => error.code === 'INVALID_REQUEST' && /surrogate/.test(error.message),
+    );
+    assert.throws(
+      () => assertEditableText('\uDC00'),
+      (error) => error.code === 'INVALID_REQUEST',
     );
   });
 });

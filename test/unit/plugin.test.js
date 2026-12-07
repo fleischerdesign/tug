@@ -491,12 +491,15 @@ describe('OpenCode plugin surface', () => {
   test('tug_read requires target and asks tug.read with the replica-qualified resource', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
+      const readTool = tool(tools, 'tug_read');
+      assert.match(readTool.description, /cut mid-line/);
+      assert.match(readTool.description, /nextOffset: null/);
       await assert.rejects(
-        tool(tools, 'tug_read').execute({ host: 'node', path: 'a.txt' }, context),
+        readTool.execute({ host: 'node', path: 'a.txt' }, context),
         (error) => error.code === 'INVALID_REQUEST' && /target is required/.test(error.message),
       );
       assert.equal(permissions.length, 0);
-      await assert.rejects(tool(tools, 'tug_read').execute({
+      await assert.rejects(readTool.execute({
         host: 'node',
         target: 'scratch',
         path: 'a.txt',
@@ -558,7 +561,15 @@ describe('OpenCode plugin surface', () => {
       );
       await assert.rejects(
         tool(tools, 'tug_write').execute({ host: 'node', path: 'nul.txt', content: 'a\0b' }, context),
-        (error) => error.code === 'INVALID_REQUEST',
+        (error) => error.code === 'INVALID_REQUEST' && /NUL/.test(error.message),
+      );
+      await assert.rejects(
+        tool(tools, 'tug_write').execute({
+          host: 'node',
+          path: 'surrogate.txt',
+          content: 'a\uD800b',
+        }, context),
+        (error) => error.code === 'INVALID_REQUEST' && /surrogate/.test(error.message),
       );
       assert.equal(permissions.length, 0);
     } finally {
@@ -593,14 +604,22 @@ describe('OpenCode plugin surface', () => {
   test('tug_edit validates before asking for permission', async () => {
     const { tools, cleanup, permissions } = await register(workspace);
     try {
-      for (const input of [
-        { host: 'node', path: 'a.txt', oldString: '', newString: 'x' },
-        { host: 'node', path: 'a.txt', oldString: 'x', newString: 'x' },
-        { host: 'node', path: 'a.txt', oldString: 'x', newString: 'y', expectedDigest: 'nope' },
-      ]) {
+      // node points at 127.0.0.1:1; reaching withClient would fail with a transport error.
+      // INVALID_REQUEST here and permissions.length === 0 prove validation stopped before both
+      // the permission prompt and any client method.
+      const cases = [
+        { input: { host: 'node', path: 'a.txt', oldString: '', newString: 'x' }, pattern: /must not be empty/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'x', newString: 'x' }, pattern: /must differ/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'x', newString: 'y', expectedDigest: 'nope' }, pattern: /expectedDigest/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'a\0b', newString: 'x' }, pattern: /NUL/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'x', newString: 'a\0b' }, pattern: /NUL/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'a\uD800b', newString: 'x' }, pattern: /surrogate/ },
+        { input: { host: 'node', path: 'a.txt', oldString: 'x', newString: 'a\uD800b' }, pattern: /surrogate/ },
+      ];
+      for (const { input, pattern } of cases) {
         await assert.rejects(
           tool(tools, 'tug_edit').execute(input, context),
-          (error) => error.code === 'INVALID_REQUEST',
+          (error) => error.code === 'INVALID_REQUEST' && pattern.test(error.message),
         );
       }
       assert.equal(permissions.length, 0);

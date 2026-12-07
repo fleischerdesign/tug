@@ -86,13 +86,21 @@ function hasLoneSurrogate(text: string): boolean {
   return false;
 }
 
-export function encodeText(text: string): Buffer {
+/**
+ * Reject text that cannot be represented faithfully as UTF-8: NUL bytes and lone surrogates.
+ * `encodeText` owns the rule and calls this; tools call it before asking for permission.
+ */
+export function assertEditableText(text: string): void {
   if (text.includes('\0')) {
     throw new AgentError('INVALID_REQUEST', 'text must not contain NUL bytes');
   }
   if (hasLoneSurrogate(text)) {
     throw new AgentError('INVALID_REQUEST', 'text must not contain lone surrogate code units');
   }
+}
+
+export function encodeText(text: string): Buffer {
+  assertEditableText(text);
   const bytes = Buffer.from(text, 'utf8');
   if (bytes.length > REMOTE_TEXT_MAX_FILE_BYTES) {
     throw new AgentError(

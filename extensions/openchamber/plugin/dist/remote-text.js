@@ -76,13 +76,20 @@ function hasLoneSurrogate(text) {
     }
     return false;
 }
-export function encodeText(text) {
+/**
+ * Reject text that cannot be represented faithfully as UTF-8: NUL bytes and lone surrogates.
+ * `encodeText` owns the rule and calls this; tools call it before asking for permission.
+ */
+export function assertEditableText(text) {
     if (text.includes('\0')) {
         throw new AgentError('INVALID_REQUEST', 'text must not contain NUL bytes');
     }
     if (hasLoneSurrogate(text)) {
         throw new AgentError('INVALID_REQUEST', 'text must not contain lone surrogate code units');
     }
+}
+export function encodeText(text) {
+    assertEditableText(text);
     const bytes = Buffer.from(text, 'utf8');
     if (bytes.length > REMOTE_TEXT_MAX_FILE_BYTES) {
         throw new AgentError('TOO_LARGE', `the text is ${bytes.length} bytes; the limit is ${REMOTE_TEXT_MAX_FILE_BYTES} bytes`, false, { size: bytes.length, max: REMOTE_TEXT_MAX_FILE_BYTES });
