@@ -30,6 +30,28 @@ export type {
   WorkspaceConfig,
 } from './config.js';
 export { TugError, friendlyErrorMessage } from './errors.js';
+export {
+  MODEL_TEXT_MAX_CHARS,
+  PERMISSION_PREVIEW_CHARS,
+  REMOTE_READ_DEFAULT_LINES,
+  REMOTE_TEXT_MAX_FILE_BYTES,
+  applyEdit,
+  countTextLines,
+  decodeText,
+  editSnippet,
+  encodeText,
+  findOccurrences,
+  lineNumberAt,
+  lineWindow,
+} from './remote-text.js';
+export type {
+  AppliedEdit,
+  DecodedText,
+  LineEnding,
+  LineWindow,
+  Occurrences,
+  TextFile,
+} from './remote-text.js';
 export { hostViews, selectHost } from './hosts.js';
 export type { HostQuery, HostView } from './hosts.js';
 export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';

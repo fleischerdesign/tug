@@ -13,6 +13,7 @@ import { createFileScanCacheStore } from '../protocol/scan-cache.js';
 import { emptyScanStats } from '../protocol/workspace.js';
 import { commandLabelOf, exitLabelOf, stateLabelOf } from '../labels.js';
 import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
+import { MODEL_TEXT_MAX_CHARS } from '../remote-text.js';
 import { scratchConfig } from '../scratch.js';
 import { poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../protocol/errors.js';
@@ -33,7 +34,7 @@ function output(properties, required = []) {
 function jsonResult(value, metadata) {
     return { content: JSON.stringify(value), output: value, metadata };
 }
-function truncated(value, max = 64 * 1024) {
+function truncated(value, max = MODEL_TEXT_MAX_CHARS) {
     return value.length <= max ? value : `${value.slice(0, max)}\n…[truncated]`;
 }
 function shellQuote(value) {
