@@ -146,11 +146,13 @@ by default since 0.16.5); `verify` hashes every file on every scan and reports a
   `external_directory` and `tug.download`. `tug_read` asks `tug.read` with the endpoint identity,
   root, path and replica. `tug_write` and `tug_edit` ask `tug.write` with the endpoint identity,
   root and path; an edit adds the old and new previews (1024 characters each), byte counts and
-  expected digest. Both text writes are scratch-only and publish at mode 0600; the managed tree
-  keeps `sync` as its only writer. An edit's content basis is the digest-verified `transfer.get`
-  bytes plus one replacement; its publish is atomic, an abort leaves the target unchanged, and
-  Tug's own writes to one path serialize in this process. It is not a compare-and-swap: a foreign
-  process writing between the read and the publish wins (last writer wins). `tug_fetch`
+  expected digest. Both text writes are scratch-only and publish at mode 0600 (an edited 0755
+  script becomes 0600); the managed tree keeps `sync` as its only writer. An edit's content basis
+  is the digest-verified `transfer.get` bytes plus one replacement. The published target is always
+  either the previous or the new content, never partial; an abort before the commit request leaves
+  it unchanged; after the commit request the agent may still publish. Tug's own writes to one path
+  serialize in this process. It is not a compare-and-swap: a foreign process writing between the
+  read and the publish wins (last writer wins). `tug_fetch`
   canonicalizes the final local path and evaluates it under `edit` and `external_directory`.
   `tug_status` with `processes: true` asks `tug.processes` before it connects. `tug_sync` apply
   asks `tug.sync`; an ownership grant additionally asks `tug.own` with the read-only plan's
@@ -165,9 +167,9 @@ by default since 0.16.5); `verify` hashes every file on every scan and reports a
 - `allow` is controller policy, not an agent sandbox. The agent's transfer handler writes below the
   workspace root it was given; "uploads only into scratch" follows from the controller choosing the
   scratch root, not from a second agent-side identity. Every upload and text write publishes at
-  mode 0600, and the agent refuses a symlink or a missing parent with `PATH_UNSAFE`. A legacy
-  project file cannot silently bind an existing registry alias to another SSH target; normal
-  loading refuses the conflict.
+  mode 0600, and the agent refuses a symlink or a missing parent with `PATH_UNSAFE`; a read maps a
+  missing path to `NOT_FOUND`. A legacy project file cannot silently bind an existing registry
+  alias to another SSH target; normal loading refuses the conflict.
 - Scratch is host access, not isolation. A scratch command runs as the agent's user and can read and
   write any replica, including managed ones. Claims coordinate Tug operations; they do not confine
   commands. A process started in a replica root outside a claim is outside the model and may be

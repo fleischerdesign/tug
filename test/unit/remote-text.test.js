@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { describe, test } from 'node:test';
 import {
+  EDIT_PREVIEW_CHARS,
+  EDIT_SNIPPET_MAX_CHARS,
   MODEL_TEXT_MAX_CHARS,
+  PERMISSION_PREVIEW_CHARS,
   REMOTE_READ_DEFAULT_LINES,
   REMOTE_TEXT_MAX_FILE_BYTES,
   applyEdit,
@@ -197,6 +200,13 @@ describe('findOccurrences', () => {
     assert.deepEqual(findOccurrences('x\na\nx\na', 'a'), { count: 2, lines: [2, 4] });
     assert.deepEqual(findOccurrences('abc', ''), { count: 0, lines: [] });
   });
+
+  test('stays linear on one very long line with many matches', { timeout: 5000 }, () => {
+    const text = 'a'.repeat(1024 * 1024);
+    const result = findOccurrences(text, 'a');
+    assert.equal(result.count, 1024 * 1024);
+    assert.deepEqual(result.lines, [1]);
+  });
 });
 
 describe('applyEdit', () => {
@@ -233,6 +243,16 @@ describe('applyEdit', () => {
     assert.throws(
       () => applyEdit(textFile('foo\nbar\nfoo\n'), 'foo\nbaz', 'qux'),
       (error) => error.code === 'NO_MATCH' && error.details.candidates.join(',') === '1,3',
+    );
+  });
+
+  test('NO_MATCH candidates stay linear on one very long line', { timeout: 5000 }, () => {
+    const text = `${'x'.repeat(1024 * 1024)}\n`;
+    assert.throws(
+      () => applyEdit(textFile(text), 'x\nmissing', 'y'),
+      (error) => error.code === 'NO_MATCH'
+        && error.details.candidates.length === 1
+        && error.details.candidates[0] === 1,
     );
   });
 
@@ -301,11 +321,26 @@ describe('editSnippet', () => {
     const snippet = editSnippet(`${'a'.repeat(3000)}\n`, 1, 1);
     assert.equal(snippet.length, 2048);
   });
+
+  test('includes the edited line even when earlier context is huge', () => {
+    const text = `${'x'.repeat(3000)}\nkeep1\nkeep2\nchanged\nkeep4\n`;
+    const snippet = editSnippet(text, 4, 4);
+    assert.ok(snippet.includes('changed'), 'the edited line must be in the snippet');
+    assert.ok(snippet.length <= EDIT_SNIPPET_MAX_CHARS);
+  });
 });
 
 test('README documents the remote text limits', () => {
-  const readme = fs.readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
-  for (const value of ['8 MiB', '64 Ki characters', '2000 lines', '2048 characters']) {
+  const readme = fs.readFileSync(new URL('../../README.md', import.meta.url), 'utf8').replace(/\s+/g, ' ');
+  const values = [
+    `${REMOTE_TEXT_MAX_FILE_BYTES / (1024 * 1024)} MiB`,
+    `${MODEL_TEXT_MAX_CHARS / 1024} Ki characters`,
+    `${REMOTE_READ_DEFAULT_LINES} lines`,
+    `${PERMISSION_PREVIEW_CHARS} characters`,
+    `${EDIT_PREVIEW_CHARS} characters`,
+    `${EDIT_SNIPPET_MAX_CHARS / 1024} KiB`,
+  ];
+  for (const value of values) {
     assert.ok(readme.includes(value), `README must state ${value}`);
   }
 });

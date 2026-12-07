@@ -153,11 +153,6 @@ export function friendlyErrorMessage(error: unknown): string {
         const actual = typeof error.details.actual === 'string' ? error.details.actual : 'unknown';
         return `The file changed since it was read (expected ${expected}, got ${actual}). Read it again and retry; nothing was written.`;
       }
-      case 'PATH_UNSAFE':
-        if (/below the root/.test(error.message) && /No such file or directory|os error 2/.test(error.message)) {
-          return `${error.message} (the parent directory must already exist; create it with tug_run argv ["mkdir","-p",...])`;
-        }
-        return error.message;
       default:
         return error.message;
     }

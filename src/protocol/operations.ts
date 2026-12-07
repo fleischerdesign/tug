@@ -1912,15 +1912,31 @@ export async function putStream(
   } else {
     await openWorkspace(client, target.workspaceId, target.root, false, signal);
   }
-  const put = (await client.request('transfer.put', {
-    workspaceId: target.workspaceId,
-    path: target.path,
-    size,
-    digest,
-    overwrite: target.overwrite,
-  })) as { streamId: number };
+  let streamId: number;
+  try {
+    const put = (await client.request('transfer.put', {
+      workspaceId: target.workspaceId,
+      path: target.path,
+      size,
+      digest,
+      overwrite: target.overwrite,
+    })) as { streamId: number };
+    streamId = put.streamId;
+  } catch (error) {
+    if (error instanceof AgentError
+      && error.code === 'PATH_UNSAFE'
+      && /is not accessible below the root/.test(error.message)) {
+      throw new AgentError(
+        'PATH_UNSAFE',
+        `${error.message} (the parent directory must already exist; create it with tug_run argv ["mkdir","-p",...])`,
+        error.retryable,
+        error.details,
+      );
+    }
+    throw error;
+  }
   throwIfAborted(signal);
-  return send(put.streamId);
+  return send(streamId);
 }
 
 export interface PutRemoteBytesOptions {
@@ -2097,11 +2113,25 @@ export async function openRemoteFile(
       options.signal,
     );
   }
-  const opened = (await client.request('transfer.get', {
-    workspaceId: options.workspaceId,
-    path: options.path,
-    ...(replicaId === undefined ? {} : { replicaId }),
-  })) as { streamId: number; size: number; digest: string };
+  let opened: { streamId: number; size: number; digest: string };
+  try {
+    opened = (await client.request('transfer.get', {
+      workspaceId: options.workspaceId,
+      path: options.path,
+      ...(replicaId === undefined ? {} : { replicaId }),
+    })) as { streamId: number; size: number; digest: string };
+  } catch (error) {
+    // `transfer.get` uses safe_join(..., false): a missing leaf is PATH_UNSAFE with this message.
+    // A read of a missing path is NOT_FOUND; symlinks and non-directory parents stay PATH_UNSAFE.
+    if (error instanceof AgentError
+      && error.code === 'PATH_UNSAFE'
+      && /is not accessible below the root/.test(error.message)) {
+      throw new AgentError('NOT_FOUND', `remote file ${options.path} does not exist`, false, {
+        path: options.path,
+      });
+    }
+    throw error;
+  }
   throwIfAborted(options.signal);
   return {
     streamId: opened.streamId,

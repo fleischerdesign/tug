@@ -131,10 +131,13 @@ The remote text tools work in a per-session scratch space without a project and 
 managed replica: `sync` remains the managed tree's only writer. `tug_read` accepts
 `target: "workspace"|"scratch"` and returns at most 64 Ki characters per call, 2000 lines by
 default; a file above 8 MiB is `TOO_LARGE` and points at `tug_run` with head/tail/grep or at
-`tug_download`. `tug_write` and `tug_edit` are scratch-only, publish atomically at mode 0600, and
-cap permission previews at 2048 characters. An edit replaces exactly one occurrence, never creates
-a file, and accepts an optional `expectedDigest`; it is not a compare-and-swap (a foreign writer
-between the read and the publish wins).
+`tug_download`. `tug_write` and `tug_edit` are scratch-only and publish at mode 0600 (an edited
+0755 script becomes 0600); write previews are 2048 characters and edit previews are 1024
+characters per side, with the edit snippet capped at 2 KiB. An edit replaces exactly one
+occurrence, never creates a file, and accepts an optional `expectedDigest`; the published target
+is always either the previous or the new content, never partial, and an abort before the commit
+request leaves it unchanged. It is not a compare-and-swap (a foreign writer between the read and
+the publish wins).
 
 ### Nix (optional)
 

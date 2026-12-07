@@ -31,6 +31,8 @@ export type {
 } from './config.js';
 export { TugError, friendlyErrorMessage } from './errors.js';
 export {
+  EDIT_PREVIEW_CHARS,
+  EDIT_SNIPPET_MAX_CHARS,
   MODEL_TEXT_MAX_CHARS,
   PERMISSION_PREVIEW_CHARS,
   REMOTE_READ_DEFAULT_LINES,

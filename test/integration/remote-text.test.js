@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -82,34 +83,69 @@ describe('remote text bytes over the agent protocol', { skip: !available && `age
     assert.equal(read.size, Buffer.byteLength('replaced\n'));
   });
 
-  test('an abort leaves the target and no temporary file', async () => {
+  test('an abort leaves the target old-or-new, then the next write proceeds', async () => {
     const { workspaceId, root } = scratch('abort');
     const target = path.join(root, 'target.txt');
     fs.writeFileSync(target, 'original\n');
+    const big = 'a'.repeat(4 * 1024 * 1024);
     const controller = new AbortController();
     const upload = putRemoteBytes(client, {
       workspaceId,
       root,
       path: 'target.txt',
-      bytes: Buffer.alloc(4 * 1024 * 1024, 0x61),
+      bytes: Buffer.from(big),
       overwrite: true,
       signal: controller.signal,
     });
     controller.abort();
-    await upload.catch(() => {});
+    let rejection;
+    try {
+      await upload;
+    } catch (error) {
+      rejection = error;
+    }
+    assert.ok(rejection, 'the aborted upload rejects');
+    assert.equal(rejection.code, 'CANCELLED');
     // The plugin closes the connection on abort; the agent drops every upload temporary with it.
     client.close();
     client = await connectProcess(binary);
     await new Promise((resolve) => setTimeout(resolve, 200));
     const content = fs.readFileSync(target, 'utf8');
     assert.ok(
-      content === 'original\n' || content === 'a'.repeat(4 * 1024 * 1024),
+      content === 'original\n' || content === big,
       'the target is either untouched or fully published',
     );
     assert.deepEqual(
       fs.readdirSync(root).filter((name) => name.startsWith('.tug-upload-')),
       [],
     );
+
+    // A signal aborted before the request rejects deterministically and leaves the target alone.
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(
+      putRemoteBytes(client, {
+        workspaceId,
+        root,
+        path: 'target.txt',
+        bytes: Buffer.from('never\n'),
+        overwrite: true,
+        signal: aborted.signal,
+      }),
+      (error) => error.code === 'CANCELLED',
+    );
+    assert.equal(fs.readFileSync(target, 'utf8'), content);
+
+    // The same path is writable afterwards.
+    const next = await putRemoteBytes(client, {
+      workspaceId,
+      root,
+      path: 'target.txt',
+      bytes: Buffer.from('next\n'),
+      overwrite: true,
+    });
+    assert.equal(fs.readFileSync(target, 'utf8'), 'next\n');
+    assert.equal(next.digest, `sha256:${crypto.createHash('sha256').update('next\n').digest('hex')}`);
   });
 
   test('a symlink target is PATH_UNSAFE', async () => {
@@ -157,6 +193,33 @@ describe('remote text bytes over the agent protocol', { skip: !available && `age
       (error) => error.code === 'TOO_LARGE'
         && error.details.size === 10
         && error.details.max === 4,
+    );
+  });
+
+  test('a missing read is NOT_FOUND and a symlink read is PATH_UNSAFE', async () => {
+    const { workspaceId, root } = scratch('read-errors');
+    await assert.rejects(
+      getRemoteBytes(client, {
+        workspaceId,
+        root,
+        path: 'missing.txt',
+        unmanaged: true,
+        maxBytes: 1024,
+      }),
+      (error) => error.code === 'NOT_FOUND' && error.details.path === 'missing.txt',
+    );
+    const outside = path.join(base, 'outside-read.txt');
+    fs.writeFileSync(outside, 'outside\n');
+    fs.symlinkSync(outside, path.join(root, 'link.txt'));
+    await assert.rejects(
+      getRemoteBytes(client, {
+        workspaceId,
+        root,
+        path: 'link.txt',
+        unmanaged: true,
+        maxBytes: 1024,
+      }),
+      (error) => error.code === 'PATH_UNSAFE',
     );
   });
 

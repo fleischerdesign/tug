@@ -37,12 +37,14 @@ require a protocol change. Protocol 1.3 must keep working against 0.16.x agents.
    `transfer.get` (the collected bytes are re-hashed against the agent's digest), applies exactly
    one literal occurrence of `oldString`, and publishes the result with `overwrite: true`. No fuzzy
    or whitespace matching and no `replaceAll` in v1. The content basis is therefore the
-   digest-verified bytes plus one replacement; the publish is atomic and an abort leaves the target
-   unchanged. Tug's own writes to one path serialize in this plugin process through
-   `withRemotePathLock`; different paths never block each other. The optional `expectedDigest`
-   refuses a file that changed before the edit (`CONTENT_CHANGED`, nothing written), but the whole
-   operation is **not** a compare-and-swap: a foreign process writing between the read and the
-   publish wins (last writer wins).
+   digest-verified bytes plus one replacement. The published target is always either the previous
+   or the new content, never partial; an abort before the commit request leaves it unchanged;
+   after the commit request the agent may still publish. The file is published at mode 0600, so an
+   edited 0755 script becomes 0600. Tug's own writes to one path serialize in this plugin process
+   through `withRemotePathLock`; different paths never block each other. The optional
+   `expectedDigest` refuses a file that changed before the edit (`CONTENT_CHANGED`, nothing
+   written), but the whole operation is **not** a compare-and-swap: a foreign process writing
+   between the read and the publish wins (last writer wins).
 5. **Permissions.** `tug_read` asks `tug.read` with the endpoint identity, root, path and replica.
    `tug_write` and `tug_edit` share `tug.write` with the endpoint identity, root and path; an edit's
    metadata adds the old and new previews (1024 characters each), byte counts and expected digest.
@@ -60,8 +62,8 @@ require a protocol change. Protocol 1.3 must keep working against 0.16.x agents.
 - The edit guarantee is honest about its limit: Tug serializes its own writes in one process, but a
   foreign writer can still race the read and publish. Callers that need stronger protection pass
   `expectedDigest` and accept the residual race.
-- Uploads and text writes publish at mode 0600; the agent enforces the root boundary and refuses
-  symlinks and missing parents with `PATH_UNSAFE`.
+- Uploads and text writes publish at mode 0600 (an edited 0755 script becomes 0600); the agent
+  enforces the root boundary and refuses symlinks and missing parents with `PATH_UNSAFE`.
 
 ## Alternatives rejected
 

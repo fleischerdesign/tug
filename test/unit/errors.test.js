@@ -48,12 +48,13 @@ describe('friendly errors', () => {
       })),
       /nothing was written/,
     );
-    assert.match(
+    assert.equal(
       friendlyErrorMessage(new AgentError(
         'PATH_UNSAFE',
         'path "a/b.txt" is not accessible below the root: No such file or directory (os error 2)',
       )),
-      /mkdir/,
+      'path "a/b.txt" is not accessible below the root: No such file or directory (os error 2)',
+      'the generic reader path must not add a mkdir hint',
     );
   });
 });

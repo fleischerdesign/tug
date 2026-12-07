@@ -49,6 +49,7 @@ import {
   applyEdit,
   assertEditableText,
   editSnippet,
+  EDIT_PREVIEW_CHARS,
   lineWindow,
   PERMISSION_PREVIEW_CHARS,
   REMOTE_READ_DEFAULT_LINES,
@@ -280,13 +281,21 @@ function progressReporter(context?: ToolContext): (update: Record<string, unknow
   };
 }
 
-async function withClient<T>(
+type ConnectHost = typeof connectHost;
+
+export interface PluginSetupOptions {
+  /** Test seam: replace the agent connection factory. The OpenCode runtime passes no options. */
+  readonly connect?: ConnectHost;
+}
+
+async function withClientBase<T>(
   host: HostConfig,
   context: ToolContext | undefined,
-  run: (client: Awaited<ReturnType<typeof connectHost>>) => Promise<T>,
-  options: { closeOnAbort?: boolean } = {},
+  run: (client: Awaited<ReturnType<ConnectHost>>) => Promise<T>,
+  options: { closeOnAbort?: boolean; connect?: ConnectHost } = {},
 ): Promise<T> {
-  const client = await connectHost(host, connectionOptionsFor(host.transport, agentPath()));
+  const connect = options.connect ?? connectHost;
+  const client = await connect(host, connectionOptionsFor(host.transport, agentPath()));
   if (context?.signal?.aborted) {
     client.close();
     throw new AgentError('CANCELLED', 'operation cancelled');
@@ -504,9 +513,16 @@ export function storedJobOutput(record: StoredJob): Record<string, unknown> {
 
 export default {
   id: 'tug',
-  async setup(ctx: PluginContext): Promise<() => Promise<void>> {
+  async setup(ctx: PluginContext, options: PluginSetupOptions = {}): Promise<() => Promise<void>> {
     migrateControllerState();
     const scanOptions = scanCacheOptionsFor();
+    const connect = options.connect ?? connectHost;
+    const withClient = <T>(
+      host: HostConfig,
+      context: ToolContext | undefined,
+      run: (client: Awaited<ReturnType<ConnectHost>>) => Promise<T>,
+      clientOptions: { closeOnAbort?: boolean } = {},
+    ): Promise<T> => withClientBase(host, context, run, { ...clientOptions, connect });
     const registry = new BackgroundJobs(ctx, agentPath());
     await registry.recoverInterrupted();
     registry.watchSessionDeletion();
@@ -1389,9 +1405,9 @@ export default {
             });
           }
           const progress = progressReporter(context);
-          const result = await withClient(host, context, (client) => withRemotePathLock(
+          const result = await withRemotePathLock(
             remotePathKey(host, remotePath),
-            () => uploadFile(client, {
+            () => withClient(host, context, (client) => uploadFile(client, {
               workspaceId: config.name,
               root: host.root,
               path: remotePath,
@@ -1402,8 +1418,8 @@ export default {
               overwrite: input.overwrite === true,
               signal: context?.signal,
               onProgress: (update: TransferProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
-            }),
-          ));
+            })),
+          );
           return jsonResult({
             workspace: workspaceLabel(config),
             target: 'scratch',
@@ -1683,17 +1699,17 @@ export default {
             preview,
             previewTruncated: content.length > PERMISSION_PREVIEW_CHARS,
           });
-          const result = await withClient(host, context, (client) => withRemotePathLock(
+          const result = await withRemotePathLock(
             remotePathKey(host, remotePath),
-            () => putRemoteBytes(client, {
+            () => withClient(host, context, (client) => putRemoteBytes(client, {
               workspaceId: config.name,
               root: host.root,
               path: remotePath,
               bytes,
               overwrite,
               ...(context?.signal === undefined ? {} : { signal: context.signal }),
-            }),
-          ));
+            })),
+          );
           return jsonResult({
             workspace: workspaceLabel(config),
             target: 'scratch',
@@ -1716,7 +1732,7 @@ export default {
 
       tools.add({
         name: 'tug_edit',
-        description: 'Edit one UTF-8 text file in the session scratch space by replacing exactly one occurrence of oldString with newString. Scratch only; never creates a file (NOT_FOUND). The content basis is the digest-verified bytes returned by the agent\'s transfer.get plus one replacement; the publish is atomic and an abort leaves the target unchanged. Tug serializes its own writes to one path in this process, but this is not a compare-and-swap: a foreign process writing between the read and the publish wins (last writer wins). Pass expectedDigest from a prior read/edit/write to refuse a changed file before writing; without it the edit applies to the current bytes. No fuzzy or whitespace matching, and no replaceAll in this version.',
+        description: 'Edit one UTF-8 text file in the session scratch space by replacing exactly one occurrence of oldString with newString. Scratch only; never creates a file (NOT_FOUND). The content basis is the digest-verified bytes returned by the agent\'s transfer.get plus one replacement. The published target is always either the previous or the new content, never partial; an abort before the commit request leaves it unchanged; after the commit request the agent may still publish. The file is published at mode 0600, so an edited 0755 script becomes 0600. Tug serializes its own writes to one path in this process, but this is not a compare-and-swap: a foreign process writing between the read and the publish wins (last writer wins). Pass expectedDigest from a prior read/edit/write to refuse a changed file before writing; without it the edit applies to the current bytes. No fuzzy or whitespace matching, and no replaceAll in this version.',
         options: { codemode: false, permission: 'tug.write' },
         input: schema({
           host: string,
@@ -1782,15 +1798,15 @@ export default {
             host: host.alias,
             endpoint,
             path: remotePath,
-            oldPreview: oldString.slice(0, 1024),
-            newPreview: newString.slice(0, 1024),
+            oldPreview: oldString.slice(0, EDIT_PREVIEW_CHARS),
+            newPreview: newString.slice(0, EDIT_PREVIEW_CHARS),
             oldBytes: Buffer.byteLength(oldString),
             newBytes: Buffer.byteLength(newString),
             expectedDigest: expectedDigest ?? null,
           });
-          const result = await withClient(host, context, (client) => withRemotePathLock(
+          const result = await withRemotePathLock(
             remotePathKey(host, remotePath),
-            async () => {
+            () => withClient(host, context, async (client) => {
               const fetched = await getRemoteBytes(client, {
                 workspaceId: config.name,
                 root: host.root,
@@ -1821,8 +1837,8 @@ export default {
                 ...(context?.signal === undefined ? {} : { signal: context.signal }),
               });
               return { fetched, applied, put, bytes };
-            },
-          ));
+            }),
+          );
           return jsonResult({
             workspace: workspaceLabel(config),
             target: 'scratch',

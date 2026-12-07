@@ -13,6 +13,10 @@ export const MODEL_TEXT_MAX_CHARS = 64 * 1024;
 export const REMOTE_READ_DEFAULT_LINES = 2000;
 /** Permission cards show at most this much of the content they would write. */
 export const PERMISSION_PREVIEW_CHARS = 2048;
+/** An edit card shows this much of each side. */
+export const EDIT_PREVIEW_CHARS = 1024;
+/** The edit result shows the new region plus context, capped at this many characters. */
+export const EDIT_SNIPPET_MAX_CHARS = 2 * 1024;
 function lineEndingOf(text) {
     let crlf = 0;
     let lf = 0;
@@ -195,11 +199,19 @@ export function findOccurrences(text, needle, limit = 10) {
         return { count: 0, lines: [] };
     let count = 0;
     const lines = [];
+    let line = 1;
+    let scanned = 0;
     let index = text.indexOf(needle);
     while (index !== -1) {
         count += 1;
         if (lines.length < limit) {
-            const line = lineNumberAt(text, index);
+            // Advance the line cursor only over the span since the previous match. This keeps the whole
+            // scan linear even when every match sits on one very long line and dedup keeps the list short.
+            for (let cursor = scanned; cursor < index; cursor += 1) {
+                if (text.charCodeAt(cursor) === 10)
+                    line += 1;
+            }
+            scanned = index;
             if (!lines.includes(line))
                 lines.push(line);
         }
@@ -212,9 +224,15 @@ function candidateLines(text, oldString) {
     if (firstLine === undefined)
         return [];
     const lines = [];
+    let line = 1;
+    let scanned = 0;
     let index = text.indexOf(firstLine);
     while (index !== -1 && lines.length < 5) {
-        const line = lineNumberAt(text, index);
+        for (let cursor = scanned; cursor < index; cursor += 1) {
+            if (text.charCodeAt(cursor) === 10)
+                line += 1;
+        }
+        scanned = index;
         if (!lines.includes(line))
             lines.push(line);
         index = text.indexOf(firstLine, index + 1);
@@ -264,11 +282,32 @@ export function applyEdit(file, oldString, newString) {
         totalLines: countTextLines(text),
     };
 }
-/** The new region plus three lines of context, capped at `maxChars`. */
-export function editSnippet(text, startLine, endLine, contextLines = 3, maxChars = 2 * 1024) {
-    const first = Math.max(1, startLine - contextLines);
-    const last = endLine + contextLines;
-    const limit = Math.max(1, last - first + 1);
-    return lineWindow(text, first, limit, maxChars).text;
+/** The new region plus three lines of context, capped at `maxChars`. The region is included first. */
+export function editSnippet(text, startLine, endLine, contextLines = 3, maxChars = EDIT_SNIPPET_MAX_CHARS) {
+    const total = countTextLines(text);
+    if (total === 0 || maxChars < 1)
+        return '';
+    const regionStart = Math.min(Math.max(1, startLine), total);
+    const regionEnd = Math.min(Math.max(regionStart, endLine), total);
+    const region = lineWindow(text, regionStart, regionEnd - regionStart + 1, maxChars).text;
+    if (region.length >= maxChars)
+        return region;
+    let snippet = region;
+    // Context closest to the region wins the remaining budget.
+    const firstContext = Math.max(1, regionStart - contextLines);
+    for (let line = regionStart - 1; line >= firstContext; line -= 1) {
+        const lineText = lineWindow(text, line, 1, text.length + 1).text;
+        if (snippet.length + lineText.length > maxChars)
+            break;
+        snippet = lineText + snippet;
+    }
+    const lastContext = Math.min(total, regionEnd + contextLines);
+    for (let line = regionEnd + 1; line <= lastContext; line += 1) {
+        const lineText = lineWindow(text, line, 1, text.length + 1).text;
+        if (snippet.length + lineText.length > maxChars)
+            break;
+        snippet += lineText;
+    }
+    return snippet;
 }
 //# sourceMappingURL=remote-text.js.map

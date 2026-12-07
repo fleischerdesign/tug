@@ -1011,4 +1011,70 @@ describe('remote text bytes', () => {
       (error) => error.code === 'BLOB_CORRUPT',
     );
   });
+
+  test('a missing read is NOT_FOUND, while a symlink stays PATH_UNSAFE', async () => {
+    const makeClient = (message) => ({
+      info: { capabilities: { transfer: 1 } },
+      request: async (method, params) => {
+        if (method === 'workspace.open') {
+          return { generation: 0, manifestDigest: '', recovery: false, root: params.root, state: 'UNMANAGED' };
+        }
+        if (method === 'transfer.get') throw new AgentError('PATH_UNSAFE', message);
+        throw new Error(`unexpected ${method}`);
+      },
+      collect: async () => {
+        throw new Error('a failed open must not collect');
+      },
+    });
+    await assert.rejects(
+      getRemoteBytes(makeClient('path "missing.txt" is not accessible below the root: No such file or directory (os error 2)'), {
+        workspaceId: 'w',
+        root: '/scratch',
+        path: 'missing.txt',
+        unmanaged: true,
+        maxBytes: 1024,
+      }),
+      (error) => error.code === 'NOT_FOUND' && error.details.path === 'missing.txt',
+    );
+    await assert.rejects(
+      getRemoteBytes(makeClient('path "link.txt" contains a symlink'), {
+        workspaceId: 'w',
+        root: '/scratch',
+        path: 'link.txt',
+        unmanaged: true,
+        maxBytes: 1024,
+      }),
+      (error) => error.code === 'PATH_UNSAFE',
+    );
+  });
+
+  test('a write with a missing parent keeps PATH_UNSAFE and the mkdir hint', async () => {
+    const client = {
+      info: { capabilities: { transfer: 1 } },
+      request: async (method, params) => {
+        if (method === 'workspace.open') {
+          return { generation: 0, manifestDigest: '', recovery: false, root: params.root, state: 'UNMANAGED' };
+        }
+        if (method === 'transfer.put') {
+          throw new AgentError(
+            'PATH_UNSAFE',
+            'path "missing/dir/file.txt" is not accessible below the root: No such file or directory (os error 2)',
+          );
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+      upload: async () => {
+        throw new Error('a failed put must not upload');
+      },
+    };
+    await assert.rejects(
+      putRemoteBytes(client, {
+        workspaceId: 'w',
+        root: '/scratch',
+        path: 'missing/dir/file.txt',
+        bytes: Buffer.from('x'),
+      }),
+      (error) => error.code === 'PATH_UNSAFE' && /mkdir/.test(error.message),
+    );
+  });
 });
