@@ -57,6 +57,20 @@ describe('friendly errors', () => {
       'the generic reader path must not add a mkdir hint',
     );
   });
+
+  test('explains DEST_EXISTS from the agent and from the controller pre-check', () => {
+    const expected = 'remote-text-check/note.txt already exists and was not overwritten. Use tug_edit to change it (or a tool with an overwrite option).';
+    assert.equal(
+      friendlyErrorMessage(new AgentError('DEST_EXISTS', 'remote-text-check/note.txt')),
+      expected,
+    );
+    assert.equal(
+      friendlyErrorMessage(new AgentError('DEST_EXISTS', 'remote-text-check/note.txt exists; pass overwrite')),
+      expected,
+      'the controller message must not be repeated into a double "exists"',
+    );
+    assert.doesNotMatch(expected, /pass overwrite/);
+  });
 });
 
 test('new agent error codes have stable exit codes', () => {

@@ -284,7 +284,9 @@ It has no source tree and no normal sync lifecycle. On a replica-pool agent it i
 keeps the previous managed empty-workspace registration. If a pre-0.13 agent created managed state
 for the same `scratch-` id and root, the first unmanaged open converts it once by renaming the state
 directory to `<id>.managed-legacy` and removing its `state.json` marker. A non-scratch id is never
-converted. Upload a file into scratch, run a command there, then download the result. The same `scratch` id is stable for the session. A command may still access absolute paths
+converted. A controller that finds an older entry registered at its pre-0.16
+`~/.cache/openchamber-fleet/scratch/<hash>` root adopts that registered root instead of failing;
+new scratch ids use `~/.cache/tug/scratch/<hash>`. Upload a file into scratch, run a command there, then download the result. The same `scratch` id is stable for the session. A command may still access absolute paths
 such as `/tmp`; scratch is the safe default working directory, not a sandbox. The agent's
 `transfer.put` is a root-relative file write; "uploads only into scratch" is enforced by the CLI and
 plugin, not by a separate agent identity. Scratch persists until its directory and agent state are

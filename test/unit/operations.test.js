@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, openWorkspaceUnmanaged, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, resetScratchRootWarningsForTest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
 import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 
@@ -45,6 +45,174 @@ describe('scratch space preflight', () => {
       { refuseLowSpace: false },
     ));
     assert.doesNotThrow(() => checkScratchSpace(undefined));
+  });
+});
+
+describe('pre-0.16 scratch root adoption', () => {
+  const workspaceId = 'scratch-abc123';
+  const configured = '/home/user/.cache/tug/scratch/abc123';
+  const registered = '/home/user/.cache/openchamber-fleet/scratch/abc123';
+  const opened = (root) => ({ generation: 0, manifestDigest: '', recovery: false, root, state: 'UNMANAGED' });
+  const conflict = (oldRoot, newRoot) => new AgentError(
+    'WORKSPACE_ROOT_CONFLICT',
+    `scratch workspace ${workspaceId} is registered at ${oldRoot} not ${newRoot}`,
+  );
+
+  function scripted(handler) {
+    const calls = [];
+    const client = {
+      request: async (method, params) => {
+        calls.push([method, params]);
+        return handler(method, params, calls);
+      },
+    };
+    return { client, calls };
+  }
+
+  function warnOnce(run) {
+    const warnings = [];
+    const warn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    return run().finally(() => { console.warn = warn; }).then((result) => ({ result, warnings }));
+  }
+
+  test('adopts the registered scratch root after a conflict', async () => {
+    resetScratchRootWarningsForTest();
+    const { client, calls } = scripted((method, params, seen) => {
+      if (method === 'workspace.open') {
+        if (params.root === configured) throw conflict(registered, configured);
+        return opened(params.root);
+      }
+      if (method === 'workspace.list') return { workspaces: [{ workspaceId, root: registered, kind: 'scratch' }] };
+      throw new Error(`unexpected ${method}`);
+    });
+    const { result, warnings } = await warnOnce(
+      () => openWorkspaceUnmanaged(client, workspaceId, configured),
+    );
+    assert.equal(result.root, registered);
+    const opens = calls.filter(([method]) => method === 'workspace.open');
+    assert.deepEqual(opens.map(([, params]) => params.root), [configured, registered]);
+    assert.deepEqual(opens.map(([, params]) => params.unmanaged), [true, true]);
+    assert.equal(calls.filter(([method]) => method === 'workspace.list').length, 1);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /pre-0\.16 scratch root/);
+  });
+
+  test('warns once per workspace id across repeated opens', async () => {
+    resetScratchRootWarningsForTest();
+    const call = () => {
+      const { client } = scripted((method, params) => {
+        if (method === 'workspace.open') {
+          if (params.root === configured) throw conflict(registered, configured);
+          return opened(params.root);
+        }
+        if (method === 'workspace.list') return { workspaces: [{ workspaceId, root: registered, kind: 'scratch' }] };
+        throw new Error(`unexpected ${method}`);
+      });
+      return openWorkspaceUnmanaged(client, workspaceId, configured);
+    };
+    const warnings = [];
+    const warn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(' '));
+    try {
+      await call();
+      await call();
+    } finally {
+      console.warn = warn;
+    }
+    assert.equal(warnings.length, 1);
+  });
+
+  test('keeps the conflict for a registered root with a different digest', async () => {
+    const other = '/home/user/.cache/openchamber-fleet/scratch/other456';
+    const { client, calls } = scripted((method, params) => {
+      if (method === 'workspace.open') throw conflict(other, configured);
+      if (method === 'workspace.list') return { workspaces: [{ workspaceId, root: other, kind: 'scratch' }] };
+      throw new Error(`unexpected ${method}`);
+    });
+    await assert.rejects(
+      openWorkspaceUnmanaged(client, workspaceId, configured),
+      (error) => error.code === 'WORKSPACE_ROOT_CONFLICT'
+        && error.message.includes(`registered at ${other} not ${configured}`),
+    );
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.open', 'workspace.list']);
+  });
+
+  test('keeps the conflict for a registered root outside a scratch directory', async () => {
+    const other = '/home/user/.cache/openchamber-fleet/cache/abc123';
+    const { client, calls } = scripted((method, params) => {
+      if (method === 'workspace.open') throw conflict(other, configured);
+      if (method === 'workspace.list') return { workspaces: [{ workspaceId, root: other, kind: 'scratch' }] };
+      throw new Error(`unexpected ${method}`);
+    });
+    await assert.rejects(
+      openWorkspaceUnmanaged(client, workspaceId, configured),
+      (error) => error.code === 'WORKSPACE_ROOT_CONFLICT',
+    );
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.open', 'workspace.list']);
+  });
+
+  test('keeps the conflict when the list has no entry for the id', async () => {
+    const { client, calls } = scripted((method) => {
+      if (method === 'workspace.open') throw conflict(registered, configured);
+      if (method === 'workspace.list') return { workspaces: [{ workspaceId: 'scratch-other', root: registered, kind: 'scratch' }] };
+      throw new Error(`unexpected ${method}`);
+    });
+    await assert.rejects(
+      openWorkspaceUnmanaged(client, workspaceId, configured),
+      (error) => error.code === 'WORKSPACE_ROOT_CONFLICT',
+    );
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.open', 'workspace.list']);
+  });
+
+  test('keeps the conflict when the list call fails', async () => {
+    const { client, calls } = scripted((method) => {
+      if (method === 'workspace.open') throw conflict(registered, configured);
+      if (method === 'workspace.list') throw new AgentError('INTERNAL', 'list unavailable');
+      throw new Error(`unexpected ${method}`);
+    });
+    await assert.rejects(
+      openWorkspaceUnmanaged(client, workspaceId, configured),
+      (error) => error.code === 'WORKSPACE_ROOT_CONFLICT',
+    );
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.open', 'workspace.list']);
+  });
+
+  test('a different error code does not call the list', async () => {
+    const { client, calls } = scripted((method) => {
+      if (method === 'workspace.open') throw new AgentError('WORKSPACE_BUSY', 'busy');
+      throw new Error(`unexpected ${method}`);
+    });
+    await assert.rejects(
+      openWorkspaceUnmanaged(client, workspaceId, configured),
+      (error) => error.code === 'WORKSPACE_BUSY',
+    );
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.open']);
+  });
+
+  test('a successful first open calls no list', async () => {
+    const { client, calls } = scripted((method, params) => {
+      if (method === 'workspace.open') return opened(params.root);
+      throw new Error(`unexpected ${method}`);
+    });
+    const result = await openWorkspaceUnmanaged(client, workspaceId, configured);
+    assert.equal(result.root, configured);
+    assert.deepEqual(calls.map(([method]) => method), ['workspace.open']);
+  });
+
+  test('the adopted open still runs the scratch space preflight', async () => {
+    const { client } = scripted((method, params) => {
+      if (method === 'workspace.open') {
+        if (params.root === configured) throw conflict(registered, configured);
+        return { ...opened(params.root), space: { freeBytes: 0, totalBytes: 10 ** 12 } };
+      }
+      if (method === 'workspace.list') return { workspaces: [{ workspaceId, root: registered, kind: 'scratch' }] };
+      throw new Error(`unexpected ${method}`);
+    });
+    await assert.rejects(
+      openWorkspaceUnmanaged(client, workspaceId, configured),
+      (error) => error.code === 'DISK_FULL',
+    );
   });
 });
 
