@@ -47,7 +47,7 @@ SSH stdio or tug-iroh  ───────────────────
    `cargo install --path agent`, and put it on the SSH user's `PATH`. `ssh` and `git` are required
    there. For an iroh host, install `tug-connector` and enable the NixOS module instead; see
    [docs/connector.md](docs/connector.md).
-4. Open the Tug panel, add the host and project, and use the thirteen tools from any OpenCode session.
+4. Open the Tug panel, add the host and project, and use the sixteen tools from any OpenCode session.
    Normal work uses `tug_run`: it scans the local checkout once, synchronizes the workspace when it
    changed, then executes one command there.
 
