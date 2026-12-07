@@ -134,31 +134,40 @@ by default since 0.16.5); `verify` hashes every file on every scan and reports a
 - Commands run with the remote user's full privileges. Use a dedicated user if that matters.
 - Secrets inside the workspace are replicated. Exclude them or keep them out of the tree.
 - OpenCode permissions are policy checks, not a sandbox. The policy-driven tool actions are
-  `tug.init`, `tug.sync`, `tug.own`, `tug.run`, `tug.recover`, `tug.job.cancel`, `tug.gc`,
-  `tug.processes`, `tug.upload` and `tug.download`; `shell`, `read`, `edit` and
-  `external_directory` remain the standard host permissions. `tug_init` asks `tug.init` with the
-  project id, canonical root, project file, source, selected hosts and endpoint identities,
-  requires, excludes and environment variable names only; a denial leaves no file. `tug_run`
-  evaluates a host/cwd/env-key descriptor under `tug.run` and the exact argv under `shell`;
-  execution-sensitive environment overrides must be declared in the project configuration.
-  `tug_upload` evaluates the canonical source under `read`, `external_directory`
+  `tug.init`, `tug.sync`, `tug.own`, `tug.run`, `tug.read`, `tug.write`, `tug.recover`,
+  `tug.job.cancel`, `tug.gc`, `tug.processes`, `tug.upload` and `tug.download`; `shell`, `read`,
+  `edit` and `external_directory` remain the standard host permissions. `tug_init` asks `tug.init`
+  with the project id, canonical root, project file, source, selected hosts and endpoint
+  identities, requires, excludes and environment variable names only; a denial leaves no file.
+  `tug_run` evaluates a host/cwd/env-key descriptor under `tug.run` and the exact argv under
+  `shell`; execution-sensitive environment overrides must be declared in the project
+  configuration. `tug_upload` evaluates the canonical source under `read`, `external_directory`
   and `tug.upload`; `tug_download` evaluates the same canonical local target under `edit`,
-  `external_directory` and `tug.download`. `tug_fetch` canonicalizes the final local path and
-  evaluates it under `edit` and `external_directory`. `tug_status` with `processes: true` asks
-  `tug.processes` before it connects. `tug_sync` apply asks `tug.sync`; an
-  ownership grant additionally asks `tug.own` with the read-only plan's matcher digest, foreign
-  digest, count and sample paths, so allowing `tug.sync` does not imply consent to delete or
-  overwrite foreign paths. `tug_recover` and `tug.job.cancel` use dedicated actions. Planning never
-  adopts a directory; `adopt` is CLI-only. 0.16.3 removed the model-facing `tug_exec` tool; the
-  `tug.exec` descriptor is kept so saved approvals stay inert, and the CLI `tug exec` alias has no
-  OpenCode permission layer. Human-only operations have no model-facing permission
-  key: host registry add/retarget/allow/pool limits, `--adopt`, `--accept-root`, `tug default`,
-  `scope: "name"` and `--force`. A trusted user can set `permissionDefaultMode: auto` or explicit
-  allow rules; strict users keep the asks.
+  `external_directory` and `tug.download`. `tug_read` asks `tug.read` with the endpoint identity,
+  root, path and replica. `tug_write` and `tug_edit` ask `tug.write` with the endpoint identity,
+  root and path; an edit adds the old and new previews (1024 characters each), byte counts and
+  expected digest. Both text writes are scratch-only and publish at mode 0600; the managed tree
+  keeps `sync` as its only writer. An edit's content basis is the digest-verified `transfer.get`
+  bytes plus one replacement; its publish is atomic, an abort leaves the target unchanged, and
+  Tug's own writes to one path serialize in this process. It is not a compare-and-swap: a foreign
+  process writing between the read and the publish wins (last writer wins). `tug_fetch`
+  canonicalizes the final local path and evaluates it under `edit` and `external_directory`.
+  `tug_status` with `processes: true` asks `tug.processes` before it connects. `tug_sync` apply
+  asks `tug.sync`; an ownership grant additionally asks `tug.own` with the read-only plan's
+  matcher digest, foreign digest, count and sample paths, so allowing `tug.sync` does not imply
+  consent to delete or overwrite foreign paths. `tug_recover` and `tug.job.cancel` use dedicated
+  actions. Planning never adopts a directory; `adopt` is CLI-only. 0.16.3 removed the model-facing
+  `tug_exec` tool; the `tug.exec` descriptor is kept so saved approvals stay inert, and the CLI
+  `tug exec` alias has no OpenCode permission layer. Human-only operations have no model-facing
+  permission key: host registry add/retarget/allow/pool limits, `--adopt`, `--accept-root`,
+  `tug default`, `scope: "name"` and `--force`. A trusted user can set
+  `permissionDefaultMode: auto` or explicit allow rules; strict users keep the asks.
 - `allow` is controller policy, not an agent sandbox. The agent's transfer handler writes below the
   workspace root it was given; "uploads only into scratch" follows from the controller choosing the
-  scratch root, not from a second agent-side identity. A legacy project file cannot silently bind an
-  existing registry alias to another SSH target; normal loading refuses the conflict.
+  scratch root, not from a second agent-side identity. Every upload and text write publishes at
+  mode 0600, and the agent refuses a symlink or a missing parent with `PATH_UNSAFE`. A legacy
+  project file cannot silently bind an existing registry alias to another SSH target; normal
+  loading refuses the conflict.
 - Scratch is host access, not isolation. A scratch command runs as the agent's user and can read and
   write any replica, including managed ones. Claims coordinate Tug operations; they do not confine
   commands. A process started in a replica root outside a claim is outside the model and may be

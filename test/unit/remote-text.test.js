@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { describe, test } from 'node:test';
 import {
   MODEL_TEXT_MAX_CHARS,
@@ -283,4 +284,11 @@ describe('editSnippet', () => {
     const snippet = editSnippet(`${'a'.repeat(3000)}\n`, 1, 1);
     assert.equal(snippet.length, 2048);
   });
+});
+
+test('README documents the remote text limits', () => {
+  const readme = fs.readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
+  for (const value of ['8 MiB', '64 Ki characters', '2000 lines', '2048 characters']) {
+    assert.ok(readme.includes(value), `README must state ${value}`);
+  }
 });
