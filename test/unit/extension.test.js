@@ -35,6 +35,7 @@ describe('OpenChamber extension package', () => {
       'tug_status',
       'tug_sync',
       'tug_upload',
+      'tug_write',
     ]);
     assert.equal(parsed.manifest.contributes.opencodePlugin, 'plugin');
     assert.equal(parsed.manifest.contributes.service.entry, 'service/main.js');
@@ -54,7 +55,7 @@ describe('OpenChamber extension package', () => {
       session: { get: async () => ({ location: { directory: process.cwd() } }), synthetic: async () => ({}) },
     });
     try {
-      assert.equal(tools.length, 14);
+      assert.equal(tools.length, 15);
       assert.equal(tools.some((tool) => tool.name === 'tug_exec'), false);
       assert.ok(tools.every((tool) => tool.output));
     } finally {

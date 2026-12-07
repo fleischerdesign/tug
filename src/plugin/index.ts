@@ -34,6 +34,7 @@ import {
   execCommand,
   recoverWorkspace,
   poolStatus,
+  putRemoteBytes,
   status,
   storeGc,
   syncWorkspace,
@@ -41,7 +42,16 @@ import {
 } from '../protocol/operations.js';
 import type { ExecProgress, SyncProgress, TransferProgress } from '../protocol/operations.js';
 import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
-import { decodeText, lineWindow, REMOTE_READ_DEFAULT_LINES, REMOTE_TEXT_MAX_FILE_BYTES } from '../remote-text.js';
+import {
+  countTextLines,
+  decodeText,
+  encodeText,
+  lineWindow,
+  PERMISSION_PREVIEW_CHARS,
+  REMOTE_READ_DEFAULT_LINES,
+  REMOTE_TEXT_MAX_FILE_BYTES,
+} from '../remote-text.js';
+import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
 import type { PermissionInput, PluginContext, SessionInfo, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
 
@@ -1376,18 +1386,21 @@ export default {
             });
           }
           const progress = progressReporter(context);
-          const result = await withClient(host, context, (client) => uploadFile(client, {
-            workspaceId: config.name,
-            root: host.root,
-            path: remotePath,
-            source,
-            unmanaged: true,
-            expectedDev: sourceIdentity.dev,
-            expectedIno: sourceIdentity.ino,
-            overwrite: input.overwrite === true,
-            signal: context?.signal,
-            onProgress: (update: TransferProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
-          }));
+          const result = await withClient(host, context, (client) => withRemotePathLock(
+            remotePathKey(host, remotePath),
+            () => uploadFile(client, {
+              workspaceId: config.name,
+              root: host.root,
+              path: remotePath,
+              source,
+              unmanaged: true,
+              expectedDev: sourceIdentity.dev,
+              expectedIno: sourceIdentity.ino,
+              overwrite: input.overwrite === true,
+              signal: context?.signal,
+              onProgress: (update: TransferProgress) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
+            }),
+          ));
           return jsonResult({
             workspace: workspaceLabel(config),
             target: 'scratch',
@@ -1601,6 +1614,96 @@ export default {
             target: selected,
             bytes: result.fetched.size,
             digest: result.fetched.digest,
+          });
+        },
+      });
+
+      tools.add({
+        name: 'tug_write',
+        description: 'Write one UTF-8 text file into the session scratch space on a host. Scratch only: the managed tree is written only by sync. The publish is atomic (temporary file at mode 0600, fsync, rename or no-clobber hard link); overwrite=false refuses an existing path with DEST_EXISTS. The parent directory must already exist; create it with tug_run target="scratch" argv ["mkdir","-p",...]. Content is capped at 8 MiB and must be valid UTF-8 without NUL.',
+        options: { codemode: false, permission: 'tug.write' },
+        input: schema({
+          host: string,
+          path: string,
+          content: string,
+          overwrite: boolean,
+        }, ['host', 'path', 'content']),
+        output: output({
+          workspace: string,
+          target: string,
+          host: string,
+          path: string,
+          bytes: { type: 'number' },
+          digest: string,
+          lines: { type: 'number' },
+          overwrite: boolean,
+          statusLabel: string,
+        }, ['workspace', 'target', 'host', 'path', 'bytes', 'digest', 'lines', 'overwrite', 'statusLabel']),
+        async execute(input, context) {
+          if (typeof input.path !== 'string') {
+            throw new AgentError('INVALID_REQUEST', 'path is required');
+          }
+          if (typeof input.content !== 'string') {
+            throw new AgentError('INVALID_REQUEST', 'content is required');
+          }
+          if (input.overwrite !== undefined && typeof input.overwrite !== 'boolean') {
+            throw new AgentError('INVALID_REQUEST', 'overwrite must be a boolean');
+          }
+          let remotePath: string;
+          try {
+            remotePath = assertRelativePath(input.path);
+          } catch (error) {
+            throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
+          }
+          const bytes = encodeText(input.content);
+          const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+          const lines = countTextLines(input.content);
+          const overwrite = input.overwrite === true;
+          const config = await workspaceOfTarget(ctx, context, 'scratch');
+          const host = hostOf(config, input, 'transfer');
+          const endpoint = endpointIdentity(host.transport);
+          const preview = input.content.slice(0, PERMISSION_PREVIEW_CHARS);
+          await assertPermission(ctx, context, 'tug.write', [
+            `${host.alias}@${endpoint}:${host.root}:${remotePath}`,
+          ], {
+            workspace: workspaceLabel(config),
+            target: 'scratch',
+            host: host.alias,
+            path: remotePath,
+            bytes: bytes.length,
+            digest,
+            lines,
+            overwrite,
+            preview,
+            previewTruncated: input.content.length > PERMISSION_PREVIEW_CHARS,
+          });
+          const result = await withClient(host, context, (client) => withRemotePathLock(
+            remotePathKey(host, remotePath),
+            () => putRemoteBytes(client, {
+              workspaceId: config.name,
+              root: host.root,
+              path: remotePath,
+              bytes,
+              overwrite,
+              ...(context?.signal === undefined ? {} : { signal: context.signal }),
+            }),
+          ));
+          return jsonResult({
+            workspace: workspaceLabel(config),
+            target: 'scratch',
+            host: host.alias,
+            path: remotePath,
+            bytes: result.bytes,
+            digest: result.digest,
+            lines,
+            overwrite,
+            statusLabel: overwrite ? 'Overwritten' : 'Written',
+          }, {
+            host: host.alias,
+            target: 'scratch',
+            path: remotePath,
+            bytes: result.bytes,
+            digest: result.digest,
           });
         },
       });

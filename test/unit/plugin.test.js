@@ -119,7 +119,7 @@ describe('plugin scan cache adapter policy', () => {
 });
 
 describe('OpenCode plugin surface', () => {
-  test('registers the fourteen V2 tools with input and output schemas', async () => {
+  test('registers the fifteen V2 tools with input and output schemas', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
@@ -137,6 +137,7 @@ describe('OpenCode plugin surface', () => {
         'tug_status',
         'tug_sync',
         'tug_upload',
+        'tug_write',
       ]);
       for (const entry of tools) {
         assert.equal(entry.input.type, 'object');
@@ -504,6 +505,61 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(permissions[0].resources, [`node@test@127.0.0.1:1:${root}:a.txt:replica:auto`]);
       assert.equal(permissions[0].metadata.target, 'scratch');
       assert.equal(permissions[0].metadata.replicaId, null);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_write asks tug.write with bytes, digest, lines and a capped preview', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      const content = 'hello\nworld\n';
+      await assert.rejects(tool(tools, 'tug_write').execute({
+        host: 'node',
+        path: 'notes.txt',
+        content,
+      }, context));
+      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.write']);
+      const root = `~/.cache/tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}`;
+      assert.deepEqual(permissions[0].resources, [`node@test@127.0.0.1:1:${root}:notes.txt`]);
+      assert.equal(permissions[0].metadata.target, 'scratch');
+      assert.equal(permissions[0].metadata.bytes, 12);
+      assert.equal(permissions[0].metadata.lines, 2);
+      assert.equal(permissions[0].metadata.digest, `sha256:${crypto.createHash('sha256').update(content).digest('hex')}`);
+      assert.equal(permissions[0].metadata.overwrite, false);
+      assert.equal(permissions[0].metadata.preview, content);
+      assert.equal(permissions[0].metadata.previewTruncated, false);
+
+      const long = 'a'.repeat(3000);
+      await assert.rejects(tool(tools, 'tug_write').execute({
+        host: 'node',
+        path: 'long.txt',
+        content: long,
+      }, context));
+      assert.equal(permissions[1].metadata.preview.length, 2048);
+      assert.equal(permissions[1].metadata.previewTruncated, true);
+      assert.equal(permissions[1].metadata.lines, 1);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_write refuses over-cap or unrepresentable content before asking', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      await assert.rejects(
+        tool(tools, 'tug_write').execute({
+          host: 'node',
+          path: 'big.txt',
+          content: 'a'.repeat(8 * 1024 * 1024 + 1),
+        }, context),
+        (error) => error.code === 'TOO_LARGE',
+      );
+      await assert.rejects(
+        tool(tools, 'tug_write').execute({ host: 'node', path: 'nul.txt', content: 'a\0b' }, context),
+        (error) => error.code === 'INVALID_REQUEST',
+      );
+      assert.equal(permissions.length, 0);
     } finally {
       await cleanup();
     }

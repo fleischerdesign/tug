@@ -252,6 +252,43 @@
           }
         },
         {
+          "match": "tug_write",
+          "name": "Tug write",
+          "icon": "file-plus",
+          "title": "Tug write \u00b7 {input.host}",
+          "subtitle": "{output.path} \u00b7 {output.bytes} bytes",
+          "output": "card",
+          "card": {
+            "label": "{output.path}",
+            "title": "{output.statusLabel}",
+            "status": {
+              "value": "{output.statusLabel}",
+              "tones": {
+                "Written": "success",
+                "Overwritten": "warning"
+              }
+            },
+            "fields": [
+              {
+                "label": "Target",
+                "value": "{output.target}"
+              },
+              {
+                "label": "Lines",
+                "value": "{output.lines}"
+              },
+              {
+                "label": "Size",
+                "value": "{output.bytes} bytes"
+              },
+              {
+                "label": "SHA-256",
+                "value": "{output.digest}"
+              }
+            ]
+          }
+        },
+        {
           "match": "tug_job_status",
           "name": "Tug job",
           "icon": "time",
