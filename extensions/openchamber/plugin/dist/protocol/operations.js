@@ -130,15 +130,77 @@ export async function openWorkspaceReadOnly(client, workspaceId, root, signal) {
     throwIfAborted(signal);
     return result;
 }
+/** Scratch roots registered before 0.16; warn once per workspace id and process. */
+const warnedScratchRoots = new Set();
+/** Test seam: clear the once-per-process scratch-root warnings. */
+export function resetScratchRootWarningsForTest() {
+    warnedScratchRoots.clear();
+}
+/**
+ * A pre-0.16 scratch root: `<...>/scratch/<digest>` for `scratch-<digest>`. Anything else, including
+ * a different digest or a root below another directory, is not adopted.
+ */
+function isPre016ScratchRoot(workspaceId, root) {
+    if (!workspaceId.startsWith('scratch-'))
+        return false;
+    const digest = workspaceId.slice('scratch-'.length);
+    if (digest.length === 0)
+        return false;
+    const parent = path.posix.dirname(root);
+    return path.posix.basename(root) === digest && path.posix.basename(parent) === 'scratch';
+}
+/**
+ * A 0.16 root rename left old scratch entries registered at their pre-0.16 root. The agent keeps
+ * the root it registered, so adopt that root from the admin list instead of guessing from the
+ * conflict message. Returns undefined when the entry is missing, unreadable or not a scratch root.
+ */
+async function registeredScratchRoot(client, workspaceId) {
+    let list;
+    try {
+        list = await listWorkspaces(client);
+    }
+    catch {
+        return undefined;
+    }
+    const entry = list.workspaces.find((workspace) => workspace.workspaceId === workspaceId);
+    const root = entry?.root;
+    return typeof root === 'string' && isPre016ScratchRoot(workspaceId, root) ? root : undefined;
+}
 /** Register a root as unmanaged scratch; the agent creates no state directory or manifest. */
 export async function openWorkspaceUnmanaged(client, workspaceId, root, signal, idleMs, spaceOptions = {}) {
     throwIfAborted(signal);
-    const result = (await client.request('workspace.open', {
-        workspaceId,
-        root,
-        unmanaged: true,
-        ...(idleMs === undefined ? {} : { idleMs }),
-    }));
+    let result;
+    try {
+        result = (await client.request('workspace.open', {
+            workspaceId,
+            root,
+            unmanaged: true,
+            ...(idleMs === undefined ? {} : { idleMs }),
+        }));
+    }
+    catch (error) {
+        // A pre-0.16 entry can be an unmanaged `scratch.json` (WORKSPACE_ROOT_CONFLICT) or older
+        // managed state (WORKSPACE_MANAGED); both name the root the agent registered. An old managed
+        // scratch entry converts to unmanaged once the retry opens it at that root.
+        if (!(error instanceof AgentError)
+            || (error.code !== 'WORKSPACE_ROOT_CONFLICT' && error.code !== 'WORKSPACE_MANAGED')
+            || !error.message.includes('is registered at')) {
+            throw error;
+        }
+        const registered = await registeredScratchRoot(client, workspaceId);
+        if (registered === undefined)
+            throw error;
+        if (!warnedScratchRoots.has(workspaceId)) {
+            warnedScratchRoots.add(workspaceId);
+            console.warn(`tug: keeping the pre-0.16 scratch root ${registered} for ${workspaceId}; new scratch ids use ~/.cache/tug/scratch/<hash>`);
+        }
+        result = (await client.request('workspace.open', {
+            workspaceId,
+            root: registered,
+            unmanaged: true,
+            ...(idleMs === undefined ? {} : { idleMs }),
+        }));
+    }
     throwIfAborted(signal);
     checkScratchSpace(result.space, spaceOptions);
     return result;

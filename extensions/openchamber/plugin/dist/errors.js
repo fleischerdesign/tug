@@ -123,6 +123,10 @@ export function friendlyErrorMessage(error) {
                 const actual = typeof error.details.actual === 'string' ? error.details.actual : 'unknown';
                 return `The file changed since it was read (expected ${expected}, got ${actual}). Read it again and retry; nothing was written.`;
             }
+            case 'DEST_EXISTS': {
+                const path = error.message.trim().replace(/ exists; pass overwrite$/, '') || 'The target file';
+                return `${path} already exists and was not overwritten. Remove it first, or use an overwrite option where the tool offers one.`;
+            }
             default:
                 return error.message;
         }
