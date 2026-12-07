@@ -289,6 +289,46 @@
           }
         },
         {
+          "match": "tug_edit",
+          "name": "Tug edit",
+          "icon": "file-edit",
+          "title": "Tug edit \u00b7 {input.host}",
+          "subtitle": "{output.path} \u00b7 line {output.startLine}",
+          "output": "card",
+          "card": {
+            "label": "{output.path}",
+            "title": "{output.statusLabel}",
+            "status": {
+              "value": "{output.statusLabel}",
+              "tones": {
+                "Edited": "success"
+              }
+            },
+            "fields": [
+              {
+                "label": "Target",
+                "value": "{output.target}"
+              },
+              {
+                "label": "Lines",
+                "value": "{output.startLine}-{output.endLine} of {output.totalLines}"
+              },
+              {
+                "label": "Size",
+                "value": "{output.bytes} bytes"
+              },
+              {
+                "label": "Previous SHA-256",
+                "value": "{output.previousDigest}"
+              },
+              {
+                "label": "SHA-256",
+                "value": "{output.digest}"
+              }
+            ]
+          }
+        },
+        {
           "match": "tug_job_status",
           "name": "Tug job",
           "icon": "time",

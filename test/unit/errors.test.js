@@ -23,6 +23,39 @@ describe('friendly errors', () => {
       /run `tug init`/,
     );
   });
+
+  test('explains the controller-only remote text errors', () => {
+    assert.match(
+      friendlyErrorMessage(new AgentError('TOO_LARGE', 'too large', false, { size: 9, max: 8 })),
+      /tug_run with head\/tail\/grep/,
+    );
+    assert.match(
+      friendlyErrorMessage(new AgentError('NOT_TEXT', 'not text')),
+      /UTF-8/,
+    );
+    assert.match(
+      friendlyErrorMessage(new AgentError('NO_MATCH', 'missing', false, { candidates: [3] })),
+      /line 3/,
+    );
+    assert.match(
+      friendlyErrorMessage(new AgentError('AMBIGUOUS_MATCH', 'ambiguous', false, { count: 2, lines: [1, 4] })),
+      /2 times \(lines 1, 4\)/,
+    );
+    assert.match(
+      friendlyErrorMessage(new AgentError('CONTENT_CHANGED', 'changed', false, {
+        expected: 'sha256:a',
+        actual: 'sha256:b',
+      })),
+      /nothing was written/,
+    );
+    assert.match(
+      friendlyErrorMessage(new AgentError(
+        'PATH_UNSAFE',
+        'path "a/b.txt" is not accessible below the root: No such file or directory (os error 2)',
+      )),
+      /mkdir/,
+    );
+  });
 });
 
 test('new agent error codes have stable exit codes', () => {

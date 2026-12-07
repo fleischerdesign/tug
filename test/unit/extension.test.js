@@ -24,6 +24,7 @@ describe('OpenChamber extension package', () => {
     assert.equal(parsed.manifest.engines.openchamber, '>=2.8.0');
     assert.deepEqual(parsed.manifest.contributes.tools.map((tool) => tool.match).sort(), [
       'tug_download',
+      'tug_edit',
       'tug_fetch',
       'tug_hosts',
       'tug_job_cancel',
@@ -55,7 +56,7 @@ describe('OpenChamber extension package', () => {
       session: { get: async () => ({ location: { directory: process.cwd() } }), synthetic: async () => ({}) },
     });
     try {
-      assert.equal(tools.length, 15);
+      assert.equal(tools.length, 16);
       assert.equal(tools.some((tool) => tool.name === 'tug_exec'), false);
       assert.ok(tools.every((tool) => tool.output));
     } finally {

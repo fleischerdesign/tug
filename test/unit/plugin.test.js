@@ -119,11 +119,12 @@ describe('plugin scan cache adapter policy', () => {
 });
 
 describe('OpenCode plugin surface', () => {
-  test('registers the fifteen V2 tools with input and output schemas', async () => {
+  test('registers the sixteen V2 tools with input and output schemas', async () => {
     const { tools, cleanup } = await register(workspace);
     try {
       assert.deepEqual(tools.map((entry) => entry.name).sort(), [
         'tug_download',
+        'tug_edit',
         'tug_fetch',
         'tug_gc',
         'tug_hosts',
@@ -559,6 +560,49 @@ describe('OpenCode plugin surface', () => {
         tool(tools, 'tug_write').execute({ host: 'node', path: 'nul.txt', content: 'a\0b' }, context),
         (error) => error.code === 'INVALID_REQUEST',
       );
+      assert.equal(permissions.length, 0);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_edit reuses tug.write and describes the edit', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      await assert.rejects(tool(tools, 'tug_edit').execute({
+        host: 'node',
+        path: 'notes.txt',
+        oldString: 'old\n',
+        newString: 'new\n',
+      }, context));
+      assert.deepEqual(permissions.map((entry) => entry.action), ['tug.write']);
+      const root = `~/.cache/tug/scratch/${crypto.createHash('sha256').update(context.sessionID).digest('hex').slice(0,16)}`;
+      assert.deepEqual(permissions[0].resources, [`node@test@127.0.0.1:1:${root}:notes.txt`]);
+      assert.equal(permissions[0].metadata.operation, 'edit');
+      assert.equal(permissions[0].metadata.target, 'scratch');
+      assert.equal(permissions[0].metadata.oldPreview, 'old\n');
+      assert.equal(permissions[0].metadata.newPreview, 'new\n');
+      assert.equal(permissions[0].metadata.oldBytes, 4);
+      assert.equal(permissions[0].metadata.newBytes, 4);
+      assert.equal(permissions[0].metadata.expectedDigest, null);
+    } finally {
+      await cleanup();
+    }
+  });
+
+  test('tug_edit validates before asking for permission', async () => {
+    const { tools, cleanup, permissions } = await register(workspace);
+    try {
+      for (const input of [
+        { host: 'node', path: 'a.txt', oldString: '', newString: 'x' },
+        { host: 'node', path: 'a.txt', oldString: 'x', newString: 'x' },
+        { host: 'node', path: 'a.txt', oldString: 'x', newString: 'y', expectedDigest: 'nope' },
+      ]) {
+        await assert.rejects(
+          tool(tools, 'tug_edit').execute(input, context),
+          (error) => error.code === 'INVALID_REQUEST',
+        );
+      }
       assert.equal(permissions.length, 0);
     } finally {
       await cleanup();

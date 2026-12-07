@@ -46,6 +46,8 @@ import {
   countTextLines,
   decodeText,
   encodeText,
+  applyEdit,
+  editSnippet,
   lineWindow,
   PERMISSION_PREVIEW_CHARS,
   REMOTE_READ_DEFAULT_LINES,
@@ -1704,6 +1706,138 @@ export default {
             path: remotePath,
             bytes: result.bytes,
             digest: result.digest,
+          });
+        },
+      });
+
+      tools.add({
+        name: 'tug_edit',
+        description: 'Edit one UTF-8 text file in the session scratch space by replacing exactly one occurrence of oldString with newString. Scratch only; never creates a file (NOT_FOUND). The content basis is the digest-verified bytes returned by the agent\'s transfer.get plus one replacement; the publish is atomic and an abort leaves the target unchanged. Tug serializes its own writes to one path in this process, but this is not a compare-and-swap: a foreign process writing between the read and the publish wins (last writer wins). Pass expectedDigest from a prior read/edit/write to refuse a changed file before writing; without it the edit applies to the current bytes. No fuzzy or whitespace matching, and no replaceAll in this version.',
+        options: { codemode: false, permission: 'tug.write' },
+        input: schema({
+          host: string,
+          path: string,
+          oldString: string,
+          newString: string,
+          expectedDigest: string,
+        }, ['host', 'path', 'oldString', 'newString']),
+        output: output({
+          workspace: string,
+          target: string,
+          host: string,
+          path: string,
+          bytes: { type: 'number' },
+          digest: string,
+          previousDigest: string,
+          replacements: { type: 'number' },
+          startLine: { type: 'number' },
+          endLine: { type: 'number' },
+          totalLines: { type: 'number' },
+          lineEndingAdapted: boolean,
+          snippet: string,
+          statusLabel: string,
+        }, ['workspace', 'target', 'host', 'path', 'bytes', 'digest', 'previousDigest', 'replacements', 'startLine', 'endLine', 'totalLines', 'lineEndingAdapted', 'snippet', 'statusLabel']),
+        async execute(input, context) {
+          if (typeof input.path !== 'string') {
+            throw new AgentError('INVALID_REQUEST', 'path is required');
+          }
+          if (typeof input.oldString !== 'string' || typeof input.newString !== 'string') {
+            throw new AgentError('INVALID_REQUEST', 'oldString and newString are required');
+          }
+          if (input.oldString.length === 0) {
+            throw new AgentError('INVALID_REQUEST', 'oldString must not be empty');
+          }
+          if (input.oldString === input.newString) {
+            throw new AgentError('INVALID_REQUEST', 'oldString and newString must differ');
+          }
+          if (input.expectedDigest !== undefined
+            && (typeof input.expectedDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(input.expectedDigest))) {
+            throw new AgentError('INVALID_REQUEST', 'expectedDigest must be a sha256:<hex> digest');
+          }
+          let remotePath: string;
+          try {
+            remotePath = assertRelativePath(input.path);
+          } catch (error) {
+            throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
+          }
+          const expectedDigest = typeof input.expectedDigest === 'string' ? input.expectedDigest : undefined;
+          const oldString = input.oldString;
+          const newString = input.newString;
+          const config = await workspaceOfTarget(ctx, context, 'scratch');
+          const host = hostOf(config, input, 'transfer');
+          const endpoint = endpointIdentity(host.transport);
+          await assertPermission(ctx, context, 'tug.write', [
+            `${host.alias}@${endpoint}:${host.root}:${remotePath}`,
+          ], {
+            workspace: workspaceLabel(config),
+            operation: 'edit',
+            target: 'scratch',
+            host: host.alias,
+            endpoint,
+            path: remotePath,
+            oldPreview: oldString.slice(0, 1024),
+            newPreview: newString.slice(0, 1024),
+            oldBytes: Buffer.byteLength(oldString),
+            newBytes: Buffer.byteLength(newString),
+            expectedDigest: expectedDigest ?? null,
+          });
+          const result = await withClient(host, context, (client) => withRemotePathLock(
+            remotePathKey(host, remotePath),
+            async () => {
+              const fetched = await getRemoteBytes(client, {
+                workspaceId: config.name,
+                root: host.root,
+                path: remotePath,
+                unmanaged: true,
+                maxBytes: REMOTE_TEXT_MAX_FILE_BYTES,
+                ...(context?.signal === undefined ? {} : { signal: context.signal }),
+              });
+              if (expectedDigest !== undefined && fetched.digest !== expectedDigest) {
+                throw new AgentError('CONTENT_CHANGED', 'the file changed since it was read', false, {
+                  expected: expectedDigest,
+                  actual: fetched.digest,
+                });
+              }
+              const decoded = decodeText(fetched.bytes);
+              const applied = applyEdit(
+                { ...decoded, size: fetched.size, digest: fetched.digest },
+                oldString,
+                newString,
+              );
+              const bytes = encodeText(applied.text);
+              const put = await putRemoteBytes(client, {
+                workspaceId: config.name,
+                root: host.root,
+                path: remotePath,
+                bytes,
+                overwrite: true,
+                ...(context?.signal === undefined ? {} : { signal: context.signal }),
+              });
+              return { fetched, applied, put, bytes };
+            },
+          ));
+          return jsonResult({
+            workspace: workspaceLabel(config),
+            target: 'scratch',
+            host: host.alias,
+            path: remotePath,
+            bytes: result.put.bytes,
+            digest: result.put.digest,
+            previousDigest: result.fetched.digest,
+            replacements: 1,
+            startLine: result.applied.startLine,
+            endLine: result.applied.endLine,
+            totalLines: result.applied.totalLines,
+            lineEndingAdapted: result.applied.lineEndingAdapted,
+            snippet: editSnippet(result.applied.text, result.applied.startLine, result.applied.endLine),
+            statusLabel: 'Edited',
+          }, {
+            host: host.alias,
+            target: 'scratch',
+            path: remotePath,
+            bytes: result.put.bytes,
+            digest: result.put.digest,
+            previousDigest: result.fetched.digest,
           });
         },
       });
