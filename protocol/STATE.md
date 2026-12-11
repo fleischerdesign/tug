@@ -110,7 +110,7 @@ ATTACHED --root replaced/missing--> ROOT_MISMATCH (never re-accepted when missin
 
 `ATTACHED` has no generation, manifest, claim, journal, replica or store. `attach.lock` is shared
 by every exec and transfer until terminal; remove is the exclusive non-blocking holder. `write.lock`
-serializes publications. `pending/<stream>.json` is the crash journal. An attached root is never
+serializes publications. `pending/<owner>-<stream>.json` is the crash journal; replay takes `attach.lock` exclusively and never touches a live upload's temp. An attached root is never
 created, moved or deleted; remove stages only the state directory.
 
 ## Ownership

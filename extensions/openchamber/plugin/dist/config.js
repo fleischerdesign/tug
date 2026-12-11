@@ -460,8 +460,25 @@ export function initAttachedProject(cwd, options) {
     const attachment = entry.attachments?.[options.attachment];
     if (!attachment)
         throw new TugError('config-invalid', `host ${JSON.stringify(alias)} has no attachment ${JSON.stringify(options.attachment)}`, { file: paths.hostsFile });
-    const directory = path.resolve(paths.workspaceRoot);
-    if (directory === '/' || directory === path.resolve(os.homedir())) {
+    const lexicalDirectory = path.resolve(paths.workspaceRoot);
+    let directory;
+    try {
+        directory = fs.realpathSync(lexicalDirectory);
+    }
+    catch (error) {
+        throw new TugError('config-invalid', `cannot resolve the attached project directory ${lexicalDirectory}`, {
+            directory: lexicalDirectory,
+            cause: error instanceof Error ? error.message : String(error),
+        });
+    }
+    let home;
+    try {
+        home = fs.realpathSync(os.homedir());
+    }
+    catch {
+        home = path.resolve(os.homedir());
+    }
+    if (directory === '/' || directory === home || lexicalDirectory === '/' || lexicalDirectory === path.resolve(os.homedir())) {
         throw new TugError('config-invalid', 'the attached project directory must not be the filesystem root or the home directory');
     }
     const entries = fs.readdirSync(directory).filter((name) => !new Set(['.opencode', 'opencode.json', 'opencode.jsonc', 'AGENTS.md', 'CLAUDE.md']).has(name));

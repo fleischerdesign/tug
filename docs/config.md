@@ -161,7 +161,7 @@ A project selects one attached tree instead of managed host roots:
 
 An attached project refuses `excludes`, `roots` and `scope`. The local directory D must be empty
 apart from `.opencode/`, `opencode.json`, `opencode.jsonc`, `AGENTS.md` and `CLAUDE.md`, not home
-or `/`, and equal the remote root or be disjoint from it. Search clauses are whole argv elements;
+or `/` after resolving symlinks, and equal the remote root or be disjoint from it. Search clauses are whole argv elements;
 `{pattern}`, `{path}` and `{include}` are substituted only as complete elements. `literal`,
 `caseInsensitive` and `hidden` carry only tool flags for the matching native option; a wrapper
 refuses the option when the clause does not declare it. There are no built-in tool names: without

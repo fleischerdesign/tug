@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { checkMixedCommand, routePatch, routePath } from '../../dist/plugin/route.js';
+import { checkMixedCommand, commandMentions, routePatch, routePath } from '../../dist/plugin/route.js';
 
 const directory = '/local/project';
 const root = '/remote/aosp';
@@ -52,6 +52,21 @@ describe('attached routing', () => {
     assert.equal(checkMixedCommand({ command: `cat ${root}/x`, directory, root, target: 'local' }), root);
     assert.equal(checkMixedCommand({ command: `cat ${root}/x`, directory, root, target: 'remote' }), null);
     assert.equal(checkMixedCommand({ command: `cat ${directory}/x`, directory, root, target: 'remote' }), directory);
+  });
+
+  test('a project path is found after shell operators, quotes and command substitution', () => {
+    for (const command of [
+      `cat ${directory}/x`,
+      `cat<${directory}/x`,
+      `cat>${directory}/x`,
+      `$(cat ${directory}/x)`,
+      `;${directory}/x`,
+      '`cat ' + `${directory}/x` + '`',
+    ]) {
+      assert.equal(commandMentions(command, directory), true, command);
+    }
+    assert.equal(commandMentions(`${directory}2/x`, directory), false);
+    assert.equal(commandMentions(`x${directory}/x`, directory), false);
   });
 
   test('patches split by host and refuse remote deletes', () => {

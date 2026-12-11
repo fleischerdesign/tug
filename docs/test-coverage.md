@@ -241,10 +241,19 @@ dangling, 41-hop loop, FIFO, missing leaf/parent, create-parents.
   attachment, invalid tokens, init guard, attachment add/remove.
 - `test/unit/error-catalog.test.js`: every code the agent constructs exists in
   `protocol/errors.json`, with no duplicate catalog entry.
+- `test/unit/attached-fallback.test.js`: a session lookup failure and a malformed project
+  config are rethrown instead of delegating to the native executor; metadata exceptions rewrite
+  `R/AGENTS.md` to `D/AGENTS.md` for read, write and edit.
+- `test/unit/attached-route.test.js`: shell operators (`<`, `>`, `$(`, `;`, backticks) match a
+  project path without a whitespace boundary.
+- `test/unit/attached-config.test.js`: a symlinked project directory is resolved before the
+  home/filesystem-root guard.
 - `agent/src/session.rs` attached tests: missing root never created; reaccept consent digest;
   overlap both directions; remove busy; exec cwd symlink; hardlink/special-mode refusal; foreign
   write between hash and publish; pending replay; attached params refused on scratch; one of two
-  same-digest connections wins; user xattr copy.
+  same-digest connections wins; user xattr copy; replay unlinks a pre-overwrite temp and a
+  link-before-unlink temp; a second session skips a live upload's journal; a parent replaced
+  during the stream is refused.
 - Manual E2E (2026-12-11, `hom-wrk-01` over SSH): wrapper `read`, `write`, `edit`, `glob`,
   `grep`, `shell` (foreground and background), `patch` refusal, local delegation, `tug_read`,
   `tug_write`, `tug_download`, `tug_fetch`, `tug_run`, binary `NOT_TEXT`, and kill-mid-put replay.

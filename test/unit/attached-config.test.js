@@ -80,6 +80,16 @@ describe('attached project configuration', () => {
     assert.throws(() => loadConfig(project, { configDir }), /exactly/);
   });
 
+  test('init --attach resolves a symlinked project directory before the root guard', () => {
+    const { configDir } = setup();
+    const link = path.join(tmp, 'root-link');
+    fs.symlinkSync('/', link);
+    assert.throws(
+      () => initAttachedProject(link, { host: 'worker', attachment: 'aosp', configDir }),
+      /filesystem root or the home directory/,
+    );
+  });
+
   test('init --attach refuses a non-empty project directory', () => {
     const { configDir, project } = setup();
     fs.writeFileSync(path.join(project, 'README.md'), 'not empty');

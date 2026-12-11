@@ -70,7 +70,7 @@ scope itself is stored in the project file.
 | A1 | Tug never creates, deletes, renames or evicts an attached root, or any path not named by a write, except its own journaled temp files | attached registration; transfer/exec; remove stages only the state directory |
 | A2 | Every attached operation acts on a root fd whose identity matched the registration; a write re-checks path <-> fd before publishing | `Root::open_checked`, `write.lock` |
 | A3 | The agent never traverses or replaces a symlink; file tools follow an agent-reported, root-contained resolution once | `fsat` walk; `PATH_UNSAFE.resolved` |
-| A4 | An attached overwrite publishes only on the expected digest, an unchanged stat tuple and preservable metadata; otherwise nothing changes | attached `transfer.put` |
+| A4 | An attached overwrite publishes only on the expected digest, an unchanged stat tuple, the same parent directory fd and preservable metadata; otherwise nothing changes | attached `transfer.put` |
 | A5 | Tug writes to one attached root are linearizable | `write.lock` |
 | A6 | Only a human registers, re-accepts or detaches an attached root | `tug attach add/accept/remove` |
 | A7 | Under the native names a session sees exactly one tree: its project's source | plugin route in `src/plugin/route.ts` |

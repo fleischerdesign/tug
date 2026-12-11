@@ -149,6 +149,7 @@ struct AttachedUpload {
     mode: Option<u32>,
     previous_digest: Option<String>,
     previous_tuple: Option<crate::fsat::StatTuple>,
+    journal_key: String,
     target_name: String,
     temp_name: String,
 }
@@ -238,6 +239,7 @@ pub struct Session {
     scratch_locks: HashMap<String, File>,
     out_streams: HashMap<u32, OutStream>,
     next_stream: u32,
+    journal_key: String,
 }
 
 struct OutStream {
@@ -280,6 +282,7 @@ impl Session {
             scratch_locks: HashMap::new(),
             out_streams: HashMap::new(),
             next_stream: 1,
+            journal_key: format!("{}-{:x}", identity_fragment(), journal_sequence()),
         })
     }
 
@@ -2439,13 +2442,15 @@ impl Session {
             ino: None,
             dev: None,
         };
-        if let Err(error) = workspace::write_pending(&workspace.state, stream, &pending) {
+        if let Err(error) =
+            workspace::write_pending(&workspace.state, &self.journal_key, stream, &pending)
+        {
             return Action::Reply(rpc::error(&request.id, "INTERNAL", &error, false));
         }
         let (file, ino) = match crate::fsat::create_temp(&target.parent, &temp_name) {
             Ok(value) => value,
             Err(error) => {
-                let _ = workspace::clear_pending(&workspace.state, stream);
+                let _ = workspace::clear_pending(&workspace.state, &self.journal_key, stream);
                 return fs_error_action(&request.id, error);
             }
         };
@@ -2454,13 +2459,15 @@ impl Session {
             dev: Some(root.identity.dev),
             ..pending
         };
-        if let Err(error) = workspace::write_pending(&workspace.state, stream, &pending) {
+        if let Err(error) =
+            workspace::write_pending(&workspace.state, &self.journal_key, stream, &pending)
+        {
             let _ = fs::remove_file(
                 PathBuf::from(&workspace.root)
                     .join(&target.parent_rel)
                     .join(&temp_name),
             );
-            let _ = workspace::clear_pending(&workspace.state, stream);
+            let _ = workspace::clear_pending(&workspace.state, &self.journal_key, stream);
             return Action::Reply(rpc::error(&request.id, "INTERNAL", &error, false));
         }
         let temporary = PathBuf::from(&workspace.root)
@@ -2493,6 +2500,7 @@ impl Session {
                     mode,
                     previous_digest,
                     previous_tuple,
+                    journal_key: self.journal_key.clone(),
                     target_name: target.name,
                     temp_name,
                 }),
@@ -2869,7 +2877,6 @@ impl Session {
     ) -> Action {
         let path = upload.result_path.clone();
         let size = upload.size;
-        let temporary = upload.temporary.clone();
         let Some(attached) = upload.attached else {
             return Action::Reply(rpc::error(
                 &request.id,
@@ -2878,6 +2885,7 @@ impl Session {
                 false,
             ));
         };
+        let mut keep_pending = false;
         let result: Result<Value, crate::fsat::FsError> = (|| {
             let _write_lock = crate::fsat::acquire_write_lock(&attached.state)?;
             if !attached.root.path_matches_fd() {
@@ -2888,6 +2896,15 @@ impl Session {
                 ));
             }
             let mut target = crate::fsat::write_target(&attached.root, &path, false)?;
+            let parent_before = crate::fsat::fstat_tuple(&attached.parent)?;
+            let parent_now = crate::fsat::fstat_tuple(&target.parent)?;
+            if parent_before.dev != parent_now.dev || parent_before.ino != parent_now.ino {
+                return Err(crate::fsat::FsError::with_data(
+                    "CONTENT_CHANGED",
+                    "the attached parent was replaced while the write was in flight",
+                    json!({"path": path}),
+                ));
+            }
             let (previous_digest, target_mode) = if attached.overwrite {
                 let Some(mut existing) = target.existing.take() else {
                     return Err(crate::fsat::FsError::with_data(
@@ -2979,7 +2996,14 @@ impl Session {
                 )?;
             } else {
                 crate::fsat::link_at(&attached.parent, &attached.temp_name, &attached.target_name)?;
-                crate::fsat::unlink(&attached.parent, &attached.temp_name)?;
+                // The target is already published. A failed unlink leaves only a temp hardlink
+                // to the published file; retry once and keep the journal for replay if it still
+                // fails. Never report the write as failed after this point.
+                if crate::fsat::unlink(&attached.parent, &attached.temp_name).is_err()
+                    && crate::fsat::unlink(&attached.parent, &attached.temp_name).is_err()
+                {
+                    keep_pending = true;
+                }
             }
             crate::fsat::fsync_dir(&attached.parent)?;
             let mut value = json!({
@@ -2995,12 +3019,23 @@ impl Session {
         })();
         match result {
             Ok(value) => {
-                let _ = crate::workspace::clear_pending(&attached.state, attached.stream);
+                if !keep_pending {
+                    let _ = crate::workspace::clear_pending(
+                        &attached.state,
+                        &attached.journal_key,
+                        attached.stream,
+                    );
+                }
                 Action::Reply(rpc::response(&request.id, value))
             }
             Err(error) => {
-                let _ = fs::remove_file(&temporary);
-                let _ = crate::workspace::clear_pending(&attached.state, attached.stream);
+                if crate::fsat::unlink(&attached.parent, &attached.temp_name).is_ok() {
+                    let _ = crate::workspace::clear_pending(
+                        &attached.state,
+                        &attached.journal_key,
+                        attached.stream,
+                    );
+                }
                 fs_error_action(&request.id, error)
             }
         }
@@ -4099,6 +4134,12 @@ fn attached_forbidden_method(method: &str) -> bool {
         || matches!(method, "workspace.lease" | "artifact.open")
 }
 
+fn journal_sequence() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    SEQUENCE.fetch_add(1, Ordering::Relaxed)
+}
+
 fn identity_fragment() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
@@ -5038,6 +5079,191 @@ mod tests {
     }
 
     #[test]
+    fn attached_replay_unlinks_a_temp_before_an_overwrite() {
+        let (mut session, _guard) = test_session("attached-replay-overwrite");
+        init(&mut session);
+        let root = attached_root("replay-overwrite");
+        fs::write(root.join("file.txt"), "old").unwrap();
+        let first = attach_value(&mut session, "attached-replay-overwrite", &root, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let state = workspace::state_root().join("attached-replay-overwrite");
+        let temp = root.join(".tug-upload-old");
+        fs::write(&temp, "partial").unwrap();
+        let metadata = fs::metadata(&temp).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        workspace::write_pending(
+            &state,
+            "test-owner",
+            11,
+            &workspace::PendingWrite {
+                parent: ".".into(),
+                name: "file.txt".into(),
+                temp: Some(".tug-upload-old".into()),
+                ino: Some(metadata.ino()),
+                dev: Some(metadata.dev()),
+            },
+        )
+        .unwrap();
+        let reopened = attach_value(
+            &mut session,
+            "attached-replay-overwrite",
+            &root,
+            false,
+            None,
+        );
+        assert!(reopened.get("result").is_some(), "{reopened}");
+        assert!(!temp.exists(), "replay left the overwrite temp");
+        assert_eq!(fs::read_to_string(root.join("file.txt")).unwrap(), "old");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attached_replay_unlinks_a_temp_after_link_before_unlink() {
+        let (mut session, _guard) = test_session("attached-replay-linked");
+        init(&mut session);
+        let root = attached_root("replay-linked");
+        fs::write(root.join("file.txt"), "published").unwrap();
+        let first = attach_value(&mut session, "attached-replay-linked", &root, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let state = workspace::state_root().join("attached-replay-linked");
+        let temp = root.join(".tug-upload-linked");
+        fs::hard_link(root.join("file.txt"), &temp).unwrap();
+        let metadata = fs::metadata(&temp).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        workspace::write_pending(
+            &state,
+            "test-owner",
+            12,
+            &workspace::PendingWrite {
+                parent: ".".into(),
+                name: "file.txt".into(),
+                temp: Some(".tug-upload-linked".into()),
+                ino: Some(metadata.ino()),
+                dev: Some(metadata.dev()),
+            },
+        )
+        .unwrap();
+        let reopened = attach_value(&mut session, "attached-replay-linked", &root, false, None);
+        assert!(reopened.get("result").is_some(), "{reopened}");
+        assert!(!temp.exists(), "replay left the hardlinked temp");
+        assert_eq!(
+            fs::read_to_string(root.join("file.txt")).unwrap(),
+            "published"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_session_does_not_replay_a_live_upload() {
+        let base = std::env::temp_dir().join(format!(
+            "tug-agent-attached-live-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let _guard = workspace::set_test_state_root(base.clone());
+        let root = attached_root("live-upload");
+        let mut first = Session::new().unwrap();
+        let mut second = Session::new().unwrap();
+        init(&mut first);
+        init(&mut second);
+        let registered = attach_value(&mut first, "attached-live", &root, true, None);
+        assert!(registered.get("result").is_some(), "{registered}");
+        let start = call(
+            &mut first,
+            json!({"jsonrpc":"2.0","id":"p","method":"transfer.put","params":{
+                "workspaceId":"attached-live","path":"live.txt","size":3,
+                "digest":format!("sha256:{}", crate::model::sha256_hex(b"new"))}}),
+        );
+        assert!(start.get("result").is_some(), "{start}");
+        let stream = start["result"]["streamId"].as_u64().unwrap() as u32;
+        let state = workspace::state_root().join("attached-live");
+        let pending_before = fs::read_dir(workspace::pending_dir(&state))
+            .unwrap()
+            .count();
+        assert!(pending_before > 0, "the live upload has no journal");
+        let reopened = attach_value(&mut second, "attached-live", &root, false, None);
+        assert!(reopened.get("result").is_some(), "{reopened}");
+        assert_eq!(
+            fs::read_dir(workspace::pending_dir(&state))
+                .unwrap()
+                .count(),
+            pending_before,
+            "a live upload's journal was replayed"
+        );
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&stream.to_be_bytes());
+        payload.extend_from_slice(&0u64.to_be_bytes());
+        payload.extend_from_slice(b"new");
+        assert!(first.handle_data(&payload).is_none());
+        let ended = call(
+            &mut first,
+            json!({"jsonrpc":"2.0","id":"e","method":"stream.end","params":{"streamId":stream}}),
+        );
+        assert!(ended.get("result").is_some(), "{ended}");
+        assert_eq!(fs::read_to_string(root.join("live.txt")).unwrap(), "new");
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn attached_publish_refuses_a_parent_replaced_during_the_stream() {
+        let (mut session, _guard) = test_session("attached-parent-replaced");
+        init(&mut session);
+        let root = attached_root("parent-replaced");
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("nested/file.txt"), "old").unwrap();
+        let first = attach_value(&mut session, "attached-parent-replaced", &root, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let current = fs::read(root.join("nested/file.txt")).unwrap();
+        let expected = format!("sha256:{}", crate::model::sha256_hex(&current));
+        let start = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"transfer.put","params":{
+                "workspaceId":"attached-parent-replaced","path":"nested/file.txt","size":3,
+                "digest":format!("sha256:{}", crate::model::sha256_hex(b"new")),
+                "overwrite":true,"expectedDigest":expected}}),
+        );
+        assert!(start.get("result").is_some(), "{start}");
+        let stream = start["result"]["streamId"].as_u64().unwrap() as u32;
+        fs::rename(root.join("nested"), root.join("nested-old")).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&stream.to_be_bytes());
+        payload.extend_from_slice(&0u64.to_be_bytes());
+        payload.extend_from_slice(b"new");
+        assert!(session.handle_data(&payload).is_none());
+        let ended = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"e","method":"stream.end","params":{"streamId":stream}}),
+        );
+        assert_eq!(ended["error"]["code"], "CONTENT_CHANGED", "{ended}");
+        assert!(!root.join("nested/file.txt").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("nested-old/file.txt")).unwrap(),
+            "old"
+        );
+        let leftovers = fs::read_dir(root.join("nested-old"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tug-upload")
+            })
+            .count();
+        assert_eq!(
+            leftovers, 0,
+            "the publish failure left a temp in the old parent"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn two_attached_connections_with_the_same_digest_have_one_winner() {
         let base = std::env::temp_dir().join(format!(
             "tug-agent-attached-cas-{}-{}",
@@ -5127,6 +5353,7 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
         workspace::write_pending(
             &state,
+            "test-owner",
             7,
             &workspace::PendingWrite {
                 parent: ".".into(),

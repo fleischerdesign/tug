@@ -237,7 +237,7 @@ Rules:
 
 An attached workspace is a third root kind beside managed and scratch. It never owns the root:
 Tug creates, renames and deletes only its own `<stateRoot>/<workspaceId>/` directory, which holds
-`attached.json` (0600), `attach.lock`, `write.lock` and `pending/<stream>.json`. `attached.json`
+`attached.json` (0600), `attach.lock`, `write.lock` and `pending/<owner>-<stream>.json`. `attached.json`
 is `{version:1,kind:"attached",root,rootIdentity:{dev,ino,birthNs?},attachedAt,installationId?}`;
 there is no origin, manifest, replica or journal.
 
@@ -264,9 +264,12 @@ there is no origin, manifest, replica or journal.
   (`WORKSPACE_BUSY` while an exec or transfer holds it shared), stages only the state directory
   and never touches the root. The scratch TTL sweep skips any directory containing
   `attached.json`.
-- `register:false` and `register:true` replay `pending/`. A temp file is unlinked only when its
-  name and recorded inode/dev still match; a missing temp or a completed rename drops the entry.
-  Pending entries contain `{parent,name,temp,ino,dev}`; `parent`/`name` name the target.
+- `register:false` and `register:true` replay `pending/` only while they can take `attach.lock`
+  exclusively; a live exec or transfer holds it shared and the replay is skipped. Journal names
+  include the session owner, so two connections on one workspace never overwrite each other.
+  A temp file is checked first by name and recorded inode/dev and unlinked when it matches; a
+  missing temp or a completed rename then drops the entry. Pending entries contain
+  `{parent,name,temp,ino,dev}`; `parent`/`name` name the target.
 
 ### 6.2 Generation
 
@@ -1315,10 +1318,12 @@ publishes it atomically. On an attached workspace `replicaId` is `INVALID_REQUES
 `transfer.get`; `transfer.put` adds `expectedDigest`, `mode` (octal string ≤ 0777) and
 `createParents`. An attached overwrite requires `expectedDigest`; without it `INVALID_REQUEST`.
 The temp file is created next to the target, journaled, and published under `write.lock` only
-after the root path, target tuple and digest still match. Metadata is preserved or refused:
+after the root path, target tuple and digest still match, and the prepared parent fd still has the
+same dev/ino as the parent held at upload start. Metadata is preserved or refused:
 hardlink, foreign owner, special mode and non-preservable xattrs are `UNSUPPORTED_METADATA`.
 The result adds `mode` and `previousDigest` where applicable; `transfer.get` adds `mode` and
-`mtimeMs`.
+`mtimeMs`. A no-clobber publish retries a failed temp unlink; if it still fails, the write is
+still reported as published and the journal is kept so a later replay removes the temp.
 `overwrite:false` uses an atomic no-clobber link and returns `DEST_EXISTS` if the target appeared.
 `transfer.get {workspaceId, path, replicaId?}` hashes and streams one regular file; symlinks and
 special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. All three methods require a

@@ -261,22 +261,27 @@ pub struct PendingWrite {
     pub dev: Option<u64>,
 }
 
-pub fn pending_path(state: &Path, stream: u32) -> PathBuf {
-    pending_dir(state).join(format!("{stream}.json"))
+pub fn pending_path(state: &Path, owner: &str, stream: u32) -> PathBuf {
+    pending_dir(state).join(format!("{owner}-{stream}.json"))
 }
 
-pub fn write_pending(state: &Path, stream: u32, pending: &PendingWrite) -> Result<(), String> {
+pub fn write_pending(
+    state: &Path,
+    owner: &str,
+    stream: u32,
+    pending: &PendingWrite,
+) -> Result<(), String> {
     let directory = pending_dir(state);
     ensure_dir(&directory)?;
     set_mode(&directory, STATE_DIR_MODE)?;
-    let file = pending_path(state, stream);
+    let file = pending_path(state, owner, stream);
     write_json_atomic(&file, pending)?;
     set_mode(&file, 0o600)?;
     Ok(())
 }
 
-pub fn clear_pending(state: &Path, stream: u32) -> Result<(), String> {
-    match fs::remove_file(pending_path(state, stream)) {
+pub fn clear_pending(state: &Path, owner: &str, stream: u32) -> Result<(), String> {
+    match fs::remove_file(pending_path(state, owner, stream)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_message(error)),
@@ -1969,7 +1974,6 @@ pub fn attach_workspace(
     accept_digest: Option<&str>,
 ) -> Result<Workspace, OpenError> {
     validate_workspace_id(id)?;
-    let mut trash = Vec::new();
     let workspace;
     {
         let _lock = registry_lock()?;
@@ -2121,7 +2125,7 @@ pub fn attach_workspace(
                         .unwrap_or_else(|| serde_json::json!({"root": root})),
                 )
             })?;
-            trash.extend(replay_pending(&state, &opened)?);
+            replay_pending_if_exclusive(&state, &opened)?;
             workspace = attached_workspace(id, root, state, attached);
         } else {
             let Some(attached) = read_attached(&state)? else {
@@ -2162,12 +2166,9 @@ pub fn attach_workspace(
                     ))
                 }
             };
-            trash.extend(replay_pending(&state, &opened)?);
+            replay_pending_if_exclusive(&state, &opened)?;
             workspace = attached_workspace(id, root, state, attached);
         }
-    }
-    for path in trash {
-        remove_scratch_trash(&path);
     }
     Ok(workspace)
 }
@@ -2194,29 +2195,41 @@ fn attached_workspace(
     }
 }
 
-/// Replay `pending/*.json` after a registration. Only our own temp file is unlinked: its name and
-/// recorded inode must still match. A completed rename or a missing temp drops the entry.
-fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<Vec<PathBuf>, OpenError> {
+/// Replay `pending/*.json` only while no live attached operation holds `attach.lock`. The
+/// exclusive lock is held for the duration of the replay, so a live upload's temp is never
+/// unlinked by a concurrent `workspace.open`. Journal file names include the session's owner key.
+fn replay_pending_if_exclusive(state: &Path, root: &crate::fsat::Root) -> Result<(), OpenError> {
+    let lock = match crate::fsat::acquire_attach_exclusive(state) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            return Err(OpenError::with_data(
+                "INTERNAL",
+                format!("cannot lock the attached journal: {}", error.message),
+                serde_json::json!({}),
+            ))
+        }
+    };
+    let result = replay_pending(state, root);
+    drop(lock);
+    result
+}
+
+/// Remove our own temp file when its name and recorded inode still match. The check runs before
+/// any target existence test, so a crash before an overwrite or between link and unlink cannot
+/// leave the temp behind.
+fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<(), OpenError> {
     let directory = pending_dir(state);
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let mut trash = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        let Ok(stream) = path
-            .file_stem()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .parse::<u32>()
-        else {
-            continue;
-        };
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
@@ -2224,15 +2237,6 @@ fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<Vec<PathBuf>
             let _ = fs::remove_file(&path);
             continue;
         };
-        let target_rel = if pending.parent.is_empty() {
-            pending.name.clone()
-        } else {
-            format!("{}/{}", pending.parent, pending.name)
-        };
-        if crate::fsat::read_file(root, &target_rel).is_ok() {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
         let Some(temp) = pending.temp.as_deref() else {
             let _ = fs::remove_file(&path);
             continue;
@@ -2250,23 +2254,19 @@ fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<Vec<PathBuf>
             let _ = fs::remove_file(&path);
             continue;
         };
-        let Ok(stat) = crate::fsat::stat_leaf(&parent, temp) else {
-            let _ = fs::remove_file(&path);
-            continue;
-        };
-        let matches = stat.st_ino as u64 == ino
-            && pending
-                .dev
-                .map(|dev| stat.st_dev as u64 == dev)
-                .unwrap_or(true);
-        if matches {
-            let _ = crate::fsat::unlink(&parent, temp);
+        if let Ok(stat) = crate::fsat::stat_leaf(&parent, temp) {
+            let matches = stat.st_ino as u64 == ino
+                && pending
+                    .dev
+                    .map(|dev| stat.st_dev as u64 == dev)
+                    .unwrap_or(true);
+            if matches {
+                let _ = crate::fsat::unlink(&parent, temp);
+            }
         }
         let _ = fs::remove_file(&path);
-        let _ = stream;
-        let _ = &mut trash;
     }
-    Ok(trash)
+    Ok(())
 }
 
 fn real_dir(path: &Path) -> bool {

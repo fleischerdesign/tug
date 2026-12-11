@@ -155,7 +155,7 @@ export function globStaticPrefix(pattern: string): string {
 /** Whether a command mentions a boundary path at a literal word/path boundary. */
 export function commandMentions(command: string, boundary: string): boolean {
   const escaped = boundary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const expression = new RegExp(`(^|[\\s"'=])${escaped}($|[\\s"']|/)`);
+  const expression = new RegExp(`(^|[^A-Za-z0-9_.\\-/])${escaped}($|[\\s"'\`;|&<>)]|/)`);
   return expression.test(command);
 }
 

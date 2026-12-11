@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { AgentClient } from '../protocol/client.js';
+import { TugError } from '../errors.js';
 import { AgentError } from '../protocol/errors.js';
 import { loadSessionConfig } from '../config.js';
 import type { HostConfig, SearchClause, WorkspaceConfig } from '../config.js';
@@ -53,12 +54,8 @@ async function sessionDirectory(ctx: PluginContext, context?: ToolContext): Prom
   const sessionID = context?.sessionID;
   if (!sessionID) return ctx.location?.directory ?? process.cwd();
   if (!ctx.session) return ctx.location?.directory ?? process.cwd();
-  try {
-    const session = await ctx.session.get({ sessionID });
-    return session.location?.directory ?? ctx.location?.directory ?? process.cwd();
-  } catch {
-    return ctx.location?.directory ?? process.cwd();
-  }
+  const session = await ctx.session.get({ sessionID });
+  return session.location?.directory ?? ctx.location?.directory ?? process.cwd();
 }
 
 async function attachedSession(ctx: PluginContext, context?: ToolContext): Promise<AttachedSession | null> {
@@ -66,8 +63,9 @@ async function attachedSession(ctx: PluginContext, context?: ToolContext): Promi
   let config: WorkspaceConfig;
   try {
     config = loadSessionConfig(directory).config;
-  } catch {
-    return null;
+  } catch (error) {
+    if (error instanceof TugError && error.code === 'config-missing') return null;
+    throw error;
   }
   if (!config.attached) return null;
   const host = config.hosts[config.attached.host];
@@ -257,7 +255,7 @@ export async function installAttachedTools(
       if (!session) return native.execute(input, context);
       await ensureInstruction(session, context);
       const route = routeFor(session, typeof input?.path === 'string' ? input.path : '.');
-      if (route.target === 'local') return tagged(await native.execute(input, context), session, 'local', { path: route.path });
+      if (route.target === 'local') return tagged(await native.execute({ ...input, path: route.path }, context), session, 'local', { path: route.path });
       await runtime.assertPermission(ctx, context, 'tug.read', [`tug:${session.host.alias}/${session.target.attachment}/${route.relative}`], {
         host: session.host.alias,
         attachment: session.target.attachment,
@@ -293,7 +291,7 @@ export async function installAttachedTools(
       if (!session) return native.execute(input, context);
       await ensureInstruction(session, context);
       const route = routeFor(session, typeof input?.path === 'string' ? input.path : '');
-      if (route.target === 'local') return tagged(await native.execute(input, context), session, 'local', { path: route.path });
+      if (route.target === 'local') return tagged(await native.execute({ ...input, path: route.path }, context), session, 'local', { path: route.path });
       const content = typeof input?.content === 'string' ? input.content : '';
       const bytes = encodeText(content);
       await runtime.assertPermission(ctx, context, 'tug.write', [`tug:${session.host.alias}/${session.target.attachment}/${route.relative}`], {
@@ -339,7 +337,7 @@ export async function installAttachedTools(
       if (!session) return native.execute(input, context);
       await ensureInstruction(session, context);
       const route = routeFor(session, typeof input?.path === 'string' ? input.path : '');
-      if (route.target === 'local') return tagged(await native.execute(input, context), session, 'local', { path: route.path });
+      if (route.target === 'local') return tagged(await native.execute({ ...input, path: route.path }, context), session, 'local', { path: route.path });
       if (input?.replaceAll === true) {
         throw new AgentError('INVALID_REQUEST', 'attached edits replace exactly one literal occurrence; replaceAll is not supported');
       }
@@ -384,7 +382,7 @@ export async function installAttachedTools(
       const route = path.isAbsolute(pattern)
         ? routeFor(session, globStaticPrefix(pattern) || path.dirname(pattern))
         : routeFor(session, typeof input?.path === 'string' ? input.path : '.');
-      if (route.target === 'local') return tagged(await native.execute(input, context), session, 'local');
+      if (route.target === 'local') return tagged(await native.execute({ ...input, ...(typeof input?.path === 'string' ? { path: route.path } : {}), ...(path.isAbsolute(pattern) ? { pattern: route.path } : {}) }, context), session, 'local');
       const clause = session.config.search?.glob;
       if (clause === undefined) throw new AgentError('ROUTE_UNSUPPORTED', 'tug route: no search.glob clause; use shell');
       const hidden = input?.hidden === true;
@@ -408,7 +406,7 @@ export async function installAttachedTools(
       await ensureInstruction(session, context);
       const pattern = typeof input?.pattern === 'string' ? input.pattern : '';
       const route = routeFor(session, typeof input?.path === 'string' ? input.path : '.');
-      if (route.target === 'local') return tagged(await native.execute(input, context), session, 'local');
+      if (route.target === 'local') return tagged(await native.execute({ ...input, ...(typeof input?.path === 'string' ? { path: route.path } : {}) }, context), session, 'local');
       const clause = session.config.search?.grep;
       if (clause === undefined) throw new AgentError('ROUTE_UNSUPPORTED', 'tug route: no search.grep clause; use shell');
       const include = typeof input?.include === 'string' ? input.include : undefined;
@@ -441,7 +439,7 @@ export async function installAttachedTools(
         if (localMixed !== null) {
           throw new AgentError('ROUTE_MIXED', `tug route: the local command names project path ${localMixed}`, false, { path: localMixed, host: `${session.host.alias}:local` });
         }
-        return tagged(await native.execute(input, context), session, 'local');
+        return tagged(await native.execute({ ...input, ...(workdir === undefined ? {} : { workdir: route.path }) }, context), session, 'local');
       }
       const mixed = checkMixedCommand({ command, directory: session.directory, root: session.target.root, target: 'remote' });
       if (mixed !== null) {
@@ -470,7 +468,7 @@ export async function installAttachedTools(
           argv: [session.config.shell, '-c', command],
           ...(cwd === undefined ? {} : { cwd }),
           env: session.config.env,
-          ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout * 1000 } : {}),
+          ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout } : {}),
         });
         return tagged({
           content: `Background job ${record.jobId} started; fetch its output with tug_job_status jobId=${record.jobId}`,
@@ -483,7 +481,7 @@ export async function installAttachedTools(
         argv: [session.config.shell, '-c', command],
         ...(cwd === undefined ? {} : { cwd }),
         env: session.config.env,
-        ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout * 1000 } : {}),
+        ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout } : {}),
         signal: context?.signal,
       });
       const stdout = result.stdout.toString('utf8');
@@ -509,7 +507,12 @@ export async function installAttachedTools(
           try { return fs.realpathSync(candidate); } catch { return null; }
         },
       });
-      if (route.target === 'local') return tagged(await native.execute(input, context), session, 'local');
+      if (route.target === 'local') {
+        if (session.target.root !== session.directory && patch.includes(`${session.target.root}/`)) {
+          throw new AgentError('ROUTE_UNSUPPORTED', `tug route: rewrite local patch paths under ${session.directory}; ${session.target.root} is the remote tree`);
+        }
+        return tagged(await native.execute(input, context), session, 'local');
+      }
       if (route.target === 'refused') throw new AgentError(route.code, route.message, false, route.path === undefined ? {} : { path: route.path });
     throw new AgentError('ROUTE_UNSUPPORTED', 'attached patches are not supported');
     }),
