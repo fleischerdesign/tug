@@ -4982,7 +4982,16 @@ mod tests {
         );
         fs::remove_file(root.join("other.txt")).unwrap();
         let mode = std::os::unix::fs::PermissionsExt::from_mode(0o4755);
-        fs::set_permissions(root.join("linked.txt"), mode).unwrap();
+        if let Err(error) = fs::set_permissions(root.join("linked.txt"), mode) {
+            if error.raw_os_error() != Some(libc::EPERM) {
+                panic!("setuid chmod failed unexpectedly: {error}");
+            }
+            // The Nix sandbox build user has no CAP_FSETID, so setuid is EPERM there. Sticky is
+            // also a 0o7000 special bit; the agent refuses every st_mode & 0o7000, so it
+            // exercises the same branch without weakening the assertion.
+            let sticky = std::os::unix::fs::PermissionsExt::from_mode(0o1755);
+            fs::set_permissions(root.join("linked.txt"), sticky).unwrap();
+        }
         let current = std::fs::read(root.join("linked.txt")).unwrap();
         let digest = format!("sha256:{}", crate::model::sha256_hex(&current));
         let special = put_attached(
