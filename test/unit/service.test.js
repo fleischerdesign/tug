@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { guestStatusViewSchema } from '@openchamber/sdk/schemas';
-import { initProjectConfig, saveDefaults } from '../../dist/config.js';
+import { configPaths, initProjectConfig, saveDefaults } from '../../dist/config.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-service-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
 
 async function freePort() {
   const server = net.createServer();
@@ -20,7 +22,7 @@ async function freePort() {
   return port;
 }
 
-async function startService() {
+async function startService(extraEnv = {}) {
   const port = await freePort();
   const token = 'service-test-token';
   const configDir = fs.mkdtempSync(path.join(tmp, 'config-'));
@@ -37,6 +39,7 @@ async function startService() {
       TUG_STATE_DIR: stateDir,
       TUG_SUPERVISOR: 'off',
       TMPDIR: temp,
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -192,6 +195,91 @@ describe('Tug service configuration route', () => {
       const cleared = await request(service, 'POST', '/default', { directory: null });
       assert.equal(cleared.status, 200);
       assert.equal(cleared.body.result.directory, undefined);
+    } finally {
+      service.child.kill();
+    }
+  });
+
+  test('managed routes refuse an attached project with WORKSPACE_ATTACHED', async () => {
+    const service = await startService();
+    const project = fs.mkdtempSync(path.join(tmp, 'attached-service-'));
+    fs.writeFileSync(path.join(service.configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: {
+        worker: {
+          ssh: 'test@127.0.0.1',
+          port: 1,
+          allow: ['attach'],
+          attachments: { aosp: { root: '/srv/aosp' } },
+        },
+      },
+    }));
+    const paths = configPaths(project, { configDir: service.configDir });
+    fs.mkdirSync(path.dirname(paths.projectFile), { recursive: true });
+    fs.writeFileSync(paths.projectFile, JSON.stringify({
+      version: 1,
+      name: 'aosp',
+      env: {},
+      shell: 'bash',
+      source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+    }));
+    try {
+      for (const route of ['/status', '/plan', '/recovery']) {
+        const response = await request(service, 'POST', route, { directory: project, host: 'worker' });
+        assert.equal(response.status, 400, route);
+        assert.equal(response.body.error.code, 'WORKSPACE_ATTACHED', route);
+        assert.match(response.body.error.message, /attached/);
+      }
+    } finally {
+      service.child.kill();
+    }
+  });
+
+  test('the status view renders an attached project from the shared probe', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'attached-view-'));
+    const project = path.join(root, 'project');
+    const remoteRoot = path.join(root, 'remote');
+    const agentState = path.join(root, 'agent-state');
+    const controllerState = path.join(root, 'controller-state');
+    for (const dir of [project, remoteRoot, agentState, controllerState]) fs.mkdirSync(dir);
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const agentEnv = {
+      TUG_AGENT_PATH: wrapper,
+      TUG_SSH_PATH: wrapper,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: agentState,
+    };
+    const service = await startService(agentEnv);
+    fs.writeFileSync(path.join(service.configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { local: { ssh: 'u@local', port: 22 } },
+    }));
+    try {
+      execFileSync(process.execPath, [
+        path.resolve('bin/tug.js'), 'attach', 'add', 'local', 'aosp', remoteRoot, '--config-dir', service.configDir,
+      ], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { ...process.env, TUG_CONFIG_DIR: service.configDir, TUG_STATE_DIR: controllerState, ...agentEnv },
+      });
+      execFileSync(process.execPath, [
+        path.resolve('bin/tug.js'), 'init', '--attach', 'local:aosp', '--config-dir', service.configDir,
+      ], {
+        cwd: project,
+        encoding: 'utf8',
+        env: { ...process.env, TUG_CONFIG_DIR: service.configDir, TUG_STATE_DIR: controllerState, ...agentEnv },
+      });
+      const view = await request(service, 'GET', `/status-view?directory=${encodeURIComponent(project)}`);
+      assert.equal(view.status, 200);
+      assertViewContract(view.body);
+      const row = view.body.rows.find((entry) => entry.kind === 'line');
+      assert.ok(row, 'the attached host row is present');
+      assert.equal(row.id, 'host-local');
+      assert.equal(row.value, 'Attached');
+      assert.equal(row.dot, 'success');
+      assert.match(row.tooltip, /No action needed/);
     } finally {
       service.child.kill();
     }

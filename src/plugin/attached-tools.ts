@@ -28,11 +28,14 @@ const SEARCH_CAP = 100;
 interface NativeTool {
   readonly id?: string;
   readonly name?: string;
+  readonly output?: unknown;
   execute: (input: any, context?: any) => Promise<any>;
 }
 
 export interface AttachedToolRuntime {
   agentPath?: string;
+  /** Test seam: replace the attached connection factory. The OpenCode runtime passes no options. */
+  connect?: typeof connectAttached;
   assertPermission: (
     ctx: PluginContext,
     context: ToolContext | undefined,
@@ -111,6 +114,96 @@ function tagged(result: ToolResult, session: AttachedSession, target: 'attached'
     content,
     metadata: { host: session.host.alias, target, ...(result.metadata ?? {}), ...extra },
   };
+}
+
+/**
+ * Native tools declare an `output` schema; a result for a tool that does not must omit the field,
+ * because the runtime only decodes it when the tool declares one.
+ */
+function withNativeOutput(native: NativeTool, result: ToolResult, value: unknown): ToolResult {
+  return native.output === undefined ? result : { ...result, output: value };
+}
+
+const GLOB_LIMIT_DEFAULT = 100;
+const GLOB_LIMIT_MAX = 1000;
+const GREP_LINE_MAX = 2000;
+
+/** A path rg prints relative to the search cwd as the native tools report it: relative to D. */
+function projectRelativePath(root: string, value: string): string {
+  if (value.startsWith('./')) return value.slice(2);
+  if (value.startsWith('/')) {
+    const relative = path.posix.relative(root, value);
+    return relative === '' ? '.' : relative;
+  }
+  return value;
+}
+
+/** Native glob reports files, not the search path argument. */
+function nativeFileEntries(session: AttachedSession, values: readonly string[]): Array<{ path: string; type: 'file' }> {
+  return values.map((value) => ({ path: projectRelativePath(session.target.root, value), type: 'file' as const }));
+}
+
+/** Native read's directory branch reports entry names, not paths. */
+function nativeDirectoryEntries(values: readonly string[], self: string): string[] {
+  const skip = self.replace(/^\.\/|\/+$/g, '');
+  const names: string[] = [];
+  for (const value of values) {
+    const pathValue = value.replace(/^\.\//, '').replace(/\/+$/, '');
+    if (pathValue === '' || pathValue === '.' || pathValue === skip) continue;
+    const name = path.posix.basename(pathValue);
+    if (name !== '' && name !== '.') names.push(name);
+  }
+  return names;
+}
+
+function searchExit(result: { exitCode: number | null; stderr: Buffer; jobId: string }, clause: SearchClause): void {
+  if (result.exitCode === 0) return;
+  if (clause.noMatchExit !== undefined && result.exitCode === clause.noMatchExit) return;
+  const stderr = result.stderr.toString('utf8').trim();
+  throw new AgentError('COMMAND_FAILED', stderr || `search command exited ${result.exitCode}`, false, {
+    exitCode: result.exitCode,
+    ...(stderr === '' ? {} : { stderr }),
+    jobId: result.jobId,
+  });
+}
+
+function globContent(entries: ReadonlyArray<{ path: string }>, truncated: boolean): string {
+  const lines = entries.length === 0 ? ['No files found'] : entries.map((entry) => entry.path);
+  if (truncated) {
+    lines.push(
+      '',
+      `(Results are truncated: showing first ${entries.length} results. Consider using a more specific path or pattern.)`,
+    );
+  }
+  return lines.join('\n');
+}
+
+interface NativeGrepMatch {
+  readonly entry: { path: string; type: 'file' };
+  readonly line: number;
+  readonly offset: number;
+  readonly text: string;
+  readonly submatches: readonly unknown[];
+}
+
+function grepContent(matches: readonly NativeGrepMatch[], truncated: boolean): string {
+  const lines = matches.length === 0 ? ['No matches found'] : [`Found ${matches.length} matches`];
+  let current = '';
+  for (const match of matches) {
+    if (match.entry.path !== current) {
+      if (current !== '') lines.push('');
+      lines.push(`${match.entry.path}:`);
+      current = match.entry.path;
+    }
+    lines.push(`  Line ${match.line}: ${match.text}`);
+  }
+  if (truncated) {
+    lines.push(
+      '',
+      `(Results are truncated: showing first ${matches.length} results. Consider using a more specific path or pattern.)`,
+    );
+  }
+  return lines.join('\n');
 }
 
 function renderRead(relative: string, text: string, offset: number, limit: number): ToolResult {
@@ -226,7 +319,8 @@ export async function installAttachedTools(
     const key = `${session.host.alias}\0${session.target.attachment}\0${context?.sessionID ?? ''}`;
     const cached = clients.get(key);
     if (cached) return cached;
-    const client = await connectAttached(session.target, runtime.agentPath === undefined ? {} : { agentPath: runtime.agentPath });
+    const connect = runtime.connect ?? connectAttached;
+    const client = await connect(session.target, runtime.agentPath === undefined ? {} : { agentPath: runtime.agentPath });
     await attachWorkspace(client, session.target, { register: false });
     clients.set(key, client);
     return client;
@@ -243,7 +337,7 @@ export async function installAttachedTools(
     const sessionID = context?.sessionID;
     if (!sessionID || instructions.has(sessionID)) return;
     instructions.add(sessionID);
-    const value = `This project is attached: its files live on ${session.host.alias} at ${session.target.root}. Relative paths and paths under ${session.directory} mean that remote tree for read, write, edit, glob, grep and shell, even if a local file exists. Exceptions stay local: .opencode/, opencode.json(c), AGENTS.md and CLAUDE.md in the project root. Any other absolute path is local to the controller host. shell runs remotely in the project; set workdir outside the project to run locally. One command runs on one host: never mix local and project paths in one command; move files with tug_upload/tug_download. Remote shell has only the declared environment. No LSP; session undo does not restore remote files. Every result starts with its host.`;
+    const value = `This project is attached: its files live on ${session.host.alias} at ${session.target.root}. Relative paths and paths under ${session.directory} mean that remote tree for read, write, edit, glob, grep and shell, even if a local file exists. Exceptions stay local: .opencode/, opencode.json(c), AGENTS.md and CLAUDE.md in the project root. Any other absolute path is local to the controller host. shell runs remotely in the project; set workdir outside the project to run locally. One command runs on one host: never mix local and project paths in one command; move files with tug_upload/tug_download. Remote shell has only the declared environment. The remote shell has no PATH unless the project declares env.PATH. No LSP; session undo does not restore remote files. Every result starts with its host.`;
     try {
       const instructionsApi = (ctx.session as any)?.instructions?.entry;
       if (instructionsApi?.put) await instructionsApi.put({ sessionID, key: 'tug-attached', value });
@@ -305,7 +399,16 @@ export async function installAttachedTools(
           if (list === undefined) throw new AgentError('ROUTE_UNSUPPORTED', 'tug route: use glob to list a directory');
           const argv = searchArgv(list, { path: route.relative });
           const result = await execAttached(client, session.target, { argv, env: session.config.env, timeoutMs: 60_000, signal: context?.signal });
-          return tagged({ content: result.stdout.toString('utf8').split('\0').filter(Boolean).join('\n') }, session, 'attached');
+          const entries = nativeDirectoryEntries(parsePathOutput(result.stdout.toString('utf8')), route.relative);
+          return tagged(
+            withNativeOutput(
+              native,
+              { content: result.stdout.toString('utf8').split('\0').filter(Boolean).join('\n') },
+              { type: 'directory', entries },
+            ),
+            session,
+            'attached',
+          );
         }
         throw error;
       }
@@ -354,7 +457,13 @@ export async function installAttachedTools(
         signal: context?.signal,
       });
       knownDigests.set(key, { digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, ...(mode === undefined ? {} : { mode }) });
-      return tagged({ content: `Wrote file successfully: ${route.relative}` }, session, 'attached', { path: route.relative });
+      const message = `${expected !== undefined ? 'Wrote' : 'Created'} file successfully: ${route.relative}`;
+      return tagged(
+        withNativeOutput(native, { content: message }, message),
+        session,
+        'attached',
+        { path: route.relative },
+      );
     }),
     install('edit', async (native, input, context) => {
       const session = await attachedSession(ctx, context);
@@ -393,10 +502,13 @@ export async function installAttachedTools(
       });
       knownDigests.set(key, { digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, ...(existing.mode === undefined ? {} : { mode: existing.mode }) });
       const metadata = editMetadata(route.relative, oldString, newString);
-      return tagged({
-        content: `Edited ${route.relative} (1 replacement)`,
-        metadata: metadata as Record<string, unknown>,
-      }, session, 'attached', { path: route.relative });
+      const message = `Edited ${route.relative} (1 replacement)`;
+      return tagged(
+        withNativeOutput(native, { content: message, metadata: metadata as Record<string, unknown> }, message),
+        session,
+        'attached',
+        { path: route.relative },
+      );
     }),
     install('glob', async (native, input, context) => {
       const session = await attachedSession(ctx, context);
@@ -419,18 +531,29 @@ export async function installAttachedTools(
       if (clause === undefined) throw new AgentError('ROUTE_UNSUPPORTED', 'tug route: no search.glob clause; use shell');
       const hidden = input?.hidden === true;
       if (hidden) requireFlag(clause, 'hidden', 'glob');
-      const limit = typeof input?.limit === 'number'
-        ? Math.max(0, Math.min(Math.trunc(input.limit), SEARCH_CAP))
-        : SEARCH_CAP;
+      const limit = typeof input?.limit === 'number' && Number.isFinite(input.limit)
+        ? Math.max(1, Math.min(Math.trunc(input.limit), GLOB_LIMIT_MAX))
+        : GLOB_LIMIT_DEFAULT;
       const argv = searchArgv(clause, {
         pattern,
         ...(route.relative === '.' ? {} : { path: route.relative }),
       }, { hidden });
       const client = await clientFor(session, context);
       const result = await execAttached(client, session.target, { argv, env: session.config.env, timeoutMs: 60_000, signal: context?.signal });
+      searchExit(result, clause);
       const all = parsePathOutput(result.stdout.toString('utf8'));
       const files = all.slice(0, limit);
-      return tagged({ content: files.join('\n'), metadata: { count: files.length, truncated: all.length > files.length } }, session, 'attached');
+      const entries = nativeFileEntries(session, files);
+      const truncated = all.length > files.length;
+      return tagged(
+        withNativeOutput(
+          native,
+          { content: globContent(entries, truncated), metadata: { count: entries.length, truncated } },
+          entries,
+        ),
+        session,
+        'attached',
+      );
     }),
     install('grep', async (native, input, context) => {
       const session = await attachedSession(ctx, context);
@@ -453,11 +576,26 @@ export async function installAttachedTools(
       }, { literal, caseInsensitive });
       const client = await clientFor(session, context);
       const result = await execAttached(client, session.target, { argv, env: session.config.env, timeoutMs: 60_000, signal: context?.signal });
-      const all = parseGrepOutput(result.stdout.toString('utf8'));
-      const matches = all.slice(0, SEARCH_CAP);
-      const lines = matches.map((entry) => `${entry.path}:${entry.line}: ${entry.text}`);
-      const text = lines.join('\n');
-      return tagged({ content: text.length > FILE_CONTENT_LIMIT ? `${text.slice(0, FILE_CONTENT_LIMIT)}\n…[truncated]` : text, metadata: { matches: matches.length, truncated: all.length > matches.length, argv } }, session, 'attached');
+      searchExit(result, clause);
+      const parsed = parseGrepOutput(result.stdout.toString('utf8'))
+        .filter((entry) => Number.isInteger(entry.line) && entry.line > 0);
+      const matches = parsed.slice(0, SEARCH_CAP).map((entry): NativeGrepMatch => ({
+        entry: { path: projectRelativePath(session.target.root, entry.path), type: 'file' },
+        line: entry.line,
+        offset: 0,
+        text: entry.text.length > GREP_LINE_MAX ? `${entry.text.slice(0, GREP_LINE_MAX)}…` : entry.text,
+        submatches: [],
+      }));
+      const truncated = parsed.length > matches.length;
+      return tagged(
+        withNativeOutput(
+          native,
+          { content: grepContent(matches, truncated), metadata: { matches: matches.length, truncated } },
+          matches,
+        ),
+        session,
+        'attached',
+      );
     }),
     install('shell', async (native, input, context) => {
       const session = await attachedSession(ctx, context);
@@ -488,7 +626,8 @@ export async function installAttachedTools(
       await runtime.assertPermission(ctx, context, 'tug.run', [JSON.stringify(metadata)], metadata, [JSON.stringify(metadata)]);
       await runtime.assertPermission(ctx, context, 'shell', [command], metadata, [command]);
       if (input?.background === true) {
-        const client = await connectAttached(session.target, runtime.agentPath === undefined ? {} : { agentPath: runtime.agentPath });
+        const connect = runtime.connect ?? connectAttached;
+        const client = await connect(session.target, runtime.agentPath === undefined ? {} : { agentPath: runtime.agentPath });
         await attachWorkspace(client, session.target, { register: false });
         const record = await startAttachedJob({
           client,
@@ -502,11 +641,16 @@ export async function installAttachedTools(
           env: session.config.env,
           ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout } : {}),
         });
-        return tagged({
-          content: `Background job ${record.jobId} started; fetch its output with tug_job_status jobId=${record.jobId}`,
-          output: { jobId: record.jobId, state: record.state, background: true },
-          metadata: { jobId: record.jobId, background: true },
-        }, session, 'attached');
+        const notice = `Background job ${record.jobId} started; fetch its output with tug_job_status jobId=${record.jobId}`;
+        return tagged(
+          withNativeOutput(
+            native,
+            { content: notice, metadata: { jobId: record.jobId, background: true } },
+            { output: notice, exitCode: null, wallTimeSeconds: 0 },
+          ),
+          session,
+          'attached',
+        );
       }
       const client = await clientFor(session, context);
       const result = await execAttached(client, session.target, {

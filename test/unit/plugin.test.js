@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
 import plugin, { runOutput, scanCacheOptionsFor, storedJobOutput } from '../../dist/plugin/index.js';
 import { configPaths } from '../../dist/config.js';
+import { AgentError } from '../../dist/protocol/errors.js';
 import fs from 'node:fs';
 import os from 'node:os';
 
@@ -27,7 +28,7 @@ after(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
-async function register(sessionDirectory) {
+async function register(sessionDirectory, options = {}) {
   const tools = [];
   const permissions = [];
   const storage = new Map();
@@ -46,7 +47,7 @@ async function register(sessionDirectory) {
       scan: async ({ prefix }) => ({ entries: [...storage].filter(([key]) => key.startsWith(prefix)).map(([key, value]) => ({ key, value })) }),
     },
   };
-  const cleanup = await plugin.setup(ctx);
+  const cleanup = await plugin.setup(ctx, options);
   return { tools, cleanup, ctx, permissions };
 }
 
@@ -163,6 +164,173 @@ describe('OpenCode plugin surface', () => {
       assert.ok(tool(tools, 'tug_jobs').output.properties.jobs.items.properties.replicaId);
     } finally {
       await cleanup();
+    }
+  });
+
+  test('tug_status reports a fake attached agent as ATTACHED without a managed probe', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-'));
+    const attachedConfig = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-config-'));
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    fs.writeFileSync(path.join(attachedConfig, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: {
+        worker: {
+          ssh: 'test@127.0.0.1',
+          port: 1,
+          allow: ['attach'],
+          attachments: { aosp: { root: '/remote/tree' } },
+        },
+        other: {
+          ssh: 'test@127.0.0.1',
+          port: 2,
+          allow: ['attach'],
+          attachments: { aosp: { root: '/other/tree' } },
+        },
+      },
+    }));
+    const paths = configPaths(project, { configDir: attachedConfig });
+    fs.mkdirSync(path.dirname(paths.projectFile), { recursive: true });
+    fs.writeFileSync(paths.projectFile, JSON.stringify({
+      version: 1,
+      name: 'aosp',
+      env: { PATH: '/usr/bin:/bin' },
+      shell: 'bash',
+      source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+    }));
+    process.env.TUG_CONFIG_DIR = attachedConfig;
+    const emptyDigest = 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    const client = {
+      info: { capabilities: { 'workspace.attach@1': 1 } },
+      calls: [],
+      request: async (method, params) => {
+        client.calls.push(method);
+        if (method === 'workspace.attach') {
+          return {
+            workspaceId: params.workspaceId,
+            root: '/remote/tree',
+            kind: 'attached',
+            state: 'ATTACHED',
+            rootIdentity: { dev: 1, ino: 2 },
+            space: { freeBytes: 10, totalBytes: 20 },
+          };
+        }
+        if (method === 'workspace.status') {
+          return {
+            workspaceId: params.workspaceId,
+            root: '/remote/tree',
+            kind: 'attached',
+            state: 'ATTACHED',
+            generation: 0,
+            manifestDigest: emptyDigest,
+            rootIdentity: { dev: 1, ino: 2 },
+            identity: 'same',
+            recovery: false,
+          };
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+      close: () => {},
+    };
+    const { tools, cleanup, permissions } = await register(project, {
+      connectAttached: async () => client,
+    });
+    try {
+      await assert.rejects(
+        async () => tool(tools, 'tug_status').execute({ host: 'other' }, context),
+        (error) => error.code === 'INVALID_REQUEST' && /belongs to host worker/.test(error.message),
+      );
+      assert.deepEqual(client.calls, [], 'a mismatched host must not connect');
+      const result = await tool(tools, 'tug_status').execute({ host: 'worker', processes: true }, context);
+      assert.equal(result.output.kind, 'attached');
+      assert.equal(result.output.target, 'workspace');
+      assert.equal(result.output.workspaceId, 'attached-worker-aosp');
+      assert.equal(result.output.root, '/remote/tree');
+      assert.equal(result.output.identity, 'same');
+      assert.equal(result.output.statusLabel, 'Attached');
+      assert.equal(result.output.nextStep, 'No action needed.');
+      assert.equal(result.output.generation, 0);
+      assert.equal(result.output.manifestDigest, emptyDigest);
+      assert.deepEqual(result.output.replicas, []);
+      assert.equal(result.output.poolSupported, false);
+      assert.equal(result.output.maxReplicas, null);
+      assert.deepEqual(result.output.space, { freeBytes: 10, totalBytes: 20 });
+      assert.equal(result.output.processes.available, false);
+      assert.match(result.output.processes.reason, /attached projects have no replica pool/);
+      assert.equal(permissions.length, 0, 'the attached status must not ask for tug.processes');
+      assert.deepEqual(client.calls, ['workspace.attach', 'workspace.status']);
+      assert.doesNotMatch(result.content, /WORKSPACE_ROOT_CONFLICT/);
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+      fs.rmSync(project, { recursive: true, force: true });
+      fs.rmSync(attachedConfig, { recursive: true, force: true });
+    }
+  });
+
+  test('tug_status reports a replaced or missing attached root from the mismatch data', async () => {
+    for (const reason of ['replaced', 'missing']) {
+      const project = fs.mkdtempSync(path.join(os.tmpdir(), `tug-plugin-attached-${reason}-`));
+      const attachedConfig = fs.mkdtempSync(path.join(os.tmpdir(), `tug-plugin-attached-config-${reason}-`));
+      const oldConfigDir = process.env.TUG_CONFIG_DIR;
+      fs.writeFileSync(path.join(attachedConfig, 'hosts.json'), JSON.stringify({
+        version: 1,
+        hosts: {
+          worker: {
+            ssh: 'test@127.0.0.1',
+            port: 1,
+            allow: ['attach'],
+            attachments: { aosp: { root: '/remote/tree' } },
+          },
+        },
+      }));
+      const paths = configPaths(project, { configDir: attachedConfig });
+      fs.mkdirSync(path.dirname(paths.projectFile), { recursive: true });
+      fs.writeFileSync(paths.projectFile, JSON.stringify({
+        version: 1,
+        name: 'aosp',
+        env: {},
+        shell: 'bash',
+        source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+      }));
+      process.env.TUG_CONFIG_DIR = attachedConfig;
+      const client = {
+        info: { capabilities: { 'workspace.attach@1': 1 } },
+        request: async (method, params) => {
+          if (method === 'workspace.attach') {
+            throw new AgentError('ROOT_MISMATCH', `the root is ${reason}`, false, {
+              root: '/remote/tree',
+              reason,
+              ...(reason === 'replaced' ? { reaccept: true, consentDigest: 'sha256:consent' } : { reaccept: false }),
+            });
+          }
+          if (method === 'workspace.status') {
+            throw new AgentError('WORKSPACE_UNKNOWN', String(params.workspaceId));
+          }
+          throw new Error(`unexpected method ${method}`);
+        },
+        close: () => {},
+      };
+      const { tools, cleanup } = await register(project, { connectAttached: async () => client });
+      try {
+        const result = await tool(tools, 'tug_status').execute({ host: 'worker' }, context);
+        assert.equal(result.output.kind, 'attached');
+        assert.equal(result.output.identity, reason);
+        assert.equal(result.output.root, '/remote/tree');
+        assert.equal(result.output.statusLabel, reason === 'replaced' ? 'Root replaced' : 'Root missing');
+        assert.equal(
+          result.output.nextStep,
+          reason === 'replaced' ? 'tug attach accept with the digest' : 'check the root on the host',
+        );
+        assert.equal(result.output.processes, null);
+        assert.equal('space' in result.output, false);
+      } finally {
+        await cleanup();
+        if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+        else process.env.TUG_CONFIG_DIR = oldConfigDir;
+        fs.rmSync(project, { recursive: true, force: true });
+        fs.rmSync(attachedConfig, { recursive: true, force: true });
+      }
     }
   });
 

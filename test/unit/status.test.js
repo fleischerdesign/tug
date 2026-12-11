@@ -1,7 +1,42 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { parseDurationMs } from '../../dist/duration.js';
-import { poolSummary, replicaState } from '../../dist/status.js';
+import { attachedState, poolSummary, replicaState } from '../../dist/status.js';
+
+describe('attached status labels', () => {
+  test('same or absent identity is attached with no action', () => {
+    for (const identity of [undefined, 'same']) {
+      assert.deepEqual(attachedState(identity), {
+        label: 'Attached',
+        tone: 'success',
+        nextStep: 'No action needed.',
+      });
+    }
+  });
+
+  test('renumbered and unverifiable keep the attachment with a warning', () => {
+    for (const identity of ['renumbered', 'unverifiable']) {
+      assert.deepEqual(attachedState(identity), {
+        label: 'Attached',
+        tone: 'warning',
+        nextStep: 'tug attach accept if intended',
+      });
+    }
+  });
+
+  test('a replaced or missing root is an error with its own next step', () => {
+    assert.deepEqual(attachedState('replaced'), {
+      label: 'Root replaced',
+      tone: 'error',
+      nextStep: 'tug attach accept with the digest',
+    });
+    assert.deepEqual(attachedState('missing'), {
+      label: 'Root missing',
+      tone: 'error',
+      nextStep: 'check the root on the host',
+    });
+  });
+});
 
 describe('replica status labels', () => {
   test('a fresh replica is not reported as ready', () => {

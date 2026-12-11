@@ -2,6 +2,12 @@
 import crypto from 'node:crypto';
 import { AgentError } from './protocol/errors.js';
 import { connectHost } from './protocol/operations.js';
+/** Which status path a project takes: attached or the managed/scratch status. */
+export function statusKind(config, scratch) {
+    return config.attached !== undefined && !scratch ? 'attached' : 'managed';
+}
+/** The agent's digest for an empty manifest; a probe that cannot reach `workspace.status` reports it. */
+export const EMPTY_MANIFEST_DIGEST = 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 /** The deterministic agent workspace id for one host attachment. */
 export function attachedWorkspaceId(host, attachment) {
     const value = `attached-${host}-${attachment}`.toLowerCase();
@@ -99,6 +105,63 @@ export async function writeAttached(client, target, relative, bytes, options) {
 }
 export async function attachedStatus(client, target) {
     return (await client.request('workspace.status', { workspaceId: target.workspaceId }));
+}
+/** The identity labels `RootIdentity::compare` reports, plus a missing root. */
+function mismatchIdentity(details) {
+    const reason = details.reason;
+    if (reason === 'missing' || reason === 'replaced' || reason === 'unverifiable')
+        return reason;
+    return 'unverifiable';
+}
+function mismatchRoot(details, fallback) {
+    if (typeof details.registered === 'string')
+        return details.registered;
+    if (typeof details.root === 'string')
+        return details.root;
+    return fallback;
+}
+/**
+ * Open the attachment and read its identity, the one probe the CLI, the tool and the sidebar share.
+ *
+ * `workspace.attach` refuses a replaced, missing or unverifiable root before registering it, and
+ * `workspace.status` only knows registered workspaces. The catch therefore reports the identity
+ * from the error's data and uses `workspace.status` when the agent still answers it.
+ */
+export async function probeAttached(client, target) {
+    let attached;
+    try {
+        attached = await attachWorkspace(client, target, { register: false });
+    }
+    catch (error) {
+        if (!(error instanceof AgentError) || error.code !== 'ROOT_MISMATCH')
+            throw error;
+        const details = error.details;
+        const identity = mismatchIdentity(details);
+        const status = await attachedStatus(client, target).catch(() => undefined);
+        const rootIdentity = status?.rootIdentity ?? details.expected ?? null;
+        return {
+            workspaceId: target.workspaceId,
+            root: mismatchRoot(details, target.root),
+            kind: 'attached',
+            state: 'ATTACHED',
+            generation: typeof status?.generation === 'number' ? status.generation : 0,
+            manifestDigest: typeof status?.manifestDigest === 'string' ? status.manifestDigest : EMPTY_MANIFEST_DIGEST,
+            ...(rootIdentity === null ? {} : { rootIdentity }),
+            identity: typeof status?.identity === 'string' ? status.identity : identity,
+            recovery: status?.recovery === true,
+        };
+    }
+    const status = await attachedStatus(client, target);
+    return {
+        ...attached,
+        ...status,
+        kind: 'attached',
+        state: 'ATTACHED',
+        generation: typeof status.generation === 'number' ? status.generation : 0,
+        manifestDigest: typeof status.manifestDigest === 'string' ? status.manifestDigest : EMPTY_MANIFEST_DIGEST,
+        recovery: status.recovery === true,
+        ...(attached.space === undefined ? {} : { space: attached.space }),
+    };
 }
 export async function attachRemove(client, target) {
     return client.request('workspace.remove', {

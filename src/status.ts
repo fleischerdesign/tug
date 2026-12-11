@@ -8,11 +8,26 @@ export interface ReplicaStateInput {
 
 export type ReplicaTone = 'success' | 'warning' | 'error';
 
+export type ReplicaLabel =
+  | 'Ready'
+  | 'Not synced'
+  | 'Recovery needed'
+  | 'Unmanaged'
+  | 'Attached'
+  | 'Root replaced'
+  | 'Root missing';
+
 export interface ReplicaState {
-  readonly label: 'Ready' | 'Not synced' | 'Recovery needed' | 'Unmanaged';
+  readonly label: ReplicaLabel;
   readonly tone: ReplicaTone;
   readonly nextStep: string;
   readonly tooltip: string;
+}
+
+export interface AttachedStateView {
+  readonly label: 'Attached' | 'Root replaced' | 'Root missing';
+  readonly tone: ReplicaTone;
+  readonly nextStep: string;
 }
 
 export interface PoolReplicaSummary {
@@ -133,4 +148,25 @@ export function replicaState(input: ReplicaStateInput): ReplicaState {
     nextStep: 'No action needed.',
     tooltip: 'Workspace replica is ready. Local changes may still need a sync.',
   };
+}
+
+/**
+ * The label, tone and next step for the identity an attached probe reports. A `renumbered` root
+ * (same inode and birth time after a reboot) and an `unverifiable` one (not enough evidence) stay
+ * attached with a warning; a replaced or missing root is an error.
+ */
+export function attachedState(identity: string | undefined): AttachedStateView {
+  switch (identity) {
+    case undefined:
+    case 'same':
+      return { label: 'Attached', tone: 'success', nextStep: 'No action needed.' };
+    case 'replaced':
+      return { label: 'Root replaced', tone: 'error', nextStep: 'tug attach accept with the digest' };
+    case 'missing':
+      return { label: 'Root missing', tone: 'error', nextStep: 'check the root on the host' };
+    case 'renumbered':
+    case 'unverifiable':
+    default:
+      return { label: 'Attached', tone: 'warning', nextStep: 'tug attach accept if intended' };
+  }
 }

@@ -139,7 +139,7 @@ The root is absolute and remote. `tug attach add <host> <name> <root>` records i
 the root with the agent; `tug attach accept` re-accepts an identity mismatch with the consent
 digest; `tug attach remove` unregisters the state and the name, never the root.
 
-A project selects one attached tree instead of managed host roots:
+A project selects one attached tree instead of managed host roots. The values below are examples only, not product defaults: `env.PATH` and the `rg`/`find` search clauses describe one project's choice, and Tug ships no built-in tools or PATH value.
 
 ```json
 {
@@ -165,7 +165,10 @@ or `/` after resolving symlinks, and equal the remote root or be disjoint from i
 `{pattern}`, `{path}` and `{include}` are substituted only as complete elements. `literal`,
 `caseInsensitive` and `hidden` carry only tool flags for the matching native option; a wrapper
 refuses the option when the clause does not declare it. There are no built-in tool names: without
-a clause the wrapper tells the model to use the shell.
+a clause the wrapper tells the model to use the shell. The `env` map, including `env.PATH`, is the
+complete environment of the remote shell: without `env.PATH` the shell has no PATH, and the host's
+shell may substitute its own fallback. `rg` and `find` above are examples; the host must actually
+provide the binaries a clause names.
 
 `tug status` does not report local files shadowed by the attached tree. Paths under D still route
 to the attachment; the omission is reporting-only. The native `patch` tool is refused for remote

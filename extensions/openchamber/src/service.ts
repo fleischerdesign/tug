@@ -21,9 +21,10 @@ import {
   writeRuntimePointer,
   writeServiceHeartbeat,
 } from '../../../src/jobs/paths.js';
-import { poolSummary, replicaState } from '../../../src/status.js';
+import { poolSummary, replicaState, attachedState } from '../../../src/status.js';
 import { AgentError } from '../../../src/protocol/errors.js';
 import { endpointIdentity, connectionOptionsFor } from '../../../src/protocol/transport.js';
+import { connectAttached, attachedTarget, probeAttached } from '../../../src/attached.js';
 import { ensureSupervisor, type SupervisorState } from './supervisor-launch.js';
 import {
   connectSsh,
@@ -190,6 +191,32 @@ async function refresh(directory: string): Promise<GuestStatusView> {
   }
 
   const allowed = Object.keys(config.hosts).filter((alias) => hostAllows(config.hosts[alias]!, 'workspace'));
+  if (config.attached) {
+    const attachedHost = config.attached.host;
+    const host = config.hosts[attachedHost];
+    const alias = host?.alias ?? attachedHost;
+    let probe: HostProbe;
+    if (!host) {
+      probe = { alias, ok: false, label: 'Configuration error', message: `the attached host ${attachedHost} is not configured` };
+    } else {
+      try {
+        const target = attachedTarget(host, config.attached.attachment);
+        const client = await connectAttached(target, connectionOptionsFor(host.transport, agentPath()));
+        try {
+          const value = await probeAttached(client, target);
+          const state = attachedState(value.identity);
+          probe = { alias, ok: true, state: { ...state, tooltip: state.nextStep }, pool: '' };
+        } finally {
+          client.close();
+        }
+      } catch (error) {
+        probe = { alias, ok: false, label: errorLabel(error), message: errorFields(error).message };
+      }
+    }
+    const view = statusView({ kind: 'hosts', fallbackLabel: null, probes: [probe], hidden: 0 });
+    cache.set(directory, { at: Date.now(), view });
+    return view;
+  }
   const shown = allowed.slice(0, 12);
   const results = await Promise.allSettled(shown.map(async (alias) => {
     const host = config.hosts[alias]!;
@@ -302,6 +329,12 @@ const server = http.createServer(async (request, response) => {
     }
 
     const config = loadSessionConfig(directory).config;
+    if (config.attached && (url.pathname === '/status' || url.pathname === '/plan' || url.pathname === '/recovery')) {
+      throw new AgentError(
+        'WORKSPACE_ATTACHED',
+        `this project is attached to ${config.attached.host}:${config.attached.attachment}; ${url.pathname} is a managed-replica route. Use the Tug status view or the tug_status tool.`,
+      );
+    }
     const host = hostOf(config, body, 'workspace');
 
     if (url.pathname === '/status') {
