@@ -254,7 +254,7 @@ pub async fn initialize(helper: &mut Helper) -> Value {
             "jsonrpc": "2.0",
             "id": "1",
             "method": "session.initialize",
-            "params": { "protocol": { "major": 1, "minor": 3 } }
+            "params": { "protocol": { "major": 1, "minor": 4 } }
         }),
     )
     .await;

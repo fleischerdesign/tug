@@ -31,7 +31,7 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   becomes part of the command, and a target whose user or host starts with `-` is refused.
 - The handshake reports protocol, agent version, installation id and capabilities; a required
   capability the agent lacks aborts the session. A capability is advertised only after its handler
-  exists. Read-only planning negotiates `workspace.preview`; protocol 1.3 is required, so any
+  exists. Read-only planning negotiates `workspace.preview`; protocol 1.4 is required, so any
   other version is refused at the handshake instead of failing after a journal exists.
 
 ## Files and paths

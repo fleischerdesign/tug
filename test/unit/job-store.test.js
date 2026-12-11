@@ -5,6 +5,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { JobStore } from '../../dist/jobs/store.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
+import { SUPERVISOR_PROTOCOL } from '../../dist/jobs/protocol.js';
 
 const roots = [];
 after(() => {
@@ -88,7 +89,7 @@ describe('detached job store', () => {
     const store = new JobStore(root());
     store.ensure();
     const lock = {
-      protocol: 3,
+      protocol: SUPERVISOR_PROTOCOL,
       version: 'test',
       instance: 'one',
       pid: process.pid,

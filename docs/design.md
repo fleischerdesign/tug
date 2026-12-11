@@ -150,7 +150,7 @@ in-memory preview for `mode=plan`.
   replica's last committed manifest. A different replica runs the same flow in parallel.
 - `begin` has three modes: `noop` when the replica already carries the desired digest and policy,
   verifies clean and the ownership set is empty; `known` when the store has the desired manifest
-  (seeded, no entries streamed); `entries` otherwise. Protocol 1.3 has one claim contract; there is
+  (seeded, no entries streamed); `entries` otherwise. Protocol 1.4 has one claim contract; there is
   no old-controller shape.
 - Missing blobs are content-addressed, verified on receipt and published by rename. A transaction
   holds the store shared lock from begin through commit so GC cannot remove what it references.
@@ -389,11 +389,11 @@ expected manifest to `startExecCommand`, which acquires a claim (preferring the 
 materializes the expected manifest with `ensureReplica` when needed, and releases the claim after
 the job is terminal. The supervisor unpins on the same connection once `exec.start` has resolved;
 start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
-the job outcome. A protocol-3 supervisor is structurally recognised but gets no new
-work: the plugin requests a cooperative drain once, runs in-process and releases the pin until the
-old supervisor exits, and never grace-interrupts its jobs. A dead recognised lock is cleared and
-replaced by the current protocol. Supervisor protocol 4 is the current one; the known set is
-`{3, 4}`. Only protocol 4 is admitted for new work.
+the job outcome. A protocol-4 supervisor is a 0.19 supervisor: it is structurally recognised,
+gets no new work, and the plugin requests a cooperative drain once, runs in-process and releases
+the pin until the old supervisor exits; its jobs are never grace-interrupted. A dead recognised
+lock is cleared and replaced by the current protocol. Supervisor protocol 5 is the current one;
+the known set is `{4, 5}`. Only protocol 5 is admitted for new work; 3 and 6 are not recognised.
 
 Rollback note: a 0.14 build cannot read a protocol-3 or protocol-4 lock, so its `readLock` returns null and its
 acquire path cannot clear a stale one. After a crash followed by a downgrade, an operator must

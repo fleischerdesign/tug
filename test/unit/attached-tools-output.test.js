@@ -62,7 +62,7 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
   const uploads = [];
   const uploadPaths = new Map();
   return {
-    info: { capabilities: { 'workspace.attach@1': 1 } },
+    info: { capabilities: { 'workspace.attach': 1 } },
     uploads,
     files,
     async request(method, params) {

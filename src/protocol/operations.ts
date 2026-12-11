@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { AgentClient } from './client.js';
+import { AgentClient, WORKSPACE_ATTACH_VERSION } from './client.js';
 import { acquireClaim } from './claim.js';
 import type { ReplicaClaim } from './claim.js';
 import { AgentError } from './errors.js';
@@ -42,11 +42,11 @@ export const DOWNLOAD_IDLE_TIMEOUT_MS = 120_000;
 export const DOWNLOAD_TOTAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 
-/** Protocol 1.3: one connection, one managed-sync contract, no probe or fallback. */
+/** Protocol 1.4: one connection, one managed-sync contract, no probe or fallback. */
 const REQUIRED_CAPABILITIES = [
   'workspace.sync@1',
   'workspace.replicas@1',
-  'workspace.policy@1',
+  'workspace.policy@2',
   'workspace.invariant@1',
   'exec@1',
   'artifact@1',
@@ -74,9 +74,9 @@ export function connectProcess(command: string, args: readonly string[] = ['stdi
   return AgentClient.connect(spawnTransport(command, args), { capabilities: [...REQUIRED_CAPABILITIES] });
 }
 
-function requireCapability(client: AgentClient, name: string): void {
-  if (client.info.capabilities[name] !== 1) {
-    throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}; update tug-agent`);
+function requireCapability(client: AgentClient, name: string, version = 1): void {
+  if (client.info.capabilities[name] !== version) {
+    throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}@${version}; update tug-agent`);
   }
 }
 
@@ -1602,8 +1602,8 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
   let materialized: MaterializedClaim | undefined;
   try {
     if (attached) {
-      if (client.info.capabilities['workspace.attach@1'] !== 1) {
-        throw new AgentError('UNSUPPORTED_CAPABILITY', 'agent does not provide workspace.attach@1; upgrade tug-agent');
+      if (client.info.capabilities['workspace.attach'] !== WORKSPACE_ATTACH_VERSION) {
+        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; upgrade tug-agent`);
       }
       await client.request('workspace.attach', {
         workspaceId: options.workspaceId,

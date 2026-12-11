@@ -1,7 +1,7 @@
-/** Controller-side operations for one attached source. Protocol 1.3 only, no fallback. */
+/** Controller-side operations for one attached source. Protocol 1.4 only, no fallback. */
 
 import crypto from 'node:crypto';
-import type { AgentClient } from './protocol/client.js';
+import { WORKSPACE_ATTACH_VERSION, type AgentClient } from './protocol/client.js';
 import { AgentError } from './protocol/errors.js';
 import { connectHost, startExecCommand, type ConnectOptions } from './protocol/operations.js';
 import type { HostConfig, WorkspaceConfig } from './config.js';
@@ -61,8 +61,8 @@ export async function attachWorkspace(
   target: AttachedTarget,
   options: { register?: boolean; acceptDigest?: string } = {},
 ): Promise<AttachResult> {
-  if (client.info.capabilities['workspace.attach@1'] !== 1) {
-    throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@1; upgrade tug-agent on ${target.host.alias}`);
+  if (client.info.capabilities['workspace.attach'] !== WORKSPACE_ATTACH_VERSION) {
+    throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; upgrade tug-agent on ${target.host.alias}`);
   }
   return (await client.request('workspace.attach', {
     workspaceId: target.workspaceId,

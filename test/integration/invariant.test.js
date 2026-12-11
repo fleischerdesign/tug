@@ -55,7 +55,7 @@ describe('invariant core controller', { skip: !available && `agent binary not bu
     const source = sourceTree(workspaceId, { 'app.txt': 'app\n' });
     const client = await connectProcess(binary);
     try {
-      assert.equal(client.info.capabilities['workspace.invariant@1'], 1);
+      assert.equal(client.info.capabilities['workspace.invariant'], 1);
 
       const preview = await syncWorkspace(client, {
         mode: 'plan', workspaceId, source, root, excludes: [], adopt: true,

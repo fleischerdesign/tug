@@ -1,5 +1,6 @@
-/** Controller-side operations for one attached source. Protocol 1.3 only, no fallback. */
+/** Controller-side operations for one attached source. Protocol 1.4 only, no fallback. */
 import crypto from 'node:crypto';
+import { WORKSPACE_ATTACH_VERSION } from './protocol/client.js';
 import { AgentError } from './protocol/errors.js';
 import { connectHost, startExecCommand } from './protocol/operations.js';
 /** Which status path a project takes: attached or the managed/scratch status. */
@@ -31,8 +32,8 @@ export async function connectAttached(target, options = {}) {
 }
 /** Register (CLI) or open (plugin) the attached workspace. */
 export async function attachWorkspace(client, target, options = {}) {
-    if (client.info.capabilities['workspace.attach@1'] !== 1) {
-        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@1; upgrade tug-agent on ${target.host.alias}`);
+    if (client.info.capabilities['workspace.attach'] !== WORKSPACE_ATTACH_VERSION) {
+        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; upgrade tug-agent on ${target.host.alias}`);
     }
     return (await client.request('workspace.attach', {
         workspaceId: target.workspaceId,

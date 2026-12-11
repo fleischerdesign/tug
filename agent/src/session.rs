@@ -1,8 +1,7 @@
 //! Session: handshake, dispatch, streams, and the stdio run loop.
 //!
-//! Capabilities are advertised only when their handlers exist. v1 currently provides
-//! `workspace.sync`; execution and artifact capabilities follow and are added to `Capabilities`
-//! together with their dispatch arms.
+//! Protocol 1.4 advertises every implemented capability by its unversioned name and integer
+//! version; the handshake array is the one place a capability name carries `@version`.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -31,16 +30,20 @@ use crate::sync::{self, TxnRecord};
 use crate::workspace::{self, Registry, Replica};
 
 pub const PROTOCOL_MAJOR: u64 = 1;
-/// Protocol 1.3 is a clean break: agent and controller are upgraded together. Exactly minor 3 is
-/// accepted; a 1.2 or earlier controller and a 1.4 or newer controller are both refused instead of
+/// Protocol 1.4 is a clean break: agent and controller are upgraded together. Exactly minor 4 is
+/// accepted; a 1.3 or earlier controller and a 1.5 or newer controller are both refused instead of
 /// being served through a guessed contract.
-pub const PROTOCOL_MINOR: u64 = 3;
-/// Every protocol 1.3 agent provides these; a controller requires them at handshake.
-pub const REQUIRED_CAPABILITIES: [&str; 3] = [
-    "workspace.replicas@1",
-    "workspace.policy@1",
-    "workspace.invariant@1",
+pub const PROTOCOL_MINOR: u64 = 4;
+/// Every protocol 1.4 agent provides these; a controller requires them at handshake. The version
+/// is part of the contract: `workspace.policy@2` is never satisfied by an agent that advertises
+/// policy version 1.
+pub const REQUIRED_CAPABILITIES: [(&str, u64); 3] = [
+    ("workspace.replicas", 1),
+    ("workspace.policy", 2),
+    ("workspace.invariant", 1),
 ];
+/// The optional attached-source capability. It is never part of a required list.
+pub const WORKSPACE_ATTACH_VERSION: u64 = 1;
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug)]
@@ -78,56 +81,45 @@ impl Default for Capabilities {
 }
 
 impl Capabilities {
-    pub fn to_json(&self) -> Value {
-        let mut map = Map::new();
-        if self.workspace_sync {
-            map.insert("workspace.sync".into(), json!(1));
+    /// The advertised version of one capability, or `None` when the agent does not provide it.
+    /// This is the only capability lookup; the wire never carries a versioned map key.
+    pub fn version(&self, name: &str) -> Option<u64> {
+        match name {
+            "workspace.sync" if self.workspace_sync => Some(1),
+            "workspace.probe" if self.workspace_probe => Some(1),
+            "workspace.preview" if self.workspace_preview => Some(1),
+            "workspace.replicas" if self.workspace_replicas => Some(1),
+            "workspace.policy" if self.workspace_policy => Some(2),
+            "workspace.invariant" if self.workspace_invariant => Some(1),
+            "workspace.attach" if self.workspace_attach => Some(WORKSPACE_ATTACH_VERSION),
+            "exec" if self.exec => Some(1),
+            "artifact" if self.artifact => Some(1),
+            "transfer" if self.transfer => Some(1),
+            _ => None,
         }
-        if self.workspace_probe {
-            map.insert("workspace.probe".into(), json!(1));
-        }
-        if self.workspace_preview {
-            map.insert("workspace.preview".into(), json!(1));
-        }
-        if self.workspace_replicas {
-            map.insert("workspace.replicas".into(), json!(1));
-        }
-        if self.workspace_policy {
-            map.insert("workspace.policy".into(), json!(1));
-        }
-        if self.workspace_invariant {
-            // Versioned spelling; the unversioned name is accepted in a required list.
-            map.insert("workspace.invariant@1".into(), json!(1));
-        }
-        if self.workspace_attach {
-            map.insert("workspace.attach@1".into(), json!(1));
-        }
-        if self.exec {
-            map.insert("exec".into(), json!(1));
-        }
-        if self.artifact {
-            map.insert("artifact".into(), json!(1));
-        }
-        if self.transfer {
-            map.insert("transfer".into(), json!(1));
-        }
-        Value::Object(map)
     }
 
-    pub fn supports(&self, name: &str) -> bool {
-        match name {
-            "workspace.sync" => self.workspace_sync,
-            "workspace.probe" => self.workspace_probe,
-            "workspace.preview" => self.workspace_preview,
-            "workspace.replicas" => self.workspace_replicas,
-            "workspace.policy" => self.workspace_policy,
-            "workspace.invariant" => self.workspace_invariant,
-            "workspace.attach" => self.workspace_attach,
-            "exec" => self.exec,
-            "artifact" => self.artifact,
-            "transfer" => self.transfer,
-            _ => false,
+    /// The handshake response map: every capability exactly once, by its unversioned name, with
+    /// its integer version. There is no second, versioned spelling on this side of the wire.
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        for (name, field) in [
+            ("workspace.sync", self.workspace_sync),
+            ("workspace.probe", self.workspace_probe),
+            ("workspace.preview", self.workspace_preview),
+            ("workspace.replicas", self.workspace_replicas),
+            ("workspace.policy", self.workspace_policy),
+            ("workspace.invariant", self.workspace_invariant),
+            ("workspace.attach", self.workspace_attach),
+            ("exec", self.exec),
+            ("artifact", self.artifact),
+            ("transfer", self.transfer),
+        ] {
+            if field {
+                map.insert(name.into(), json!(self.version(name).unwrap_or(1)));
+            }
         }
+        Value::Object(map)
     }
 }
 
@@ -251,6 +243,16 @@ struct OutStream {
 pub enum Action {
     Reply(String),
     Close(Option<String>),
+}
+
+/// A handshake capability is written `name@version`, exactly once per capability. A bare name or
+/// a non-numeric version is not a capability this protocol understands.
+fn parse_capability(text: &str) -> Option<(&str, u64)> {
+    let (name, version) = text.split_once('@')?;
+    if name.is_empty() || name.contains('@') {
+        return None;
+    }
+    Some((name, version.parse().ok()?))
 }
 
 impl Drop for Session {
@@ -399,13 +401,12 @@ impl Session {
             );
             return Action::Close(Some(response));
         }
-        for required in REQUIRED_CAPABILITIES {
-            let name = required.split('@').next().unwrap_or(required);
-            if !self.capabilities.supports(name) {
+        for (name, version) in REQUIRED_CAPABILITIES {
+            if self.capabilities.version(name) != Some(version) {
                 let response = rpc::error(
                     &request.id,
                     "UNSUPPORTED_CAPABILITY",
-                    &format!("agent does not provide {required}"),
+                    &format!("agent does not provide {name}@{version}"),
                     false,
                 );
                 return Action::Close(Some(response));
@@ -413,18 +414,21 @@ impl Session {
         }
         if let Some(required) = request.params.get("capabilities").and_then(Value::as_array) {
             for entry in required {
-                let name = entry
-                    .as_str()
-                    .unwrap_or_default()
-                    .split('@')
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
-                if !self.capabilities.supports(&name) {
+                let text = entry.as_str().unwrap_or_default();
+                let Some((name, version)) = parse_capability(text) else {
                     let response = rpc::error(
                         &request.id,
                         "UNSUPPORTED_CAPABILITY",
-                        &format!("agent does not provide {name}"),
+                        &format!("capability {text:?} is not written as name@version"),
+                        false,
+                    );
+                    return Action::Close(Some(response));
+                };
+                if self.capabilities.version(name) != Some(version) {
+                    let response = rpc::error(
+                        &request.id,
+                        "UNSUPPORTED_CAPABILITY",
+                        &format!("agent does not provide {name}@{version}"),
                         false,
                     );
                     return Action::Close(Some(response));
@@ -4396,7 +4400,7 @@ mod tests {
     fn init(session: &mut Session) {
         let value = reply(
             session,
-            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":3}}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":4}}}"#,
         );
         assert!(value.get("result").is_some(), "{value}");
     }
@@ -4419,7 +4423,7 @@ mod tests {
         let (mut session, _guard) = test_session("handshake");
         let response = reply(
             &mut session,
-            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":3}}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":4}}}"#,
         );
         assert_eq!(response["result"]["protocol"]["major"], 1);
         assert_eq!(
@@ -4430,6 +4434,57 @@ mod tests {
             32
         );
         assert!(response["result"]["limits"]["maxControl"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn handshake_advertises_one_unversioned_capability_spelling() {
+        let (mut session, _guard) = test_session("handshake-capabilities");
+        let response = reply(
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
+                "protocol":{"major":1,"minor":4},
+                "capabilities":["workspace.replicas@1","workspace.policy@2","workspace.invariant@1","workspace.attach@1"]}}"#,
+        );
+        let capabilities = response["result"]["capabilities"]
+            .as_object()
+            .expect("capability map");
+        assert_eq!(capabilities["workspace.replicas"], 1);
+        assert_eq!(capabilities["workspace.policy"], 2);
+        assert_eq!(capabilities["workspace.invariant"], 1);
+        assert_eq!(capabilities["workspace.attach"], 1);
+        assert!(
+            capabilities.keys().all(|name| !name.contains('@')),
+            "the response map carries unversioned names only: {capabilities:?}"
+        );
+        assert!(capabilities.get("workspace.policy@2").is_none());
+    }
+
+    #[test]
+    fn handshake_refuses_a_capability_at_the_wrong_version_or_spelling() {
+        for capability in [
+            "workspace.policy@1",
+            "workspace.invariant@2",
+            "workspace.attach@2",
+            "workspace.policy",
+            "workspace.policy@two",
+        ] {
+            let (mut session, _guard) = test_session("handshake-capability-version");
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"session.initialize","params":{{
+                    "protocol":{{"major":1,"minor":4}},
+                    "capabilities":["{capability}"]}}}}"#
+            );
+            match session.handle(&request) {
+                Action::Close(Some(response)) => {
+                    let value: Value = serde_json::from_str(&response).unwrap();
+                    assert_eq!(
+                        value["error"]["code"], "UNSUPPORTED_CAPABILITY",
+                        "{capability}: {value}"
+                    );
+                }
+                _ => panic!("expected close with UNSUPPORTED_CAPABILITY for {capability}"),
+            }
+        }
     }
 
     #[test]
@@ -4493,15 +4548,18 @@ mod tests {
 
     #[test]
     fn protocol_minor_mismatch_closes_before_mutation() {
-        let (mut session, _guard) = test_session("protocol-minor");
-        match session.handle(
-            r#"{"jsonrpc":"2.0","id":2,"method":"session.initialize","params":{"protocol":{"major":1,"minor":0}}}"#,
-        ) {
-            Action::Close(Some(response)) => {
-                let value: Value = serde_json::from_str(&response).unwrap();
-                assert_eq!(value["error"]["code"], "UNSUPPORTED_PROTOCOL");
+        for minor in [3, 5] {
+            let (mut session, _guard) = test_session("protocol-minor");
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"session.initialize","params":{{"protocol":{{"major":1,"minor":{minor}}}}}}}"#
+            );
+            match session.handle(&request) {
+                Action::Close(Some(response)) => {
+                    let value: Value = serde_json::from_str(&response).unwrap();
+                    assert_eq!(value["error"]["code"], "UNSUPPORTED_PROTOCOL", "{minor}");
+                }
+                _ => panic!("expected close with error"),
             }
-            _ => panic!("expected close with error"),
         }
     }
 
@@ -8255,7 +8313,7 @@ mod tests {
     #[test]
     fn run_loop_answers_over_a_byte_stream() {
         let mut request = Vec::new();
-        frame::write_control(&mut request, r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":3}}}"#).unwrap();
+        frame::write_control(&mut request, r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":4}}}"#).unwrap();
         frame::write_control(
             &mut request,
             r#"{"jsonrpc":"2.0","id":"2","method":"session.shutdown"}"#,

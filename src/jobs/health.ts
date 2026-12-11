@@ -31,7 +31,7 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-/** Any live supervisor this build recognises (protocol 3 for draining; protocol 4 for work). */
+/** Any live supervisor this build recognises (protocol 4 for draining; protocol 5 for work). */
 export function supervisorAlive(record: SupervisorDiscovery | null, now = Date.now()): record is SupervisorDiscovery {
   if (!record || !SUPERVISOR_PROTOCOLS.has(record.protocol)) return false;
   if (!sameBoot(record.bootTime, currentBootTime(now))) return false;

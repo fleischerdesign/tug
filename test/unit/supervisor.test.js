@@ -315,7 +315,7 @@ describe('detached supervisor core', () => {
     const store = new JobStore(root());
     store.ensure();
     const lock = {
-      protocol: 3,
+      protocol: SUPERVISOR_PROTOCOL,
       version: 'test',
       instance: 'locked',
       pid: process.pid,
@@ -866,21 +866,21 @@ describe('supervisor protocol coexistence', () => {
     };
   }
 
-  test('a dead protocol-3 lock is cleared and replaced by the current protocol', () => {
+  test('a dead protocol-4 lock is cleared and replaced by the current protocol', () => {
     const store = new JobStore(root());
     store.ensure();
-    const old = lock(3, 2_147_483_647);
+    const old = lock(4, 2_147_483_647);
     assert.equal(store.createLock(old), true);
     assert.equal(acquireLock(store, lock(SUPERVISOR_PROTOCOL, process.pid), Date.now()), true);
     assert.equal(store.readLock().protocol, SUPERVISOR_PROTOCOL);
   });
 
-  test('a live protocol-3 lock is left in place', () => {
+  test('a live protocol-4 lock is left in place', () => {
     const store = new JobStore(root());
     store.ensure();
-    const old = lock(3, process.pid);
+    const old = lock(4, process.pid);
     assert.equal(store.createLock(old), true);
     assert.equal(acquireLock(store, lock(SUPERVISOR_PROTOCOL, process.pid), Date.now()), false);
-    assert.equal(store.readLock().protocol, 3);
+    assert.equal(store.readLock().protocol, 4);
   });
 });

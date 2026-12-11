@@ -146,7 +146,7 @@ desired path        page type differs from disk -> transition (delete pass), nev
   missing `state.policy` with a changed or absent policy digest is conservative until one commit
   stores the policy.
 - The ownership digest is SHA-256 over `action\0type\0path\n`, sorted by path bytes.
-- Every protocol 1.3 transaction classifies and sweeps; there is no plain or lease contract. A sync
+- Every protocol 1.4 transaction classifies and sweeps; there is no plain or lease contract. A sync
   sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only until the invariant was
   first established under that claim; after that the claim is marked `ever_synced` and later execs
   verify/repair only, so a second command keeps the first command's output. Verify/repair and
@@ -376,7 +376,7 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 ```
 
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
-- Protocol 1.3 has one claim contract. `replica.claim` requires the compiled `matcherDigest` and
+- Protocol 1.4 has one claim contract. `replica.claim` requires the compiled `matcherDigest` and
   the raw `excludes`; the claim is bound to both and stores the policy. A claim sweeps at
   plan/commit, at a no-op `sync.begin`, and at `exec.start` when no invariant was established under
   the claim yet (`ever_synced` is false). If an invariant was established and a command then clears

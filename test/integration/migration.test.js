@@ -204,7 +204,7 @@ async function generateOldJournal(workspaceId, root, source) {
   }
 }
 
-describe('protocol 1.3 clean break', { skip: !available && `agent binary not built at ${binary}` }, () => {
+describe('protocol 1.4 clean break (0.12 migration fixtures)', { skip: !available && `agent binary not built at ${binary}` }, () => {
   test('a 0.13 controller refuses a 0.12 agent after exactly one connection', { skip: !previousIs012 && 'set TUG_AGENT_PREV_BIN to a 0.12 fleet-agent', timeout: 60_000 }, async () => {
     const counter = path.join(base, 'connects');
     fs.writeFileSync(counter, '');

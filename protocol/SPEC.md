@@ -133,21 +133,21 @@ The first control message MUST be `session.initialize`:
 
 ```json
 {"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
-  "protocol":{"major":1,"minor":3},
+  "protocol":{"major":1,"minor":4},
   "client":{"name":"tug","version":"0.19.0","instance":"8d1f…"},
-  "capabilities":["workspace.sync@1","workspace.replicas@1","workspace.policy@1",
-                  "exec@1","artifact@1"]
+  "capabilities":["workspace.sync@1","workspace.replicas@1","workspace.policy@2",
+                  "workspace.invariant@1","exec@1","artifact@1","transfer@1"]
 }}
 ```
 
 The result:
 
 ```json
-{"protocol":{"major":1,"minor":3},
+{"protocol":{"major":1,"minor":4},
  "agent":{"version":"0.19.0","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
  "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
-                 "workspace.replicas":1,"workspace.policy":1,"workspace.invariant@1":1,
-                 "workspace.attach@1":1,"exec":1,"artifact":1,"transfer":1},
+                 "workspace.replicas":1,"workspace.policy":2,"workspace.invariant":1,
+                 "workspace.attach":1,"exec":1,"artifact":1,"transfer":1},
  "limits":{"maxFrame":16777216,"maxChunk":1048576,"maxControl":1048576,"maxStreams":32,
            "maxManifestEntries":500000,"defaultLeaseMs":300000,
            "defaultMaxReplicas":4,"maxReplicasCap":16,"defaultReplicaIdleHours":168}}
@@ -155,17 +155,27 @@ The result:
 
 Rules:
 
-- Protocol 1.3 is a clean break. A major mismatch, or any controller minor other than 3, is
+- Protocol 1.4 is a clean break. A major mismatch, or any controller minor other than 4, is
   `UNSUPPORTED_PROTOCOL`; the agent closes after the error response, before any workspace
-  operation. A 1.2 or older controller is refused: there is no fallback, no reconnect, no legacy
-  matcher and no `claim`/`invariant`/`lease` contract switch. A 1.4 or newer controller is refused
-  the same way; minor 3 is pinned exactly on both sides so neither side guesses.
-- The controller requires `workspace.replicas@1`, `workspace.policy@1` and
-  `workspace.invariant@1` at handshake. A 1.3 agent provides all three; a pre-1.3 agent refuses the
-  required list, and the controller reports `UNSUPPORTED_PROTOCOL` after exactly one connection.
+  operation. A 1.3 or older controller is refused: there is no fallback, no reconnect, no legacy
+  matcher and no `claim`/`invariant`/`lease` contract switch. A 1.5 or newer controller is refused
+  the same way; minor 4 is pinned exactly on both sides so neither side guesses.
+- One capability spelling. The controller's `capabilities` array lists `name@N`
+  (`workspace.policy@2`). The agent's `capabilities` map is keyed by the unversioned name and
+  carries the integer version (`{"workspace.policy":2}`). A versioned map key is not a second
+  spelling, and an array entry without `@N` is not a capability. The agent compares each
+  `name@N` with the version it advertises; a missing capability, a different version or a
+  malformed entry is `UNSUPPORTED_CAPABILITY` and closes the session.
+- A capability version is a contract version, not the protocol minor. The controller requires
+  the exact advertised version; it never treats `name@1` as satisfied by an agent that advertises
+  version 2 of the same name.
+- The controller requires `workspace.replicas@1`, `workspace.policy@2` and
+  `workspace.invariant@1` at handshake. A 1.4 agent provides all three; a 1.3 agent is refused by
+  the protocol pin before its capability map is read.
 - `workspace.attach@1` is optional and additive. It is never in a required list. A controller
-  checks it before an attached operation; a missing capability is `UNSUPPORTED_CAPABILITY` with
-  "upgrade tug-agent", never a fallback to `workspace.open` or a local copy.
+  checks `capabilities["workspace.attach"] === 1` before an attached operation; a missing
+  capability is `UNSUPPORTED_CAPABILITY` with "upgrade tug-agent", never a fallback to
+  `workspace.open` or a local copy.
 - Controller and agent are upgraded together. A rolling upgrade is not supported; a mismatch fails
   clearly instead of staging a journal under two contracts.
 - `installationId` is stable per agent installation (a file in the state directory). It identifies
@@ -314,7 +324,7 @@ journal and exclusive claim:
 idleMs?, verify?, createDerived?, matcherDigest, excludes}` → `{claimId, replicaId, root,
 generation, manifestDigest, created, verified, matcherDigest}`. `createDerived` defaults to `true`.
 
-Protocol 1.3 has one claim contract. `matcherDigest` and the raw `excludes` behind it are required;
+Protocol 1.4 has one claim contract. `matcherDigest` and the raw `excludes` behind it are required;
 the agent compiles them, refuses a different digest as `POLICY_MISMATCH`, and stores the policy with
 the claim. The stored policy is what an `exec.start` sweep uses, because a digest alone cannot
 reconstruct the excluded subtrees. `sync.begin` must repeat the same `matcherDigest` and excludes
@@ -519,7 +529,7 @@ replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `syn
 - `recovery` must be `true` and `txnId` must name the journal; otherwise `INVALID_REQUEST`.
 - It claims replica 0 on `lease.lock` only as the admin/recovery lock, returns `WORKSPACE_BUSY`
   while another process holds it, and is refused with `INVALID_REQUEST` when there is no journal.
-- `workspace.release` releases it. A 1.3 controller never uses it for a sync: `sync.begin` and
+- `workspace.release` releases it. A 1.4 controller never uses it for a sync: `sync.begin` and
   `exec.start` require a `replica.claim` claim id and refuse `leaseId`.
 
 ### 6.4 Workspace administration
@@ -688,7 +698,7 @@ desired-only and there is no exact disk entry, the scan emits an `overwrite` wit
 so an adopted replica needs a grant; a foreign `foo` with the source adding `Foo` on a folding
 filesystem is that overwrite, never a silent alias.
 
-Policy per transaction (protocol 1.3, excludes only):
+Policy per transaction (protocol 1.4, excludes only):
 
 ```json
 {"excludes":["target/","node_modules/"]}
@@ -818,7 +828,7 @@ that should stay. An exact filesystem applies no fold.
 #### 7.3.1 Compiled matcher
 
 The agent is the single compiler of exclude patterns. A controller that advertises
-`workspace.policy@1` MUST compile through `policy.compile`, evaluate the returned AST, and send the
+`workspace.policy@2` MUST compile through `policy.compile`, evaluate the returned AST, and send the
 digest with every transaction. The controller's portable evaluator is a direct port of
 `matches_with_ancestors`/`match_segments`/`glob_match`; it never parses patterns and never uses a
 regular expression.
@@ -891,7 +901,7 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    - `entries`: the agent does not have the desired manifest; the controller streams entries as
      below.
 
-   There is no old-controller shape in protocol 1.3: a missing `claimId` or `matcherDigest` is
+   There is no old-controller shape in protocol 1.4: a missing `claimId` or `matcherDigest` is
    `INVALID_REQUEST`.
 2. `sync.entries {txnId, entries, more, claimId?}` — zero or more pages of at most 5000 entries.
    `claimId` is checked when present; `leaseId` is `INVALID_REQUEST`. Streamed and store-seeded
@@ -1292,7 +1302,7 @@ repaired, sweepSkipped?}`.
   `stream.credit {streamId, bytes}` increases the allowance. The agent sends data only within the
   allowance, buffering up to `maxSpoolBytes` (default 8 MiB per stream) on disk. When the spool is
   full and no credit arrives, the job **blocks** until the reader grants credit; there is no
-  truncation mode in protocol 1.3.
+  truncation mode in protocol 1.4.
 - End of stream is a CONTROL `stream.end {streamId, seq, bytes}` followed by DATA with the final
   sequence number.
 - `exec.status {jobId}` → `{state, exitCode?, signal?, startedAt, endedAt?, unknown?:true}`.
@@ -1418,9 +1428,9 @@ Conformance is executable. The agent suite and the controller suite are run agai
 together they cover framing, handshake, workspaces, claims and the replica pool, store publish/GC,
 sync modes, recovery/liveness, ownership classification and grants, the filesystem probe, the sweep
 and type transitions, execution and artifacts against the real agent (see
-`docs/test-coverage.md`). Compatibility is the opposite gate: a 0.12 agent MUST be refused with
-`UNSUPPORTED_PROTOCOL` after one connection, and a 0.12 journal MUST be refused with
-`STATE_TOO_OLD` without being touched.
+`docs/test-coverage.md`). Compatibility is the opposite gate: a 0.12 or 0.19 agent MUST be refused
+with `UNSUPPORTED_PROTOCOL` after one connection, a 1.4 agent MUST refuse a 0.19 controller the same
+way, and a 0.12 journal MUST be refused with `STATE_TOO_OLD` without being touched.
 
 `protocol/fixtures/handshake.json` is a readable example of the frame sequence; it is not yet
 consumed by a data-driven runner. A language-agnostic fixture runner is future work, not a claim.

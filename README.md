@@ -321,7 +321,9 @@ npm test             # TypeScript tests; set TUG_AGENT_BIN to the built agent
 ```
 
 The migration suite skips when `TUG_AGENT_PREV_BIN` is unset; it names a v0.12.x agent and proves
-the clean-break refusals, not compatibility. Controller and agent must be upgraded together.
+the clean-break refusals, not compatibility. The protocol-1.4 pair test uses the same variable with
+a v0.19.x agent and proves the refusal in both directions. Controller and agent must be upgraded
+together.
 
 ## License
 

@@ -25,7 +25,7 @@ export interface ClaimOptions {
   readonly verify?: boolean;
   /** Explicit acceptance of an unverifiable root, bound to `prefer`. */
   readonly acceptRoot?: { readonly replicaId: number; readonly consentDigest: string };
-  /** The agent-compiled matcher this claim is bound to. Required by protocol 1.3. */
+  /** The agent-compiled matcher this claim is bound to. Required by protocol 1.4. */
   readonly matcherDigest: string;
   /** The raw excludes behind `matcherDigest`, needed for an exec sweep. */
   readonly excludes: readonly string[];

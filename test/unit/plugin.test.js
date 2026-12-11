@@ -195,7 +195,7 @@ describe('OpenCode plugin surface', () => {
     process.env.TUG_CONFIG_DIR = attachedConfig;
     const emptyDigest = 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
     const client = {
-      info: { capabilities: { 'workspace.attach@1': 1 } },
+      info: { capabilities: { 'workspace.attach': 1 } },
       calls: [],
       request: async (method, params) => {
         client.calls.push(method);
@@ -292,7 +292,7 @@ describe('OpenCode plugin surface', () => {
       }));
       process.env.TUG_CONFIG_DIR = attachedConfig;
       const client = {
-        info: { capabilities: { 'workspace.attach@1': 1 } },
+        info: { capabilities: { 'workspace.attach': 1 } },
         request: async (method, params) => {
           if (method === 'workspace.attach') {
             throw new AgentError('ROOT_MISMATCH', `the root is ${reason}`, false, {

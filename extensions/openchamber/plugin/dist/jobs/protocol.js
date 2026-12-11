@@ -2,9 +2,13 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { isIrohAddr, isIrohRelay } from '../protocol/transport.js';
-export const SUPERVISOR_PROTOCOL = 4;
-/** Protocol versions this build can recognise and coexist with; only 4 accepts new work; 3 is drained. */
-export const SUPERVISOR_PROTOCOLS = new Set([3, SUPERVISOR_PROTOCOL]);
+export const SUPERVISOR_PROTOCOL = 5;
+/**
+ * Protocol versions this build can recognise and coexist with. Only 5 accepts new work; 4 is a
+ * 0.19 supervisor that is left in place, drained and never sent new work. 3 and older are not
+ * recognised: a live one cannot be read or drained, and it is treated as unknown.
+ */
+export const SUPERVISOR_PROTOCOLS = new Set([4, SUPERVISOR_PROTOCOL]);
 export const JOB_RECORD_VERSION = 1;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HEARTBEAT_STALE_MS = 30_000;
@@ -233,8 +237,8 @@ export function startTransportOptions(request) {
     };
 }
 function supportedSupervisorProtocol(value) {
-    // Protocols 1 and 2 are structurally readable so a live older supervisor can be recognised and
-    // left alone (or drained). Only protocol 3 is admitted for new work.
+    // Protocol 4 is structurally readable so a live 0.19 supervisor can be recognised and drained.
+    // Only protocol 5 is admitted for new work.
     return typeof value === 'number' && SUPERVISOR_PROTOCOLS.has(value);
 }
 export function isSupervisorDiscovery(value) {

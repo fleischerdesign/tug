@@ -1,4 +1,4 @@
-/** Protocol 1.3 has one managed-sync contract; every removed 1.2 field is refused. */
+/** Protocol 1.4 has one managed-sync contract; every removed 1.2 field is still refused. */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -32,22 +32,27 @@ async function raceWithTimeout(promise, ms, message) {
   }
 }
 
-describe('protocol 1.3 clean break', { skip: !available && `agent binary not built at ${binary}` }, () => {
-  test('handshake reports 1.3 and the one-contract capabilities', async () => {
+describe('protocol 1.4 clean break', { skip: !available && `agent binary not built at ${binary}` }, () => {
+  test('handshake reports 1.4 and the one-contract capabilities', async () => {
     const client = await connectProcess(binary);
     try {
       assert.equal(client.info.protocol.major, 1);
-      assert.equal(client.info.protocol.minor, 3);
-      for (const name of ['workspace.replicas@1', 'workspace.policy@1', 'workspace.invariant@1']) {
-        assert.equal(client.info.capabilities[name] ?? client.info.capabilities[name.split('@')[0]], 1, name);
+      assert.equal(client.info.protocol.minor, 4);
+      for (const [name, version] of [
+        ['workspace.replicas', 1],
+        ['workspace.policy', 2],
+        ['workspace.invariant', 1],
+      ]) {
+        assert.equal(client.info.capabilities[name], version, name);
+        assert.equal(client.info.capabilities[`${name}@${version}`], undefined, 'unversioned map only');
       }
     } finally {
       client.close();
     }
   });
 
-  test('minor 3 is pinned exactly: minor 2 and minor 4 are refused and close', { timeout: 30_000 }, async () => {
-    for (const minor of [2, 4]) {
+  test('minor 4 is pinned exactly: minor 3 and minor 5 are refused and close', { timeout: 30_000 }, async () => {
+    for (const minor of [3, 5]) {
       const child = spawn(binary, ['stdio'], { env: process.env });
       try {
         const decoder = new FrameDecoder();

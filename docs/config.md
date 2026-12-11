@@ -504,7 +504,7 @@ The agent is the single compiler: the controller asks it for the AST (`policy.co
 with a direct port of the agent's evaluator, and binds the plan token (`tug-plan-v2`, including
 `matcherDigest`) to that AST. The agent recompiles the raw excludes at `sync.begin` and refuses a
 different digest as `POLICY_MISMATCH` before any journal. There is no controller-side matcher in
-protocol 1.3.
+protocol 1.4.
 
 Patterns are compiled before `tug init` or a panel save writes the project. An invalid exclusion
 is refused instead of producing a configuration the tools reject on the next read.
