@@ -38,7 +38,7 @@ not compatibility.
 | Exhaustion backoff, 10-minute window, cancel during backoff, no retry for other errors | CTL-15 | `test/unit/supervisor.test.js` |
 | GC references, pins, journals, shared lock | CTL-16 | `agent/src/store.rs` tests, `test/integration/pool.test.js` |
 | Scratch upload/download through the unmanaged open | CTL-17 | `test/integration/pool.test.js` |
-| Host pool policy defaults, caps, rejection and legacy inheritance | HOST-12 | `test/unit/config.test.js` |
+| Host pool policy defaults, caps and rejection | HOST-12 | `test/unit/config.test.js` |
 | Host pool policy reaches `replica.claim` and the supervisor request | HOST-12 | `test/unit/operations.test.js`, `test/unit/supervisor.test.js` |
 | Reflink-or-copy: bytes, mode, distinct inode, blob integrity, monotonic mtime | SYNC-24 | `agent/src/sync.rs` tests |
 | Transport stderr in an initialize failure | PROTO-08 | `test/unit/client.test.js` |
@@ -48,13 +48,13 @@ not compatibility.
 | Baseline recovery, store completion, adopt and old state-data load | CTL-22 | `test/integration/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
 | Fresh-connection store ops and real unpin on cancel/shutdown/deadline | CTL-23 | `test/integration/pin-lifecycle.test.js`, `agent/src/session.rs` |
 | Scratch state migration and CLI scratch fetch | CTL-24 | `test/integration/legacy-state.test.js`, `agent/src/session.rs`, `test/unit/cli.test.js` |
-| Supervisor protocol-1/2 lock/discovery coexistence with protocol 3 | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
+| Supervisor protocol-3 lock/discovery coexistence with protocol 4 | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
 | Cancel during start attempt | CTL-26 | `test/unit/supervisor.test.js` |
 | Materialization policy | CTL-27 | `test/unit/operations.test.js`, `test/unit/background.test.js` |
 | Release retry, stable CLI owner, claim-probe race | CTL-28 | `test/unit/operations.test.js`, `test/integration/pool.test.js` |
 | Never snapshot materialization and ghost deletion | CTL-29 | `test/integration/pin-lifecycle.test.js` |
 | Stale-baseline content hashing | CTL-30 | `test/integration/legacy-state.test.js`, `agent/src/stat.rs` |
-| Protocol-1/2 drain handover while protocol 3 runs new work | CTL-31 | `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
+| Protocol-3 drain handover while protocol 4 runs new work | CTL-31 | `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
 | iroh host configuration, endpoint identity and helper argv | CTL-50 | `test/unit/iroh-transport.test.js` |
 | iroh durable records, StartRequest shape and stub E2E | CTL-51 | `test/unit/iroh-transport.test.js` |
 | Running job actual replica and output schemas | CTL-32 | `test/integration/pool.test.js`, `test/unit/plugin.test.js` |
@@ -77,6 +77,10 @@ not compatibility.
 | Excluded untracked content survives adopted, created and background execs | EXEC-13 | `test/integration/exec-policy.test.js`, `test/unit/plugin-exec-policy.test.js`, `test/unit/cli.test.js` |
 | A sync-less `OWNERSHIP_REQUIRED` is non-grantable and redirects to a sync | EXEC-14 | `test/integration/exec-policy.test.js`, `test/unit/operations.test.js` |
 | Bun/Node scan conformance over both module roots | RUNTIME-01 | `test/integration/runtime-conformance.test.js` |
+| Download inactivity watchdog and absolute budget, digest/size unchanged | XFR-10 | `test/unit/client.test.js` (`stream watchdogs`), `test/unit/operations.test.js` (`downloadFile uses the download watchdogs and still verifies size and digest`) |
+| Local transfer paths resolve to their real path before authorization; final destination symlinks stay refused | XFR-11 | `test/unit/operations.test.js` (`transfer path policy`), `test/unit/plugin.test.js` (canonical source/target descriptors) |
+| Native override routing status, `tug_status.routing` and the status-section warning | CTL-55 | `test/unit/attached-tools-output.test.js` (`attached routing status`), `test/unit/status-view.test.js`, `test/unit/routing-status.test.js`, `test/unit/plugin.test.js` |
+| Latest OpenCode/OpenChamber contract check (daily, dispatch, release) | CTL-56 | `scripts/check-contract.mjs` |
 | Interrupted claim idle accounting | POOL-14 | `agent/src/pool.rs` |
 | Damaged replicas remain selectable and heal; corrupt c0 manifest is STORE_CORRUPT when reached | CTL-43 | `agent/src/pool.rs` tests |
 | Replica list reports recovery only for human causes; live and self-healing journals are `state` | WS-15 | `agent/src/pool.rs` tests, `test/integration/recovery-safety.test.js` |
@@ -107,7 +111,7 @@ not compatibility.
 | CLI mutation flags are fail-closed | CLI-01 | `test/unit/cli.test.js` |
 | Draining supervisor is not available for new jobs | HOST-09 | `test/unit/supervised.test.js` |
 | Read-only open never provisions | WS-12 | `test/integration/protocol.test.js` |
-| Empty host allowlist, policy preservation, legacy policy | HOST-04…HOST-06 | `test/unit/config.test.js` |
+| Empty host allowlist and policy preservation | HOST-04…HOST-06 | `test/unit/config.test.js` |
 | Upload/download permission paths | XFR-06, XFR-07 | `test/unit/plugin.test.js` |
 | Supervisor drain refuses new claims | HOST-07 | `test/unit/supervisor.test.js` |
 | Scratch and single-file transfer | CTX-06, XFR-01…XFR-05 | `test/unit/scratch.test.js`, `test/integration/protocol.test.js`, `test/unit/jobs.test.js`, `test/unit/supervised.test.js` |
@@ -173,7 +177,7 @@ not compatibility.
 | Drift detection and repair, stat cache | SYNC-20, SYNC-21 | `agent/src/pool.rs`, `agent/src/stat.rs` tests |
 | Monotonic apply mtimes | SYNC-22 | `agent/src/pool.rs` test |
 | Replica-targeted read-only preview | SYNC-23 | `agent/src/session.rs` test |
-| Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
+| Unmanaged scratch registration and claim-less exec | WS-31 | `agent/src/session.rs` test |
 | Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
 | `exec.start` reports `repaired` as distinct paths (including a recreated empty directory and a transient engine+verify rewrite) and passes `sweepSkipped` through; later execs repair only | EXEC-12 | `session::tests::exec_start_reports_repair_and_sweep_skips`, `session::tests::exec_start_counts_a_restored_empty_directory`, `session::tests::exec_start_counts_a_restored_transition_once` |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
@@ -199,7 +203,7 @@ not compatibility.
 | `runWorkspace` with the cache end to end | SCAN-15 | `test/integration/scan-cache.test.js` |
 | Supervisor admission per host/workspace key and first-attempt retry window | CTL-46 | `test/unit/supervisor.test.js` |
 | Policy save read-modify-write | CTL-47 | `pool::tests::a_policy_save_does_not_erase_a_concurrent_replica0_release` |
-| Current-root journals never block startup; legacy and `fleet`-marked journals still refuse | MIG-05 | `agent/src/migrate.rs` tests, `test/integration/journal-startup.test.js` |
+| Current-root journals never block startup; a Fleet state root refuses | MIG-05 | `agent/src/migrate.rs` tests, `test/integration/journal-startup.test.js` |
 | Stat cache schema and survival across agent starts | MIG-06 | `agent/src/stat.rs`, `agent/src/migrate.rs` tests, `test/integration/stat-cache-startup.test.js` |
 | One local scan per run (prepared scan, scan counters, phase timings) | CTL-52 | `test/unit/prepared-scan.test.js`, `test/unit/timing.test.js`, `test/unit/cli.test.js` |
 | Claimed job process-group cleanup before the claim is free; scratch unchanged; setsid escape | EXEC-15 | `agent/src/exec.rs` tests, `test/integration/process-group.test.js` |
@@ -216,13 +220,51 @@ not compatibility.
 | ART-03, CTL-03 | Artifact refusals, SSH argv unit test |
 | FAIL-04, FAIL-05 | Large-workspace gate, traversal attacks (partial: path validation) |
 
-## Current counts
+## Output, logs and search (0.19.0)
 
-- `cd agent && nix develop .. -c cargo test`: 295 passed.
-- `NODE_ENV=development npm test`: 545 tests, 542 passed, 3 skipped (the migration suite without a
-  v0.12 binary).
-- The clean-break migration suite runs when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; without it,
-  those three tests skip.
+| Area | IDs | Test |
+|---|---|---|
+| Bounded head/tail capture, marker and UTF-8 boundary | EXEC-06 | `test/unit/output.test.js`, `test/unit/exec-output.test.js` |
+| Supervisor full logs, log states, retention/budget and bounded reads | JOB-07 | `test/unit/output.test.js`, `test/unit/job-store.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/job-status.test.js` |
+| No attached controller deadline; timeout + 60 s grace | EXEC-03, EXEC-04, EXEC-07 | `test/unit/attached-exec-timeout.test.js` |
+| Streaming grep/glob/listing cap, cancel, partial timeout | EXEC-06, FAIL-03 | `test/unit/attached-search.test.js` |
+| Slow flood, 400 s no-timeout command and 600k search | EXEC-06, FAIL-03 | `test/slow/*.test.js` with `TUG_SLOW=1` |
+| Attached background job through the supervisor, reload survival and bounded log reads | JOB-08, JOB-09, JOB-10 | `test/unit/attached-supervisor.test.js`, `test/unit/attached-plugin-supervisor.test.js`, `test/unit/attached-job-registry.test.js`, `test/unit/job-status.test.js`, `test/unit/supervisor.test.js` |
+
+## Additional references
+
+These rows complete the ID ledger. They are not hand-counted; `npm run check:ledger` validates that
+every edge-case ID appears here and that every referenced test path or Rust test function exists.
+
+| Area | IDs | Test |
+|---|---|---|
+| Client-side sequence gap (server check covered) | PROTO-02 | `agent/src/session.rs` sequence validation; client gap case planned |
+| Handshake fixtures for required capabilities | PROTO-05 | `protocol/fixtures/handshake.json` |
+| Root guard | WS-01 | `agent/src/workspace.rs` |
+| Unmanaged root refusal without adopt | WS-02 | `agent/src/session.rs` test |
+| Stale and held journals do not block derived replicas | WS-05 | `test/integration/failure.test.js`, `agent/src/pool.rs` test |
+| Permission modes are documented and checked by inspection | WS-06 | planned |
+| Excluded directories are never entered during the sweep | SYNC-03 | `agent/src/sync.rs` test |
+| Plan/commit under two controllers | SYNC-09 | planned |
+| Environment isolation | EXEC-05 | planned |
+| Crash leaves `unknown` | EXEC-08 | planned |
+| Artifact refusals | ART-03 | planned |
+| Fixed SSH argv validation | CTL-03 | `test/unit/transport-seam.test.js` |
+| Excluded local paths are a documented policy | CTL-18 | `docs/config.md` |
+| Pre-0.16 scratch root adoption | CTL-54 | `test/unit/operations.test.js`, `test/integration/scratch-root-adoption.test.js` |
+| Reserved `.managed-legacy` workspace id | WS-26 | `agent/src/admin.rs` test, `test/unit/config.test.js` |
+| Background job survives an OpenCode runtime restart | JOB-01 | live gate + `test/unit/supervised.test.js` |
+| Old running record is interrupted, never resumed | JOB-02 | `test/unit/supervisor.test.js` |
+| A new plugin instance can cancel an old job | JOB-03 | `test/unit/supervised.test.js` |
+| Terminal job produces one resuming notification | JOB-04 | `test/unit/supervised.test.js` |
+| Closing the session kills the remote process group | JOB-05 | `test/integration/protocol.test.js` |
+| Runtime-bound fallback without the service | JOB-06 | `test/unit/supervised.test.js` |
+| Spool mode and no environment in job records | JOB-07 | `test/unit/job-store.test.js` |
+| A claim covers sync plus exec and rejects a second job | POOL-09 | `agent/src/session.rs` test, `test/integration/protocol.test.js` |
+| Recover consent names the sync form when no journal exists | INV-25 | `test/unit/operations.test.js`, `test/unit/cli.test.js` |
+| Unresumable journal wins over root consent | INV-26 | `agent/src/pool.rs` tests |
+| Output flood stays bounded | FAIL-03 | planned |
+| Symlink traversal is refused | FAIL-05 | partial: path validation |
 
 ## Rule
 
@@ -260,3 +302,15 @@ dangling, 41-hop loop, FIFO, missing leaf/parent, create-parents.
 - Manual AOSP gate (2026-12-11, `/home/philipp/dev/a1b1/lineage`): linkfile edit, 0755 mode,
   foreign-save `CONTENT_CHANGED`, two-client CAS, mount-swap `ROOT_MISMATCH`, 2.78 GB image
   digest, `grep` over `frameworks/`, and `workspace.remove` busy during a shell.
+
+## Slow tier (`TUG_SLOW=1`)
+
+- `test/slow/output-flood.test.js`: 200 MB foreground and background output stays memory-bounded;
+  the supervisor log size and SHA-256 match the bytes.
+- `test/slow/sleep.test.js`: a real 400 s command is not cut by a controller wall clock in the
+  foreground or as a supervisor job.
+- `test/slow/search-600k.test.js`: the attached grep/glob caps stop a 600k-file tree quickly and
+  cancel the remote scan while keeping the controller RSS bounded.
+- `test/slow/download-stall.test.js`: a local fake agent sends one DATA chunk and then goes silent;
+  the real 120 s `DOWNLOAD_IDLE_TIMEOUT_MS` raises `TRANSFER_STALLED`, removes the partial
+  temporary file and lets the caller close the client.

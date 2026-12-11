@@ -14,7 +14,7 @@ import {
 } from '../../../src/config.js';
 import type { HostConfig, HostOperation, WorkspaceConfig } from '../../../src/config.js';
 import { TugError, friendlyErrorMessage } from '../../../src/errors.js';
-import { agentPathOverride, migrateControllerState } from '../../../src/migrate.js';
+import { agentPathOverride, assertNoRemovedEnvironment } from '../../../src/env.js';
 import {
   configuredStateRoot,
   removeServiceHeartbeat,
@@ -36,6 +36,7 @@ import {
 } from '../../../src/protocol/operations.js';
 import type { GuestStatusView } from '@openchamber/sdk';
 import { statusView, type HostProbe } from '../../../src/status-view.js';
+import { readRoutingStatus } from '../../../src/plugin/routing-status.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
@@ -81,7 +82,8 @@ function errorLabel(error: unknown): string {
     case 'config-missing':
       return 'Run tug init';
     case 'config-invalid':
-      return 'Configuration error';
+    case 'config-legacy':
+      return 'Legacy configuration';
     case 'node-unreachable':
     case 'ssh-auth-failed':
     case 'host-key-mismatch':
@@ -140,7 +142,7 @@ function configDirectoryOf(directory: string): string {
       if (defaults.directory) return defaults.directory;
       throw error;
     }
-    if (error.code === 'config-missing' || error.code === 'config-invalid') return directory;
+    if (error.code === 'config-missing' || error.code === 'config-invalid' || error.code === 'config-legacy') return directory;
     throw error;
   }
 }
@@ -179,7 +181,7 @@ async function refresh(directory: string): Promise<GuestStatusView> {
       : missing
         ? internal
           ? 'No project selected. Run `tug init` in a project, set a default workspace for sync, or use target="scratch" remotely.'
-          : 'Tug is not configured for this project. Use the Tug panel or run `tug init`; a legacy tug.json is not required.'
+          : 'Tug is not configured for this project. Use the Tug panel or run `tug init`.'
         : `${fields.code}: ${fields.message}`;
     const view = statusView({
       kind: 'config-failure',
@@ -252,6 +254,7 @@ async function refresh(directory: string): Promise<GuestStatusView> {
     fallbackLabel: fallback ? workspaceLabel(config) : null,
     probes,
     hidden: allowed.length - shown.length,
+    routing: readRoutingStatus(),
   });
   cache.set(directory, { at: Date.now(), view });
   return view;
@@ -409,7 +412,7 @@ function packageVersion(): string {
 }
 
 try {
-  migrateControllerState();
+  assertNoRemovedEnvironment();
 } catch (error) {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);

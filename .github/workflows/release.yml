@@ -13,6 +13,10 @@ jobs:
   ci:
     uses: ./.github/workflows/ci.yml
 
+  # The latest OpenCode/OpenChamber must still load the plugin before a release is published.
+  contract:
+    uses: ./.github/workflows/contract.yml
+
   extension:
     runs-on: ubuntu-latest
     steps:
@@ -184,8 +188,8 @@ jobs:
     # job is then cancelled. Only the required jobs gate the release, so a
     # cancelled (or failed) macOS job cannot hold it back; the download step
     # still picks up the macOS artifact when one exists.
-    needs: [ci, extension, agent, transport, transport-macos, nix]
-    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.extension.result == 'success' && needs.agent.result == 'success' && needs.transport.result == 'success' && needs.nix.result == 'success' }}
+    needs: [ci, contract, extension, agent, transport, transport-macos, nix]
+    if: ${{ !cancelled() && needs.ci.result == 'success' && needs.contract.result == 'success' && needs.extension.result == 'success' && needs.agent.result == 'success' && needs.transport.result == 'success' && needs.nix.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

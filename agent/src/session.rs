@@ -1038,7 +1038,7 @@ impl Session {
         }
         let mut policy = pool::load_policy(&workspace);
         if let Some(max) = max_replicas {
-            policy.max_replicas = max.max(1).min(pool::HARD_MAX_REPLICAS);
+            policy.max_replicas = max.clamp(1, pool::HARD_MAX_REPLICAS);
         }
         if let Some(idle) = idle_ms {
             policy.idle_ms = Some(idle);
@@ -2351,6 +2351,7 @@ impl Session {
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
     }
 
+    #[allow(clippy::too_many_arguments)] // The wire request has these fields; splitting it only moves the list.
     fn attached_transfer_put(
         &mut self,
         request: &Request,
@@ -4692,12 +4693,9 @@ mod tests {
         assert!(start.get("result").is_some(), "{start}");
         assert!(start["result"].get("replicaId").is_none(), "{start}");
         wait_terminal(&mut session, start["result"]["jobId"].as_str().unwrap());
-        assert_eq!(
-            fs::read_to_string(root.join("nested/pwd.txt"))
-                .unwrap()
-                .trim(),
-            root.join("nested").to_string_lossy()
-        );
+        let pwd = fs::read_to_string(root.join("nested/pwd.txt")).unwrap();
+        let expected_pwd = fs::canonicalize(root.join("nested")).unwrap();
+        assert_eq!(Path::new(pwd.trim()), expected_pwd.as_path());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -4732,7 +4730,8 @@ mod tests {
         let job_id = started["result"]["jobId"].as_str().unwrap().to_string();
         wait_terminal(&mut session, &job_id);
         let pwd = fs::read_to_string(root.join("nested/pwd.txt")).unwrap();
-        assert_eq!(pwd.trim(), root.join("nested").to_string_lossy());
+        let expected_pwd = fs::canonicalize(root.join("nested")).unwrap();
+        assert_eq!(Path::new(pwd.trim()), expected_pwd.as_path());
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5674,6 +5673,8 @@ mod tests {
         );
         assert!(opened.get("result").is_some(), "{opened}");
 
+        // The registry keeps the real root, so the consent digest must bind that spelling.
+        let root = fs::canonicalize(&root).unwrap();
         let state_dir = state.join(workspace_id);
         let current = workspace::current_root_identity(&root).unwrap();
         let recorded = workspace::RootIdentity {
@@ -6461,7 +6462,11 @@ mod tests {
         let scratch_book: Value =
             serde_json::from_str(&fs::read_to_string(scratch_state.join("scratch.json")).unwrap())
                 .unwrap();
-        assert_eq!(scratch_book["root"], scratch.to_string_lossy().as_ref());
+        let canonical_scratch = fs::canonicalize(&scratch).unwrap();
+        assert_eq!(
+            scratch_book["root"],
+            canonical_scratch.to_string_lossy().as_ref()
+        );
 
         // transfer.put works without managed state.
         let content = b"scratch payload";

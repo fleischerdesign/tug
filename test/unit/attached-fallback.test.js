@@ -25,7 +25,7 @@ function writeProject(configDir, directory, body) {
   fs.writeFileSync(paths.projectFile, body);
 }
 
-async function harness(directory, sessionGet) {
+async function harness(directory, sessionGet, permission = async () => {}) {
   const native = new Map();
   const calls = [];
   for (const name of ['read', 'write', 'edit', 'glob', 'grep', 'shell', 'patch']) {
@@ -48,7 +48,7 @@ async function harness(directory, sessionGet) {
     location: { directory },
     tool: { transform: async (edit) => edit(editor) },
     session: { get: sessionGet },
-    permission: { assert: async () => {} },
+    permission: { assert: permission },
     storage: {
       get: async (key) => storage.get(key),
       set: async (key, value) => { storage.set(key, value); },
@@ -63,6 +63,73 @@ async function harness(directory, sessionGet) {
 const context = { sessionID: 'ses_fallback' };
 
 describe('attached routing never falls back across hosts', () => {
+  test('tug_run asserts both the run and shell permissions for an attached project', async () => {
+    const directory = fs.mkdtempSync(path.join(root, 'permission-'));
+    const configDir = fs.mkdtempSync(path.join(root, 'permission-config-'));
+    writeProject(configDir, directory, JSON.stringify({
+      version: 1,
+      name: 'attached',
+      env: {},
+      shell: 'bash',
+      source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+    }));
+    process.env.TUG_CONFIG_DIR = configDir;
+    const actions = [];
+    const { cleanup, tools } = await harness(
+      directory,
+      async () => ({ location: { directory } }),
+      async (input) => {
+        actions.push(input.action);
+        if (input.action === 'shell') throw new Error('shell denied');
+      },
+    );
+    try {
+      await assert.rejects(
+        () => tools.get('tug_run').execute({ argv: ['true'] }, context),
+        /shell denied/,
+      );
+      assert.ok(actions.includes('tug.run'), 'tug.run was not asserted');
+      assert.ok(actions.includes('shell'), 'shell was not asserted');
+    } finally {
+      await cleanup();
+      delete process.env.TUG_CONFIG_DIR;
+    }
+  });
+
+  test('an attached background run refuses without the supervisor and never falls back', async () => {
+    const directory = fs.mkdtempSync(path.join(root, 'background-'));
+    const configDir = fs.mkdtempSync(path.join(root, 'background-config-'));
+    writeProject(configDir, directory, JSON.stringify({
+      version: 1,
+      name: 'attached',
+      env: {},
+      shell: 'bash',
+      source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+    }));
+    const previousConfig = process.env.TUG_CONFIG_DIR;
+    const previousState = process.env.TUG_STATE_DIR;
+    const previousSupervisor = process.env.TUG_SUPERVISOR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    process.env.TUG_STATE_DIR = fs.mkdtempSync(path.join(root, 'background-state-'));
+    process.env.TUG_SUPERVISOR = 'off';
+    const { calls, cleanup, tools } = await harness(directory, async () => ({ location: { directory } }));
+    try {
+      await assert.rejects(
+        () => tools.get('tug_run').execute({ argv: ['true'], background: true }, context),
+        (error) => error.code === 'SUPERVISOR_UNAVAILABLE' && error.retryable === true,
+      );
+      assert.equal(calls.length, 0, 'no attached client or in-process job was started');
+    } finally {
+      await cleanup();
+      if (previousConfig === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = previousConfig;
+      if (previousState === undefined) delete process.env.TUG_STATE_DIR;
+      else process.env.TUG_STATE_DIR = previousState;
+      if (previousSupervisor === undefined) delete process.env.TUG_SUPERVISOR;
+      else process.env.TUG_SUPERVISOR = previousSupervisor;
+    }
+  });
+
   test('a session.get failure is rethrown for an attached project, not routed to native', async () => {
     const directory = fs.mkdtempSync(path.join(root, 'session-failure-'));
     const configDir = fs.mkdtempSync(path.join(root, 'session-failure-config-'));

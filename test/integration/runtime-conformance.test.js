@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { compileAgentMatcher, connectProcess } from '../../dist/protocol/operations.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
@@ -15,7 +16,7 @@ const moduleRoots = {
   extension: path.resolve('extensions/openchamber/plugin/dist'),
 };
 const pluginEntry = path.join(moduleRoots.extension, 'plugin/index.js');
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scan-runtime-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scan-runtime-')));
 const fixture = path.join(base, 'fixture');
 const state = path.join(base, 'state');
 const astFile = path.join(base, 'ast.json');
@@ -40,8 +41,16 @@ fs.chmodSync(path.join(fixture, 'run.sh'), 0o755);
 fs.mkdirSync(path.join(fixture, 'empty'));
 fs.symlinkSync('a.txt', path.join(fixture, 'link'));
 fs.symlinkSync('missing.txt', path.join(fixture, 'dangling'));
-// A raw non-UTF-8 name must be addressable without decoding first.
-fs.writeFileSync(Buffer.concat([Buffer.from(`${fixture}${path.sep}`), Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74])]), 'bad\n');
+// A raw non-UTF-8 name must be addressable without decoding first. APFS refuses to create one;
+// the rest of the fixture and the runtime conformance tests remain valid without it.
+let nonUtf8Created = false;
+try {
+  fs.writeFileSync(Buffer.concat([Buffer.from(`${fixture}${path.sep}`), Buffer.from([0x62, 0x61, 0x64, 0xff, 0x2e, 0x74, 0x78, 0x74])]), 'bad\n');
+  nonUtf8Created = true;
+} catch (error) {
+  if (error.code !== 'EILSEQ') throw error;
+  console.log('runtime conformance: the filesystem refuses non-UTF-8 names (EILSEQ); the non-UTF-8 fixture is skipped');
+}
 execFileSync('mkfifo', [path.join(fixture, 'pipe')]);
 
 let setuid = false;
@@ -111,13 +120,17 @@ describe('scan runtime conformance', { skip: !available && `agent binary not bui
     assert.equal(paths.includes('target'), false);
     assert.equal(paths.includes('target/out.o'), false);
     assert.equal(paths.includes('debug.log'), false);
-    assert.equal(source.unrepresentable.sample.some(
-      (entry) => entry.kind === 'non-utf8' && /^hex:.*ff/.test(entry.path),
-    ), true);
+    if (nonUtf8Created) {
+      assert.equal(source.unrepresentable.sample.some(
+        (entry) => entry.kind === 'non-utf8' && /^hex:.*ff/.test(entry.path),
+      ), true);
+    }
     assert.equal(source.unrepresentable.sample.some(
       (entry) => entry.kind === 'fifo' && entry.path === 'pipe',
     ), true);
-    assert.equal(source.unrepresentable.sample[0].kind, 'non-utf8', 'samples sort by raw path bytes');
+    if (nonUtf8Created) {
+      assert.equal(source.unrepresentable.sample[0].kind, 'non-utf8', 'samples sort by raw path bytes');
+    }
     const link = entries.find((entry) => entry.path === 'link');
     assert.equal(link.type, 'symlink');
     assert.equal(link.link, 'a.txt');

@@ -3,6 +3,7 @@ import path from 'node:path';
 import { jobKey } from '../jobs/protocol.js';
 import { AgentError } from '../protocol/errors.js';
 import { connectSsh, startExecCommand } from '../protocol/operations.js';
+import { outputTailText } from '../protocol/output.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
 import { mayAccessSession, sessionAccessCache } from './session-access.js';
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -104,6 +105,10 @@ export class InProcessJobRegistry {
     async start(input) {
         if (!input.sessionID)
             throw new AgentError('INVALID_REQUEST', 'a session is required for background jobs');
+        if (input.target === 'attached') {
+            throw new AgentError('INVALID_REQUEST', 'attached background jobs require the detached supervisor');
+        }
+        const workspaceId = input.workspaceId ?? input.config.name;
         const startup = new AbortController();
         const onAbort = () => startup.abort();
         input.startupSignal?.addEventListener('abort', onAbort, { once: true });
@@ -113,7 +118,7 @@ export class InProcessJobRegistry {
         let handle;
         try {
             handle = await this.executor.start(client, {
-                workspaceId: input.config.name,
+                workspaceId,
                 root: input.host.root,
                 argv: input.argv,
                 cwd: input.cwd,
@@ -137,13 +142,13 @@ export class InProcessJobRegistry {
             throw error;
         }
         input.startupSignal?.removeEventListener('abort', onAbort);
-        const key = jobKey(input.config.name, input.host.alias, handle.jobId);
+        const key = jobKey(workspaceId, input.host.alias, handle.jobId);
         const record = {
             key,
             jobId: handle.jobId,
             ...(handle.replicaId === undefined ? {} : { replicaId: handle.replicaId }),
             sessionID: input.sessionID,
-            workspace: input.config.name,
+            workspace: workspaceId,
             directory: this.ctx.location?.directory ?? input.config.dir,
             ...(input.target === undefined ? {} : { target: input.target }),
             host: input.host.alias,
@@ -289,10 +294,10 @@ export class InProcessJobRegistry {
         active.record.exitCode = result.exitCode;
         active.record.signal = result.signal;
         active.record.endedAt = result.endedAt ?? Date.now();
-        active.record.stdoutBytes = result.stdout.length;
-        active.record.stderrBytes = result.stderr.length;
-        active.record.stdoutTail = result.stdout.toString('utf8').slice(-4096);
-        active.record.stderrTail = result.stderr.toString('utf8').slice(-4096);
+        active.record.stdoutBytes = result.stdout.totalBytes;
+        active.record.stderrBytes = result.stderr.totalBytes;
+        active.record.stdoutTail = outputTailText(result.stdout);
+        active.record.stderrTail = outputTailText(result.stderr);
         active.record.notified = false;
         active.handle.close();
         if (await this.persist(active.record))

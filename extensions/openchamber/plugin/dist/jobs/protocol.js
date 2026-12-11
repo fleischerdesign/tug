@@ -2,9 +2,9 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { isIrohAddr, isIrohRelay } from '../protocol/transport.js';
-export const SUPERVISOR_PROTOCOL = 3;
-/** Protocol versions this build can recognise and coexist with; only 3 accepts new work. */
-export const SUPERVISOR_PROTOCOLS = new Set([1, 2, SUPERVISOR_PROTOCOL]);
+export const SUPERVISOR_PROTOCOL = 4;
+/** Protocol versions this build can recognise and coexist with; only 4 accepts new work; 3 is drained. */
+export const SUPERVISOR_PROTOCOLS = new Set([3, SUPERVISOR_PROTOCOL]);
 export const JOB_RECORD_VERSION = 1;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HEARTBEAT_STALE_MS = 30_000;
@@ -122,7 +122,10 @@ export function isJobRecord(value) {
         && isNonEmptyString(value.sessionID)
         && isNonEmptyString(value.workspace)
         && isNonEmptyString(value.directory)
-        && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch')
+        && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
+        && (value.attachment === undefined || isNonEmptyString(value.attachment))
+        && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+        && (value.target !== 'attached' || (isNonEmptyString(value.attachment) && isNonEmptyString(value.attachedRoot)))
         && isHost(value.host)
         && isStringArray(value.argv)
         && typeof value.state === 'string'
@@ -132,6 +135,8 @@ export function isJobRecord(value) {
         && isInteger(value.stderrBytes)
         && typeof value.stdoutTail === 'string'
         && typeof value.stderrTail === 'string'
+        && (value.stdoutLog === undefined || isLogState(value.stdoutLog))
+        && (value.stderrLog === undefined || isLogState(value.stderrLog))
         && isSupervisor(value.supervisor)
         && (value.cwd === undefined || typeof value.cwd === 'string')
         && (value.remoteJobId === undefined || typeof value.remoteJobId === 'string')
@@ -148,6 +153,22 @@ export function isJobRecord(value) {
         && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt))
         && (value.waiting === undefined || isWaiting(value.waiting));
 }
+function isAttachedRequest(value) {
+    return isNonEmptyString(value.attachment)
+        && isNonEmptyString(value.attachedRoot)
+        && value.pinId === undefined
+        && value.pinExpiresAt === undefined
+        && value.expectedGeneration === undefined
+        && value.expectedManifestDigest === undefined
+        && value.preferReplica === undefined
+        && value.maxReplicas === undefined
+        && value.idleMs === undefined
+        && value.syncPolicy === undefined
+        && value.owner === undefined;
+}
+function isLogState(value) {
+    return value === 'complete' || value === 'capped' || value === 'error';
+}
 function isWaiting(value) {
     if (!isRecord(value))
         return false;
@@ -162,7 +183,10 @@ export function isStartRequest(value) {
         && isNonEmptyString(value.sessionID)
         && isNonEmptyString(value.workspace)
         && isNonEmptyString(value.directory)
-        && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch')
+        && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
+        && (value.attachment === undefined || isNonEmptyString(value.attachment))
+        && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+        && (value.target !== 'attached' || isAttachedRequest(value))
         && isHost(value.host)
         && isStringArray(value.argv)
         && (value.cwd === undefined || typeof value.cwd === 'string')

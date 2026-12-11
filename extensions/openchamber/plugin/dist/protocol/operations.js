@@ -9,13 +9,17 @@ import { AgentError } from './errors.js';
 import { compileMatcherAst, parseMatcherAst } from './matcher.js';
 import { scanWorkspace, sha256File } from './workspace.js';
 import { openTransport, spawnTransport } from './transport.js';
+import { BoundedCapture, tee } from './output.js';
 const PAGE = 5000;
 const CHANGE_PAGE = 50;
 const MAX_ENTRY_BYTES = 700 * 1024;
 /** Admin calls measure and delete trees synchronously; keep their request timeout above the default. */
 const ADMIN_REQUEST_TIMEOUT_MS = 1_800_000;
+/** A download may idle this long between DATA chunks. */
+export const DOWNLOAD_IDLE_TIMEOUT_MS = 120_000;
+/** A download has this absolute total budget. */
+export const DOWNLOAD_TOTAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
-const DEFAULT_EXEC_WAIT_MS = 24 * 60 * 60 * 1000;
 /** Protocol 1.3: one connection, one managed-sync contract, no probe or fallback. */
 const REQUIRED_CAPABILITIES = [
     'workspace.sync@1',
@@ -952,12 +956,23 @@ export async function startExecCommand(client, options) {
         phase: 'starting', stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
     });
     const suppliedClaim = options.claim !== undefined;
+    const attached = options.attached !== undefined;
     let claim = options.claim;
     let ownClaim = false;
     let unmanaged = false;
     let materialized;
     try {
-        if (claim === undefined) {
+        if (attached) {
+            if (client.info.capabilities['workspace.attach@1'] !== 1) {
+                throw new AgentError('UNSUPPORTED_CAPABILITY', 'agent does not provide workspace.attach@1; upgrade tug-agent');
+            }
+            await client.request('workspace.attach', {
+                workspaceId: options.workspaceId,
+                root: options.attached.root,
+                register: false,
+            });
+        }
+        else if (claim === undefined) {
             if (options.unmanaged === true) {
                 await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
                 unmanaged = true;
@@ -1006,7 +1021,7 @@ export async function startExecCommand(client, options) {
             }
             materialized = await ensureReplica(client, activeClaim, desiredDigest, options.syncPolicy);
         }
-        if (options.assertOwnership !== undefined && !options.assertOwnership()) {
+        if (!attached && options.assertOwnership !== undefined && !options.assertOwnership()) {
             throw new AgentError('CANCELLED', 'the owner lost its lock before the remote start');
         }
         throwIfAborted(options.signal);
@@ -1028,10 +1043,11 @@ export async function startExecCommand(client, options) {
                 ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
                 : materialized?.generation ?? activeClaim.generation;
         }
-        else if (!unmanaged && options.expectedGeneration !== undefined) {
+        else if (!attached && !unmanaged && options.expectedGeneration !== undefined) {
             startParams.expectedGeneration = options.expectedGeneration;
         }
         const start = (await timed(options.timings, 'execStartRtt', () => client.request('exec.start', startParams)));
+        options.onStart?.(start.jobId);
         if (options.signal?.aborted) {
             try {
                 await client.request('exec.cancel', { jobId: start.jobId, graceMs: 2000 });
@@ -1062,23 +1078,29 @@ export async function startExecCommand(client, options) {
                 stderrTail,
             });
         };
-        const waitMs = options.timeoutMs ?? DEFAULT_EXEC_WAIT_MS;
+        const stdoutCapture = new BoundedCapture();
+        const stderrCapture = new BoundedCapture();
+        const stdoutTee = tee((chunk) => stdoutCapture.push(chunk), ...(options.stdoutSink === undefined ? [] : [options.stdoutSink]));
+        const stderrTee = tee((chunk) => stderrCapture.push(chunk), ...(options.stderrSink === undefined ? [] : [options.stderrSink]));
+        const timeoutMs = options.timeoutMs;
         const stdout = client.collect(start.stdoutStream, {
             initialCredit: 8 * 1024 * 1024,
-            timeoutMs: waitMs + 30_000,
-            onData: (chunk) => {
+            timeoutMs: timeoutMs === undefined ? null : timeoutMs + 60_000,
+            sink: (chunk) => {
                 stdoutBytes += chunk.length;
                 stdoutTail = appendTail(stdoutTail, chunk);
                 progress('streaming');
+                stdoutTee(chunk);
             },
         });
         const stderr = client.collect(start.stderrStream, {
             initialCredit: 8 * 1024 * 1024,
-            timeoutMs: waitMs + 30_000,
-            onData: (chunk) => {
+            timeoutMs: timeoutMs === undefined ? null : timeoutMs + 60_000,
+            sink: (chunk) => {
                 stderrBytes += chunk.length;
                 stderrTail = appendTail(stderrTail, chunk);
                 progress('streaming');
+                stderrTee(chunk);
             },
         });
         const onAbort = () => {
@@ -1087,10 +1109,12 @@ export async function startExecCommand(client, options) {
         options.signal?.addEventListener('abort', onAbort, { once: true });
         const result = (async () => {
             try {
-                const [out, err] = await Promise.all([stdout, stderr]);
+                await Promise.all([stdout, stderr]);
                 let record = (await client.request('exec.status', { jobId: start.jobId }));
-                const deadline = Date.now() + waitMs + 60_000;
-                while (!TERMINAL.has(record.state) && Date.now() < deadline) {
+                const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs + 60_000;
+                while (!TERMINAL.has(record.state)) {
+                    if (deadline !== undefined && Date.now() >= deadline)
+                        break;
                     progress('waiting', record.state);
                     await delay(100, options.signal);
                     record = (await client.request('exec.status', { jobId: start.jobId }));
@@ -1104,8 +1128,8 @@ export async function startExecCommand(client, options) {
                     state: record.state,
                     exitCode: record.exitCode,
                     signal: record.signal,
-                    stdout: out,
-                    stderr: err,
+                    stdout: stdoutCapture.finish(),
+                    stderr: stderrCapture.finish(),
                     startedAt: record.startedAt,
                     endedAt: record.endedAt,
                     ...(activeClaim === undefined ? {} : { replicaId: activeClaim.replicaId }),
@@ -1168,44 +1192,49 @@ export async function execCommand(client, options) {
     return result;
 }
 /**
- * Reject symlinks in every existing component of a local path and return the
- * path the I/O will actually open. This is deliberately stricter than
- * realpath: a symlink may never redirect a transfer outside the approved path.
+ * Resolve a local path to the real path the OS will open. The nearest existing ancestor goes
+ * through `realpathSync` (so platform aliases such as macOS `/var` -> `/private/var` resolve),
+ * and the missing components are appended. A dangling symlink on the way is `PATH_UNSAFE`.
  */
-function assertNoSymlinkComponents(absolute) {
-    const parsed = path.parse(absolute);
-    const relative = absolute.slice(parsed.root.length);
-    let current = parsed.root;
-    for (const component of relative.split(path.sep)) {
-        if (component === '')
-            continue;
-        current = path.join(current, component);
-        let metadata;
+function canonicalizeLocalLenient(absolute) {
+    let current = absolute;
+    const missing = [];
+    for (;;) {
         try {
-            metadata = fs.lstatSync(current);
+            fs.lstatSync(current);
         }
         catch (error) {
-            if (error.code === 'ENOENT')
-                return;
-            throw error;
+            const code = error.code;
+            if (code === 'ENOENT') {
+                const parent = path.dirname(current);
+                if (parent === current) {
+                    throw new AgentError('PATH_UNSAFE', `${absolute} cannot be resolved`);
+                }
+                missing.unshift(path.basename(current));
+                current = parent;
+                continue;
+            }
+            throw new AgentError('PATH_UNSAFE', `${absolute} has an unresolvable component at ${current}`);
         }
-        if (metadata.isSymbolicLink()) {
-            throw new AgentError('PATH_UNSAFE', `${absolute} contains a symlink at ${current}`);
+        let resolved;
+        try {
+            resolved = fs.realpathSync(current);
         }
-        if (current !== absolute && !metadata.isDirectory()) {
-            throw new AgentError('PATH_UNSAFE', `${absolute} has a non-directory parent at ${current}`);
+        catch {
+            throw new AgentError('PATH_UNSAFE', `${absolute} contains a dangling symlink at ${current}`);
         }
+        return missing.length === 0 ? resolved : path.join(resolved, ...missing);
     }
 }
 /** Canonical local source for an upload; the returned path is the one opened. */
 export function canonicalTransferSource(file) {
     const absolute = path.resolve(file);
-    assertNoSymlinkComponents(absolute);
-    const metadata = fs.lstatSync(absolute);
+    const source = canonicalizeLocalLenient(absolute);
+    const metadata = fs.lstatSync(source);
     if (!metadata.isFile()) {
         throw new AgentError('PATH_UNSAFE', `local file ${absolute} must be a regular file`);
     }
-    return absolute;
+    return source;
 }
 /** Identity of the exact source object that was approved and will be opened. */
 export function transferSourceIdentity(file) {
@@ -1224,17 +1253,22 @@ export function transferTargetIdentity(file) {
         return { path: target, dev: null, ino: null };
     }
 }
-/** Resolve a local write target without following any symlink component. */
+/**
+ * Resolve a local write target. The parent is realpath-resolved leniently; the final component
+ * keeps its own name and must not be a symlink, so a redirect there is refused before approval.
+ */
 export function canonicalTransferTarget(file, createParent = true) {
     const absolute = path.resolve(file);
-    assertNoSymlinkComponents(absolute);
+    const parent = canonicalizeLocalLenient(path.dirname(absolute));
+    const target = path.join(parent, path.basename(absolute));
     let metadata;
     try {
-        metadata = fs.lstatSync(absolute);
+        metadata = fs.lstatSync(target);
     }
     catch (error) {
-        if (error.code !== 'ENOENT')
-            throw error;
+        if (error.code !== 'ENOENT') {
+            throw new AgentError('PATH_UNSAFE', `destination ${absolute} has an unresolvable parent`);
+        }
     }
     if (metadata?.isSymbolicLink()) {
         throw new AgentError('PATH_UNSAFE', `destination ${absolute} is a symlink`);
@@ -1243,10 +1277,8 @@ export function canonicalTransferTarget(file, createParent = true) {
         throw new AgentError('PATH_UNSAFE', `destination ${absolute} is not a regular file`);
     }
     if (createParent)
-        fs.mkdirSync(path.dirname(absolute), { recursive: true });
-    // Re-check after mkdir: a concurrently introduced symlink must not slip in.
-    assertNoSymlinkComponents(path.dirname(absolute));
-    return absolute;
+        fs.mkdirSync(parent, { recursive: true });
+    return target;
 }
 async function sha256Fd(fd) {
     const hash = crypto.createHash('sha256');
@@ -1530,7 +1562,8 @@ export async function downloadFile(client, options) {
     try {
         await client.collectToFile(opened.streamId, temporary, {
             initialCredit: 8 * 1024 * 1024,
-            timeoutMs: 1_800_000,
+            timeoutMs: DOWNLOAD_TOTAL_TIMEOUT_MS,
+            idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
             ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
         throwIfAborted(options.signal);
@@ -1581,32 +1614,7 @@ export function artifactTarget(dest, artifact) {
 }
 /** Resolve existing symlinks and reject dangling links before a local artifact write. */
 export function canonicalArtifactTarget(dest, artifact) {
-    const target = artifactTarget(dest, artifact);
-    let current = target;
-    const missing = [];
-    for (;;) {
-        try {
-            fs.lstatSync(current);
-            break;
-        }
-        catch (error) {
-            if (error.code !== 'ENOENT')
-                throw error;
-            const parent = path.dirname(current);
-            if (parent === current)
-                throw new AgentError('PATH_UNSAFE', `cannot resolve ${target}`);
-            missing.unshift(path.basename(current));
-            current = parent;
-        }
-    }
-    let real;
-    try {
-        real = fs.realpathSync(current);
-    }
-    catch {
-        throw new AgentError('PATH_UNSAFE', `artifact target contains a dangling symlink: ${current}`);
-    }
-    return path.join(real, ...missing);
+    return canonicalTransferTarget(artifactTarget(dest, artifact), false);
 }
 export async function fetchArtifact(client, options) {
     throwIfAborted(options.signal);

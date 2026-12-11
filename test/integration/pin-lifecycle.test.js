@@ -22,10 +22,11 @@ import {
 import { startExecCommand } from '../../dist/protocol/operations.js';
 import { JobStore } from '../../dist/jobs/store.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-pin-lifecycle-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-pin-lifecycle-')));
 const agentState = path.join(base, 'agent-state');
 process.env.TUG_AGENT_STATE_DIR = agentState;
 fs.mkdirSync(agentState, { recursive: true });
@@ -680,7 +681,7 @@ describe('same-replica and foreground never exclusion', { skip: !available && `a
         argv: ['cat', '.env'], sync: 'never', owner: 'session:fg-never',
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.exec.stdout.toString('utf8'), 'LOCAL');
+      assert.equal(result.exec.stdout.head, 'LOCAL');
       assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
       const manifest = JSON.parse(fs.readFileSync(path.join(agentState, workspaceId, 'manifest.json'), 'utf8'));
       assert.equal(manifest.entries.some((entry) => entry.path === '.env'), false);
@@ -700,7 +701,7 @@ describe('same-replica and foreground never exclusion', { skip: !available && `a
         argv: ['sh', '-c', 'printf empty-ok'], sync: 'never', owner: 'session:empty',
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.exec.stdout.toString('utf8'), 'empty-ok');
+      assert.equal(result.exec.stdout.head, 'empty-ok');
       assert.equal(result.replicaId, 0);
     } finally {
       client.close();

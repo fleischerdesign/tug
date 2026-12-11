@@ -1,11 +1,11 @@
 /** Command line interface on top of tug.agent.v1. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { configPaths, createProjectFromRegistry, defaultWorkspaceName, initProjectConfig, loadDefaults, loadHostsOnlyConfig, loadSessionConfig, saveDefaults, hostAllows, workspaceLabel, } from './config.js';
+import { createProjectFromRegistry, initProjectConfig, loadDefaults, loadHostsOnlyConfig, loadSessionConfig, saveDefaults, hostAllows, workspaceLabel, } from './config.js';
 import { parseDurationMs } from './duration.js';
 import { poolSummary, attachedState } from './status.js';
 import { TugError, friendlyErrorMessage } from './errors.js';
-import { WORKSPACE_FILE, agentPathOverride, migrateControllerState } from './migrate.js';
+import { agentPathOverride, assertNoRemovedEnvironment } from './env.js';
 import { TUG_VERSION } from './version.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
@@ -22,20 +22,27 @@ import { PhaseTimings, emitTimings } from './timing.js';
 import { AgentError, exitCodeFor } from './protocol/errors.js';
 import { connectionOptionsFor, endpointIdentity } from './protocol/transport.js';
 import { connectSsh, downloadFile, evictReplica, execCommand, listWorkspaces, openWorkspaceReadOnly, poolStatus, recoverWorkspace, removeWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './protocol/operations.js';
-const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'workspace-file', 'clear', 'scratch', 'yes', 'sizes', 'processes']);
+import { renderOutput } from './protocol/output.js';
+const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'clear', 'scratch', 'yes', 'sizes', 'processes']);
 const REPEATABLE_FLAGS = new Set(['addr']);
 export async function main(argv) {
     try {
+        assertNoRemovedEnvironment();
         if (argv.length === 1 && (argv[0] === '--version' || argv[0] === '-V')) {
             process.stdout.write(`tug ${TUG_VERSION}\n`);
             return;
         }
         const parsed = parse(argv);
+        if (parsed.flags.has('config')) {
+            throw new TugError('config-legacy', '--config was removed in 0.19; use --config-dir with the split hosts/project files');
+        }
+        if (parsed.flags.has('workspace-file')) {
+            throw new TugError('config-legacy', '--workspace-file was removed in 0.19; run `tug init` to write the split project file');
+        }
         if (parsed.command === '' || parsed.command === 'help' || flagSet(parsed.flags, 'help')) {
             printHelp();
             return;
         }
-        migrateControllerState();
         switch (parsed.command) {
             case 'init': return await cmdInit(parsed);
             case 'default': return cmdDefault(parsed);
@@ -170,10 +177,8 @@ function parse(argv) {
     return { command, positional, flags, rest };
 }
 function configOf(flags, hostsOnly = false) {
-    const config = flags.get('config');
     const configDir = flags.get('config-dir');
     const options = {
-        ...(typeof config === 'string' ? { config } : {}),
         ...(typeof configDir === 'string' ? { configDir } : {}),
     };
     try {
@@ -303,9 +308,6 @@ async function cmdInit(parsed) {
         if (ssh !== undefined || node !== undefined) {
             throw new TugError('usage', '--from, --requires and --excludes create the project from the existing registry; they cannot be combined with --ssh or --node');
         }
-        if (flagSet(parsed.flags, 'workspace-file')) {
-            throw new TugError('usage', '--workspace-file is the legacy SSH-only form; it needs --ssh');
-        }
         const unsupported = ['port', 'root', 'name', 'scope', 'tag', 'relay', 'addr'].filter((flag) => parsed.flags.has(flag));
         if (unsupported.length > 0) {
             throw new TugError('usage', `--${unsupported[0]} belongs to the host-registration form; use --host/--requires/--from/--excludes for self-init`);
@@ -365,27 +367,6 @@ async function cmdInit(parsed) {
         throw new TugError('usage', '--addr needs --node');
     }
     const tags = tagsOf(parsed.flags);
-    if (flagSet(parsed.flags, 'workspace-file')) {
-        if (typeof ssh !== 'string') {
-            throw new TugError('usage', '--workspace-file is the legacy SSH-only form; it needs --ssh');
-        }
-        const file = path.join(configPaths(process.cwd()).workspaceRoot, WORKSPACE_FILE);
-        if (fs.existsSync(file) && !flagSet(parsed.flags, 'force')) {
-            throw new TugError('config-invalid', `${WORKSPACE_FILE} already exists`, { hint: 'pass --force to replace it' });
-        }
-        const workspaceName = typeof name === 'string' ? name : defaultWorkspaceName(process.cwd());
-        const entry = { ssh };
-        if (typeof portValue === 'string')
-            entry.port = Number(portValue);
-        if (typeof root === 'string')
-            entry.root = root;
-        if (tags.length > 0)
-            entry.tags = tags;
-        const config = { name: workspaceName, hosts: { [host]: entry }, excludes: [], env: {} };
-        fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
-        process.stdout.write(`wrote ${file}\n`);
-        return;
-    }
     const documents = initProjectConfig(process.cwd(), {
         alias: host,
         ...(typeof ssh === 'string' ? { ssh } : {}),
@@ -941,8 +922,8 @@ async function cmdRun(parsed) {
             }
         }
         else if (result.exec) {
-            process.stdout.write(result.exec.stdout);
-            process.stderr.write(result.exec.stderr);
+            process.stdout.write(renderOutput(result.exec.stdout));
+            process.stderr.write(renderOutput(result.exec.stderr));
             if (result.replicaId !== undefined)
                 process.stderr.write(`replica ${result.replicaId}\n`);
         }
@@ -1018,8 +999,8 @@ async function cmdExec(parsed) {
                 owner: processOwner(),
                 ...hostPolicy(host),
             })).exec;
-        process.stdout.write(result.stdout);
-        process.stderr.write(result.stderr);
+        process.stdout.write(renderOutput(result.stdout));
+        process.stderr.write(renderOutput(result.stderr));
         if (result.replicaId !== undefined)
             process.stderr.write(`replica ${result.replicaId}\n`);
         if (flagSet(parsed.flags, 'json')) {
@@ -1416,7 +1397,7 @@ function printHelp() {
         '  tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--force]',
         '  tug init --attach <host>:<attachment> [--force]  bind this empty directory to an attached tree',
         '               selects from the existing host registry; a fresh project needs --excludes (or --from)',
-        '               writes $XDG_CONFIG_HOME/tug/ (use --workspace-file for a repository workspace file)',
+        '               writes $XDG_CONFIG_HOME/tug/',
         '  tug default [<project-dir>] [--clear] [--json]',
         '               set/show the workspace used by projectless chats',
         '  tug doctor [--host <alias>] [--agent-path PATH]',

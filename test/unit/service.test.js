@@ -103,7 +103,7 @@ describe('Tug service configuration route', () => {
       assertViewContract(projectView.body);
       assert.equal(projectView.body.rows[0].tone, 'warning');
       assert.match(projectView.body.rows[0].text, /Tug is not configured/);
-      assert.match(projectView.body.rows[0].text, /legacy tug\.json is not required/);
+      assert.match(projectView.body.rows[0].text, /run `tug init`/);
     } finally {
       service.child.kill();
     }

@@ -16,7 +16,7 @@ const EXIT_BY_CODE = {
     usage: EXIT.usage,
     'config-missing': EXIT.config,
     'config-invalid': EXIT.config,
-    'migration-conflict': EXIT.config,
+    'config-legacy': EXIT.config,
     'node-unreachable': EXIT.unreachable,
     'host-key-mismatch': EXIT.unreachable,
     'ssh-auth-failed': EXIT.unreachable,

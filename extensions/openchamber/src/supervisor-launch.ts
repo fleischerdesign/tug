@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { JobStore } from '../../../src/jobs/store.js';
-import { sshPathOverride } from '../../../src/migrate.js';
+import { sshPathOverride } from '../../../src/env.js';
 import { lockActive, readHealthySupervisor, readLiveSupervisor, supervisorVersionDecision } from '../../../src/jobs/health.js';
 import { SUPERVISOR_PROTOCOL, type SupervisorDiscovery } from '../../../src/jobs/protocol.js';
 

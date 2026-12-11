@@ -8,6 +8,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /** Human-edited metadata files that stay local even though their path is under D/R. */
 export const METADATA_EXCEPTIONS: readonly string[] = [
@@ -37,8 +38,31 @@ export type RouteResult =
   | { readonly target: 'remote'; readonly relative: string; readonly path: string }
   | { readonly target: 'local'; readonly path: string };
 
-function stripFileScheme(value: string): string {
-  return value.startsWith('file://') ? value.slice('file://'.length) : value;
+type FileUrl =
+  | { readonly kind: 'path'; readonly path: string }
+  | { readonly kind: 'external' }
+  | null;
+
+/**
+ * Convert a local `file:` URL to a filesystem path. Only the empty host and `localhost` name the
+ * local machine; any other host is a network spelling and stays with the native executor
+ * unmodified. Percent escapes are decoded by `fileURLToPath`.
+ */
+function fileUrl(value: string): FileUrl {
+  if (!value.startsWith('file:')) return null;
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'file:') return null;
+  if (url.hostname !== '' && url.hostname !== 'localhost') return { kind: 'external' };
+  try {
+    return { kind: 'path', path: fileURLToPath(url) };
+  } catch {
+    return { kind: 'external' };
+  }
 }
 
 function expandHome(value: string, home: string | undefined): string {
@@ -104,7 +128,9 @@ function metadataMatch(relative: string, metadata: readonly string[]): boolean {
 /** Route one path. `~user` is handed to the native executor unchanged. */
 export function routePath(input: RouteInput): RouteResult {
   const home = input.home ?? process.env.HOME;
-  let value = stripFileScheme(input.path);
+  const url = fileUrl(input.path);
+  if (url?.kind === 'external') return { target: 'local', path: input.path };
+  let value = url?.kind === 'path' ? url.path : input.path;
   if (value.startsWith('~') && !value.startsWith('~/') && value !== '~') {
     return { target: 'local', path: value };
   }
@@ -164,11 +190,24 @@ export function rewriteGlobPattern(pattern: string, staticPrefix: string, routed
   return `${routed}${suffix.startsWith('/') || routed.endsWith('/') ? '' : '/'}${suffix}`;
 }
 
-/** Whether a command mentions a boundary path at a literal word/path boundary. */
+/** Normalize repeated and `.` path separators for the lexical accident guard only. */
+function normalizeCommandSeparators(command: string): string {
+  return command
+    .replace(/\/\.(?=\/|$)/g, '')
+    .replace(/\/{2,}/g, '/');
+}
+
+/**
+ * Whether a command mentions a boundary path at a literal word/path boundary.
+ *
+ * This is a best-effort accident guard, not a sandbox: `//` and `/./` are normalized, but `~`,
+ * `$HOME` and `$PWD` are not expanded because they name the executing host's home or cwd, not the
+ * controller's.
+ */
 export function commandMentions(command: string, boundary: string): boolean {
   const escaped = boundary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const expression = new RegExp(`(^|[^A-Za-z0-9_.\\-/])${escaped}($|[\\s"'\`;|&<>)]|/)`);
-  return expression.test(command);
+  return expression.test(normalizeCommandSeparators(command));
 }
 
 export interface MultiHostCheckInput {
@@ -219,37 +258,26 @@ export function patchFiles(patch: string): PatchFile[] {
 export function routePatch(patch: string, input: Omit<RouteInput, 'path'>): RouteResult | { readonly target: 'refused'; readonly code: 'ROUTE_PATCH_MIXED' | 'ROUTE_UNSUPPORTED'; readonly message: string; readonly path?: string } {
   const files = patchFiles(patch);
   if (files.length === 0) return { target: 'local', path: input.directory };
-  const routes = files.map((file) => ({ file, route: routePath({ ...input, path: file.path }) }));
+  const routes = files.flatMap((file) => {
+    const entries = [{ file, path: file.path, route: routePath({ ...input, path: file.path }) }];
+    if (file.moveTo !== undefined) {
+      entries.push({ file, path: file.moveTo, route: routePath({ ...input, path: file.moveTo }) });
+    }
+    return entries;
+  });
   const remote = routes.filter((entry) => entry.route.target === 'remote');
   const local = routes.filter((entry) => entry.route.target === 'local');
   if (remote.length > 0 && local.length > 0) {
     return { target: 'refused', code: 'ROUTE_PATCH_MIXED', message: 'the patch mixes local and attached paths; split the patch per host' };
   }
   if (remote.length > 0) {
-    const destructive = files.find((file) => file.kind === 'delete' || file.kind === 'move');
+    const destructive = routes.find((entry) => entry.file.kind === 'delete' || entry.file.kind === 'move');
     if (destructive) {
-      return { target: 'refused', code: 'ROUTE_UNSUPPORTED', message: `an attached patch cannot ${destructive.kind} files; use the shell`, path: destructive.path };
+      return { target: 'refused', code: 'ROUTE_UNSUPPORTED', message: `an attached patch cannot ${destructive.file.kind} files; use the shell`, path: destructive.path };
     }
     return { target: 'refused', code: 'ROUTE_UNSUPPORTED', message: 'attached patches are not supported yet; use edit or write' };
   }
   return { target: 'local', path: input.directory };
 }
 
-
-export interface RefusedRoute {
-  readonly target: 'refused';
-  readonly code: 'ROUTE_MIXED' | 'ROUTE_PATCH_MIXED' | 'ROUTE_UNSUPPORTED';
-  readonly message: string;
-  readonly path?: string;
-}
-
-/** Extract the file paths from a `*** Begin Patch` update. */
-
-/** All-local patches stay native; anything touching the attached tree is refused. */
-
-
-
-export type PatchRoute =
-  | RouteResult
-  | { readonly target: 'refused'; readonly code: 'ROUTE_PATCH_MIXED' | 'ROUTE_UNSUPPORTED'; readonly message: string; readonly path?: string };
 

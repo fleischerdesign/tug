@@ -5,13 +5,17 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { loadConfig } from '../../dist/config.js';
 import { InProcessJobRegistry } from '../../dist/plugin/in-process-jobs.js';
+import { writeHosts, writeProject } from '../helpers/config.js';
 
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-jobs-'));
-fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
-  name: 'job-tests',
-  hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-}));
-after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-jobs-config-'));
+process.env.TUG_CONFIG_DIR = configDir;
+writeHosts(configDir);
+writeProject(workspace, configDir, { name: 'job-tests' });
+after(() => {
+  fs.rmSync(workspace, { recursive: true, force: true });
+  fs.rmSync(configDir, { recursive: true, force: true });
+});
 
 function harness(location = workspace, sharedStorage) {
   const notifications = [];
@@ -100,7 +104,7 @@ describe('background Tug jobs', () => {
     });
     assert.equal(record.state, 'running');
     assert.equal(record.directory, workspace);
-    pending.resolve({ jobId: 'job-1', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.from('ok'), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-1', state: 'succeeded', exitCode: 0, signal: null, stdout: { head: 'ok', tail: '', totalBytes: 2, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await tick();
     await tick();
     assert.equal(notifications.length, 1);
@@ -219,7 +223,7 @@ describe('background Tug jobs', () => {
     const cancelled = await registry.cancel(record.jobId, 'ses_lead');
     assert.equal(cancelled.state, 'cancel-requested');
     assert.equal(calls.cancel, 1);
-    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await tick();
     await tick();
     assert.equal(notifications.length, 1);
@@ -264,7 +268,7 @@ describe('background Tug jobs', () => {
     assert.equal(notifications.length, 1);
     assert.equal(notifications[0].resume, false);
     assert.equal(notifications[0].metadata.state, 'interrupted');
-    pending.resolve({ jobId: 'job-2', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-2', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await tick();
     assert.equal(notifications.length, 1);
   });
@@ -307,10 +311,7 @@ describe('background Tug jobs', () => {
 
   test('job ownership uses the plugin location when the session directory differs', async () => {
     const sessionDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-session-job-'));
-    fs.writeFileSync(path.join(sessionDirectory, 'tug.json'), JSON.stringify({
-      name: 'job-tests',
-      hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-    }));
+    writeProject(sessionDirectory, configDir, { name: 'job-tests' });
     const { ctx } = harness(workspace);
     const pending = deferred();
     const { executor } = fakeExecutor('job-location', pending);
@@ -325,7 +326,7 @@ describe('background Tug jobs', () => {
     });
     assert.equal(record.directory, workspace);
     await registry.cleanup();
-    pending.resolve({ jobId: 'job-location', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-location', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     fs.rmSync(sessionDirectory, { recursive: true, force: true });
   });
 
@@ -347,7 +348,7 @@ describe('background Tug jobs', () => {
       agentPath: 'tug-agent',
     });
     failPersistence = true;
-    pending.resolve({ jobId: 'job-persist', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.from('ok'), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-persist', state: 'succeeded', exitCode: 0, signal: null, stdout: { head: 'ok', tail: '', totalBytes: 2, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await tick();
     await tick();
     const record = await registry.status('job-persist', 'ses_persist');
@@ -377,6 +378,6 @@ describe('background Tug jobs', () => {
     assert.equal(calls.cancel, 1);
     assert.equal(record.state, 'cancel-requested');
     await registry.cleanup();
-    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
   });
 });

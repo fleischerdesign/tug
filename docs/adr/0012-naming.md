@@ -29,9 +29,10 @@ The npm registry is the one namespace that forces a publisher scope: unscoped `t
 The product was named **Fleet until 0.16.0**. The 0.16.0 release is one complete rename to Tug:
 the wire protocol name, ALPN, executable names, npm and extension identities, flake attributes,
 NixOS options, systemd units, directories, environment variables, model-facing tools and on-disk
-markers all moved. Existing installations are migrated once, in place, by `src/migrate.ts`,
-`agent/src/migrate.rs` and the NixOS module's pre-start command; those modules are the only
-non-historical code that still names Fleet. The protocol version stays 1.3; only its name changes.
+markers all moved. 0.16 migrated existing installations once, in place. 0.19 removed that
+controller-side migration: legacy workspace files, `--config`, `TUG_CONFIG` and `FLEET_*` fail
+loudly, and the agent refuses a pre-0.16 `fleet-agent` state root instead of moving it. The
+protocol version stays 1.3; only its name changes.
 
 This ADR records the rule so later additions stop guessing. It also records what is frozen after
 the 0.16.0 rename, so a future cleanup does not mistake a stable wire or disk name for an
@@ -65,7 +66,7 @@ files and paths the unit owns sit in the `tug` namespace.
 | systemd unit / user | `tug-<role>` | applies; frozen since 0.16.0 |
 | Directories (XDG, `/etc`, `/var/lib`, `~/.cache`) | `tug[-<role>]` | applies; paths in use are frozen |
 | Markers inside Tug-owned trees | `.tug*` (normative: `<root>.tug`, `.tug-tmp-*`, `.tug-probe-*`, `.tug-upload-*`) | frozen since 0.16.0 |
-| Env vars | `TUG_<NAME>` controller, `TUG_<ROLE>_<NAME>` component; new executable overrides `_PATH`; test hooks `TUG_TEST_*` | applies; the 0.16.0 names are frozen, Fleet-era names are a one-release fallback |
+| Env vars | `TUG_<NAME>` controller, `TUG_<ROLE>_<NAME>` component; new executable overrides `_PATH`; test hooks `TUG_TEST_*` | applies; the 0.16.0 names are frozen, Fleet-era names were removed in 0.19 |
 | Error codes | SCREAMING_SNAKE, no prefix; one registry per layer (`protocol/errors.json`, `src/errors.ts`) | applies |
 | Model-facing tools | `tug_<verb>` | frozen since 0.16.0 |
 | Wire identifiers | `tug.agent.v<major>`; ALPN `tug/<stream>/<n>` | frozen since 0.16.0 |
@@ -137,8 +138,9 @@ other, and the resulting names would describe code that is not separable.
 **Rename the environment variables without a fallback.** Environment variables fail silently: an
 unset `TUG_AGENT_PATH` becomes the default `tug-agent` rather than an error, and an unset
 `TUG_STATE_DIR` becomes the default path. A user with `FLEET_STATE_DIR` still set would silently
-use a different directory. The 0.16.0 cut therefore reads the five Fleet-era overrides once, with
-a warning, and keeps the new names authoritative when both are set.
+use a different directory. The 0.16.0 cut therefore read the five Fleet-era overrides once, with a
+warning, and kept the new names authoritative when both were set. 0.19 removed that fallback: the
+old names are startup errors, so the silent-divergence risk is gone and the user must act.
 
 **Rename the `controller` and `extension` flake attributes.** They name distributions, not
 programs, and the nixfiles repository and user flakes reference them directly. The role names are
@@ -152,8 +154,8 @@ already the shortest accurate words; a rename would break evaluation and buy no 
 - The 0.16.0 rename changes no protocol version and no state format: the wire is still 1.3, the
   state schema is unchanged, and the one-time migration preserves inodes, replica identity and the
   connector key. It is observable in every other name.
-- The Fleet-era names survive only in the migration modules, the historical ADRs and the migration
-  documentation. A future change to any frozen line needs its own ADR and a migration, not a
-  cleanup commit.
+- The Fleet-era names survive only in the historical ADRs, the historical migration documentation
+  and the agent's refusal message. A future change to any frozen line needs its own ADR and a
+  migration, not a cleanup commit. The 0.19 cut adds no new migration.
 - Documentation can keep historical `v1/` references in ADR-0008 and ADR-0010, and current
   documents use `protocol/` and `test/integration/`.

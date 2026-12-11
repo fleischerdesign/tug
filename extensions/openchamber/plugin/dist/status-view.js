@@ -12,7 +12,7 @@ const ROW_ID_MAX = 40;
 /** `host-` and `pool-` prefix one alias key; the key gets the rest. */
 const KEY_MAX = ROW_ID_MAX - 'host-'.length;
 /** Ids this module emits itself; reserved before any alias key is allocated. */
-const FIXED_IDS = ['config', 'default', 'host-policy', 'limited', 'project'];
+const FIXED_IDS = ['config', 'default', 'host-policy', 'limited', 'project', 'routing'];
 /** Cut to the zod limit; zod counts UTF-16 units, like `slice`. */
 const fit = (text, max) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
 const slug = (value) => value.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -58,6 +58,10 @@ export function statusView(input) {
     const rows = [];
     if (input.fallbackLabel !== null) {
         rows.push(note('default', `Default workspace: ${input.fallbackLabel} (no project selected).`, 'muted'));
+    }
+    if (input.routing?.state === 'degraded') {
+        const missing = input.routing.missing.length === 0 ? 'an override' : input.routing.missing.join(', ');
+        rows.push(note('routing', `Routing degraded: ${missing} missing; attached sessions keep those tools local.`, 'warning'));
     }
     if (probes.length === 0) {
         rows.push(note('host-policy', 'No configured host is allowed for workspace operations.', 'warning'));

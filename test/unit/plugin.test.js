@@ -4,22 +4,17 @@ import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
 import plugin, { runOutput, scanCacheOptionsFor, storedJobOutput } from '../../dist/plugin/index.js';
 import { configPaths } from '../../dist/config.js';
+import { writeHosts, writeProject } from '../helpers/config.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 import fs from 'node:fs';
 import os from 'node:os';
+import { canonicalPath } from '../helpers/paths.js';
 
-const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-'));
-fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
-  name: 'plugin-tests',
-  hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-  excludes: [],
-}));
-const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-config-'));
-fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
-  version: 1,
-  hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-}));
-const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-state-'));
+const workspace = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-')));
+const configDir = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-config-')));
+writeHosts(configDir);
+writeProject(workspace, configDir, { name: 'plugin-tests', excludes: [] });
+const stateDir = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-state-')));
 process.env.TUG_CONFIG_DIR = configDir;
 process.env.TUG_STATE_DIR = stateDir;
 after(() => {
@@ -148,7 +143,7 @@ describe('OpenCode plugin surface', () => {
         assert.equal(typeof entry.execute, 'function');
       }
       const statusTool = tool(tools, 'tug_status');
-      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']) {
+      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'routing']) {
         assert.ok(statusTool.output.properties[key], `tug_status lacks ${key}`);
       }
       const initTool = tool(tools, 'tug_init');
@@ -168,8 +163,8 @@ describe('OpenCode plugin surface', () => {
   });
 
   test('tug_status reports a fake attached agent as ATTACHED without a managed probe', async () => {
-    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-'));
-    const attachedConfig = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-config-'));
+    const project = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-')));
+    const attachedConfig = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-config-')));
     const oldConfigDir = process.env.TUG_CONFIG_DIR;
     fs.writeFileSync(path.join(attachedConfig, 'hosts.json'), JSON.stringify({
       version: 1,
@@ -248,6 +243,8 @@ describe('OpenCode plugin surface', () => {
       assert.equal(result.output.identity, 'same');
       assert.equal(result.output.statusLabel, 'Attached');
       assert.equal(result.output.nextStep, 'No action needed.');
+      assert.equal(result.output.routing.state, 'degraded');
+      assert.ok(result.output.routing.missing.includes('read'));
       assert.equal(result.output.generation, 0);
       assert.equal(result.output.manifestDigest, emptyDigest);
       assert.deepEqual(result.output.replicas, []);
@@ -885,15 +882,17 @@ describe('tug.own split through a local agent', { skip: !fs.existsSync(agentBina
     const project = path.join(base, 'project');
     const remote = path.join(base, 'remote');
     const stateDir = path.join(base, 'agent-state');
+    const projectConfig = path.join(base, 'config');
     fs.mkdirSync(project);
     fs.mkdirSync(stateDir);
+    fs.mkdirSync(projectConfig);
     fs.writeFileSync(path.join(project, 'app.txt'), 'app\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
+    writeHosts(projectConfig, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, projectConfig, {
       name: 'own-split',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remote } },
+      roots: { local: remote },
       excludes: [],
-      env: {},
-    }));
+    });
     const wrapper = path.join(base, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
@@ -902,10 +901,12 @@ describe('tug.own split through a local agent', { skip: !fs.existsSync(agentBina
       ssh: process.env.TUG_SSH_PATH,
       agent: process.env.TUG_AGENT_BIN,
       state: process.env.TUG_AGENT_STATE_DIR,
+      config: process.env.TUG_CONFIG_DIR,
     };
     process.env.TUG_SSH_PATH = wrapper;
     process.env.TUG_AGENT_BIN = agentBinary;
     process.env.TUG_AGENT_STATE_DIR = stateDir;
+    process.env.TUG_CONFIG_DIR = projectConfig;
     const { tools, cleanup, ctx } = await register(project);
     try {
       const asserted = [];
@@ -948,6 +949,8 @@ describe('tug.own split through a local agent', { skip: !fs.existsSync(agentBina
       else process.env.TUG_AGENT_BIN = previous.agent;
       if (previous.state === undefined) delete process.env.TUG_AGENT_STATE_DIR;
       else process.env.TUG_AGENT_STATE_DIR = previous.state;
+      if (previous.config === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = previous.config;
       fs.rmSync(base, { recursive: true, force: true });
     }
   });

@@ -5,9 +5,9 @@ import path from 'node:path';
 import { isIrohAddr, isIrohRelay } from '../protocol/transport.js';
 import type { HostTransport, IrohTransport } from '../protocol/transport.js';
 
-export const SUPERVISOR_PROTOCOL = 3;
-/** Protocol versions this build can recognise and coexist with; only 3 accepts new work. */
-export const SUPERVISOR_PROTOCOLS: ReadonlySet<number> = new Set([1, 2, SUPERVISOR_PROTOCOL]);
+export const SUPERVISOR_PROTOCOL = 4;
+/** Protocol versions this build can recognise and coexist with; only 4 accepts new work; 3 is drained. */
+export const SUPERVISOR_PROTOCOLS: ReadonlySet<number> = new Set([3, SUPERVISOR_PROTOCOL]);
 export const JOB_RECORD_VERSION = 1;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HEARTBEAT_STALE_MS = 30_000;
@@ -100,13 +100,17 @@ export interface JobWaiting {
   readonly holders?: unknown;
 }
 
+export type JobLogState = 'complete' | 'capped' | 'error';
+
 export interface JobRecord {
   readonly version: number;
   readonly jobId: string;
   readonly sessionID: string;
   readonly workspace: string;
   readonly directory: string;
-  readonly target?: 'workspace' | 'scratch';
+  readonly target?: 'workspace' | 'scratch' | 'attached';
+  readonly attachment?: string;
+  readonly attachedRoot?: string;
   readonly host: JobHost;
   readonly argv: string[];
   readonly cwd?: string;
@@ -124,6 +128,9 @@ export interface JobRecord {
   stderrBytes: number;
   stdoutTail: string;
   stderrTail: string;
+  /** Additive: whether the controller-side full log is complete, capped or failed. */
+  stdoutLog?: JobLogState;
+  stderrLog?: JobLogState;
   error?: string;
   /** Manifest pin held by the preparing controller until the supervisor starts the job. */
   pinId?: string;
@@ -142,7 +149,9 @@ export interface StartRequest {
   readonly sessionID: string;
   readonly workspace: string;
   readonly directory: string;
-  readonly target?: 'workspace' | 'scratch';
+  readonly target?: 'workspace' | 'scratch' | 'attached';
+  readonly attachment?: string;
+  readonly attachedRoot?: string;
   readonly host: JobHost;
   readonly argv: string[];
   readonly cwd?: string;
@@ -296,7 +305,10 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && isNonEmptyString(value.sessionID)
     && isNonEmptyString(value.workspace)
     && isNonEmptyString(value.directory)
-    && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch')
+    && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
+    && (value.attachment === undefined || isNonEmptyString(value.attachment))
+    && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+    && (value.target !== 'attached' || (isNonEmptyString(value.attachment) && isNonEmptyString(value.attachedRoot)))
     && isHost(value.host)
     && isStringArray(value.argv)
     && typeof value.state === 'string'
@@ -306,6 +318,8 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && isInteger(value.stderrBytes)
     && typeof value.stdoutTail === 'string'
     && typeof value.stderrTail === 'string'
+    && (value.stdoutLog === undefined || isLogState(value.stdoutLog))
+    && (value.stderrLog === undefined || isLogState(value.stderrLog))
     && isSupervisor(value.supervisor)
     && (value.cwd === undefined || typeof value.cwd === 'string')
     && (value.remoteJobId === undefined || typeof value.remoteJobId === 'string')
@@ -323,6 +337,24 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && (value.waiting === undefined || isWaiting(value.waiting));
 }
 
+function isAttachedRequest(value: Record<string, unknown>): boolean {
+  return isNonEmptyString(value.attachment)
+    && isNonEmptyString(value.attachedRoot)
+    && value.pinId === undefined
+    && value.pinExpiresAt === undefined
+    && value.expectedGeneration === undefined
+    && value.expectedManifestDigest === undefined
+    && value.preferReplica === undefined
+    && value.maxReplicas === undefined
+    && value.idleMs === undefined
+    && value.syncPolicy === undefined
+    && value.owner === undefined;
+}
+
+function isLogState(value: unknown): value is JobLogState {
+  return value === 'complete' || value === 'capped' || value === 'error';
+}
+
 function isWaiting(value: unknown): value is JobWaiting {
   if (!isRecord(value)) return false;
   return (value.reason === 'replica-capacity' || value.reason === 'pool-exhausted')
@@ -336,7 +368,10 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && isNonEmptyString(value.sessionID)
     && isNonEmptyString(value.workspace)
     && isNonEmptyString(value.directory)
-    && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch')
+    && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
+    && (value.attachment === undefined || isNonEmptyString(value.attachment))
+    && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+    && (value.target !== 'attached' || isAttachedRequest(value))
     && isHost(value.host)
     && isStringArray(value.argv)
     && (value.cwd === undefined || typeof value.cwd === 'string')

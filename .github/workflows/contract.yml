@@ -1,0 +1,26 @@
+name: contract
+
+on:
+  schedule:
+    # Daily: the latest OpenCode/OpenChamber must keep Tug's native overrides and plugin APIs.
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: npm ci
+      - name: Build the controller and the plugin bundle
+        run: npm run build
+      - name: Load the plugin into the latest OpenChamber's OpenCode server
+        run: npm run check:contract

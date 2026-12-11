@@ -1,8 +1,9 @@
 /** Tug configuration: global host registry plus project-scoped workspace selection.
  *
- * The legacy workspace-file shape is still accepted, but `tug init` no longer writes it.
- * Host definitions are machine/user configuration. A project only selects aliases and
- * carries its own excludes and optional remote-root overrides.
+ * A legacy workspace file (`tug.json`/`fleet.json`) is never loaded; 0.19 refuses it with
+ * `config-legacy` and an actionable `tug init` hint. Host definitions are machine/user
+ * configuration. A project only selects aliases and carries its own excludes and optional
+ * remote-root overrides.
  */
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -10,11 +11,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { TugError } from './errors.js';
-import { LEGACY_ROOT_BASE, LEGACY_WORKSPACE_FILE, WORKSPACE_FILE, configDirOverride } from './migrate.js';
+import { configDirOverride } from './env.js';
 import { assertAlias, assertRemoteRoot, assertSshTarget, assertTag, assertWorkspaceName } from './paths.js';
 import { endpointFields, endpointIdentity, normalizeIrohAddr, normalizeIrohNodeId, normalizeIrohRelay, } from './protocol/transport.js';
-const LEGACY_KEYS = new Set(['name', 'hosts', 'excludes', 'env', 'shell']);
-const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags', 'maxReplicas', 'replicaIdleHours']);
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
 const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours', 'attachments']);
 const IROH_KEYS = new Set(['kind', 'nodeId', 'relay', 'addrs']);
@@ -338,14 +337,11 @@ export function defaultWorkspaceName(cwd = process.cwd()) {
     return normalized || 'workspace';
 }
 export function loadConfig(cwd = process.cwd(), options = {}) {
-    const explicit = options.config ?? process.env.TUG_CONFIG;
-    if (explicit)
-        return loadLegacyConfig(path.resolve(cwd, explicit), options);
     const paths = configPaths(cwd, options);
     if (!fs.existsSync(paths.projectFile)) {
-        const legacy = legacyWorkspacePath(workspaceRoot(cwd));
+        const legacy = legacyWorkspacePath(paths.workspaceRoot);
         if (legacy)
-            return loadLegacyConfig(legacy, options);
+            throw legacyConfigError(legacy);
         throw new TugError('config-missing', `no Tug project configuration at ${paths.projectFile}`, {
             file: paths.projectFile,
             hint: 'run `tug init` in the project or call the `tug_init` tool to create it',
@@ -356,14 +352,11 @@ export function loadConfig(cwd = process.cwd(), options = {}) {
 export function loadConfigDocuments(cwd = process.cwd(), options = {}) {
     const paths = configPaths(cwd, options);
     const name = defaultWorkspaceName(paths.workspaceRoot);
-    const explicit = explicitConfigPath(options);
-    if (explicit) {
-        const file = path.resolve(cwd, explicit);
-        return documentsFromConfig(loadLegacyConfig(file), paths, file);
-    }
-    const legacy = legacyWorkspacePath(paths.workspaceRoot);
-    if (legacy && !fs.existsSync(paths.projectFile)) {
-        return documentsFromConfig(loadLegacyConfig(legacy), paths, legacy);
+    const hasProject = fs.existsSync(paths.projectFile);
+    if (!hasProject) {
+        const legacy = legacyWorkspacePath(paths.workspaceRoot);
+        if (legacy)
+            throw legacyConfigError(legacy);
     }
     // An editor view: each file is validated on its own so a project can be repaired while the
     // host registry is missing, and a missing project file gets a default form that saves into a
@@ -371,7 +364,6 @@ export function loadConfigDocuments(cwd = process.cwd(), options = {}) {
     const hosts = fs.existsSync(paths.hostsFile)
         ? readHostRegistry(paths.hostsFile, false)
         : emptyHostRegistry();
-    const hasProject = fs.existsSync(paths.projectFile);
     const project = hasProject
         ? readProjectConfig(paths.projectFile, false, name)
         : defaultProjectConfig(name);
@@ -379,9 +371,7 @@ export function loadConfigDocuments(cwd = process.cwd(), options = {}) {
         ...paths,
         hosts,
         project,
-        legacy: false,
         configMissing: !hasProject,
-        configSource: 'file',
         revision: configRevision(paths),
     };
 }
@@ -440,9 +430,7 @@ export function saveConfigDocuments(cwd, hosts, project, options = {}) {
         ...paths,
         hosts: registry,
         project: projectConfig,
-        legacy: false,
         configMissing: false,
-        configSource: 'file',
         revision: configRevision(paths),
     };
 }
@@ -507,9 +495,7 @@ export function initAttachedProject(cwd, options) {
         ...paths,
         hosts: registry,
         project,
-        legacy: false,
         configMissing: false,
-        configSource: 'file',
         revision: configRevision(paths),
     };
 }
@@ -557,70 +543,15 @@ export function initProjectConfig(cwd, options) {
             });
         }
     }
+    else if (options.scope !== 'name'
+        && !isOpenChamberInternalDirectory(paths.workspaceRoot)
+        && (options.scope === 'checkout' || Object.keys(registryHosts).length > 0)) {
+        // A project without a project file but with an existing host registry used the old
+        // implicit checkout identity. A stray legacy file is not read.
+        project = { ...defaultProjectConfig(name), scope: 'checkout' };
+    }
     else {
-        const legacy = legacyWorkspacePath(paths.workspaceRoot);
-        if (legacy) {
-            // Migrating rather than replacing: a legacy file keeps its name, hosts,
-            // roots, excludes, environment and shell until the user changes them.
-            const legacyConfig = loadLegacyConfig(legacy, options, options.force === true);
-            project = {
-                version: CONFIG_VERSION,
-                name: legacyConfig.name,
-                hosts: Object.keys(legacyConfig.hosts),
-                roots: Object.fromEntries(Object.entries(legacyConfig.hosts)
-                    .filter(([, host]) => host.root !== defaultRemoteRoot(legacyConfig.name))
-                    .map(([legacyAlias, host]) => [legacyAlias, host.root])),
-                excludes: [...legacyConfig.excludes],
-                env: { ...legacyConfig.env },
-                shell: legacyConfig.shell,
-            };
-            for (const [legacyAlias, legacyHost] of Object.entries(legacyConfig.hosts)) {
-                const entry = registryHosts[legacyAlias];
-                const legacyEndpoint = endpointFields(legacyHost.transport);
-                if (!('ssh' in legacyEndpoint)) {
-                    throw new TugError('config-invalid', 'a legacy tug.json host must be an SSH target');
-                }
-                const legacyPort = legacyEndpoint.port === 22 ? undefined : legacyEndpoint.port;
-                const merged = {
-                    ssh: legacyEndpoint.ssh,
-                    ...(legacyPort === undefined ? {} : { port: legacyPort }),
-                    ...(legacyHost.tags.length === 0 ? {} : { tags: [...legacyHost.tags] }),
-                    // A legacy file has no policy. Reusing an existing alias keeps the
-                    // shared allowlist instead of silently widening it.
-                    ...(entry?.allow === undefined ? {} : { allow: [...entry.allow] }),
-                    ...(entry?.maxReplicas === undefined && legacyHost.maxReplicas === DEFAULT_MAX_REPLICAS
-                        ? {}
-                        : { maxReplicas: entry?.maxReplicas ?? legacyHost.maxReplicas }),
-                    ...(entry?.replicaIdleHours === undefined && legacyHost.replicaIdleHours === DEFAULT_REPLICA_IDLE_HOURS
-                        ? {}
-                        : { replicaIdleHours: entry?.replicaIdleHours ?? legacyHost.replicaIdleHours }),
-                };
-                if (!entry) {
-                    registryHosts[legacyAlias] = merged;
-                }
-                else if (!('ssh' in entry)
-                    || entry.ssh !== legacyEndpoint.ssh
-                    || (entry.port ?? 22) !== legacyEndpoint.port) {
-                    if (!options.force) {
-                        throw new TugError('config-invalid', `legacy host ${JSON.stringify(legacyAlias)} conflicts with the shared registry`, {
-                            file: paths.hostsFile,
-                            hint: 'pass --force to rebind the shared host or resolve the registry entry first',
-                        });
-                    }
-                    registryHosts[legacyAlias] = merged;
-                }
-            }
-        }
-        else if (options.scope !== 'name'
-            && !isOpenChamberInternalDirectory(paths.workspaceRoot)
-            && (options.scope === 'checkout' || Object.keys(registryHosts).length > 0)) {
-            // A project without a project file but with an existing host registry used the old
-            // implicit checkout identity.
-            project = { ...defaultProjectConfig(name), scope: 'checkout' };
-        }
-        else {
-            project = defaultProjectConfig(name);
-        }
+        project = defaultProjectConfig(name);
     }
     if (options.scope !== undefined)
         project = { ...project, scope: options.scope };
@@ -668,7 +599,7 @@ export function initProjectConfig(cwd, options) {
     }
     const hosts = { version: CONFIG_VERSION, hosts: registryHosts };
     // Keep an existing allowlist explicit and extend it; a project that follows
-    // the whole registry stays implicit. A legacy migration keeps its host list.
+    // the whole registry stays implicit.
     const explicit = project.hosts !== undefined && project.hosts.length > 0 ? new Set(project.hosts) : null;
     explicit?.add(alias);
     const { hosts: _previousHosts, ...projectBase } = project;
@@ -692,8 +623,6 @@ export function initProjectConfig(cwd, options) {
         ...paths,
         hosts,
         project: projectConfig,
-        legacy: false,
-        configSource: 'file',
         revision: configRevision(paths),
     };
 }
@@ -723,10 +652,6 @@ export async function createProjectFromRegistry(cwd = process.cwd(), options = {
     }
     if (isOpenChamberInternalDirectory(paths.workspaceRoot)) {
         throw new TugError('config-invalid', 'an OpenChamber internal chat directory cannot be a Tug project', { hint: 'use target="scratch" for scratch work, or open a project directory' });
-    }
-    const legacy = legacyWorkspacePath(paths.workspaceRoot);
-    if (legacy) {
-        throw new TugError('config-invalid', `${path.basename(legacy)} is a legacy workspace file and is not migrated by tug_init`, { file: legacy, hint: 'run `tug init --host <alias> --ssh <user@host>` in the project to migrate it' });
     }
     const registry = readHostRegistry(paths.hostsFile, false);
     const name = defaultWorkspaceName(paths.workspaceRoot);
@@ -866,13 +791,6 @@ function writeProjectExclusive(file, value) {
 }
 function configRevision(paths) {
     const files = [paths.hostsFile, paths.projectFile];
-    // While a legacy file is still the active view, its contents are part of the
-    // revision too; otherwise a stale panel could overwrite a changed legacy file.
-    if (!fs.existsSync(paths.projectFile)) {
-        const legacy = legacyWorkspacePath(paths.workspaceRoot);
-        if (legacy)
-            files.push(legacy);
-    }
     const hash = crypto.createHash('sha256');
     for (const file of files) {
         hash.update(path.basename(file)).update('\0');
@@ -1024,78 +942,6 @@ function loadSplitConfig(paths) {
         shell: project.shell,
         projectId: paths.projectId,
         source: 'project',
-    };
-}
-function loadLegacyConfig(file, options = {}, allowConflict = false) {
-    let raw;
-    try {
-        raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    }
-    catch (error) {
-        const reason = error instanceof Error ? error.message : String(error);
-        throw new TugError('config-invalid', `${path.basename(file)} is not valid JSON: ${reason}`, { file });
-    }
-    const top = asRecord(raw, path.basename(file));
-    rejectUnknown(top, LEGACY_KEYS, 'top-level');
-    const name = assertWorkspaceName(requireString(top, 'name', 'top-level'));
-    const dir = path.dirname(file);
-    const hostsRaw = asRecord(top.hosts, 'hosts');
-    const aliases = Object.keys(hostsRaw);
-    if (aliases.length === 0)
-        throw new TugError('config-invalid', 'hosts must declare at least one host');
-    // A legacy workspace file does not carry an allowlist. When a shared
-    // registry exists, its policy still applies to aliases it knows about.
-    const registryFile = path.join(configDirOf(options), 'hosts.json');
-    const registry = fs.existsSync(registryFile)
-        ? readHostRegistry(registryFile, false)
-        : emptyHostRegistry();
-    const hosts = {};
-    for (const alias of aliases) {
-        assertAlias(alias);
-        const entry = asRecord(hostsRaw[alias], `hosts.${alias}`);
-        rejectUnknown(entry, LEGACY_HOST_KEYS, `hosts.${alias}`);
-        const ssh = assertSshTarget(requireString(entry, 'ssh', `hosts.${alias}`));
-        const port = entry.port === undefined ? 22 : requirePort(entry.port, `hosts.${alias}.port`);
-        const rootBase = path.basename(file) === LEGACY_WORKSPACE_FILE ? LEGACY_ROOT_BASE : undefined;
-        const root = entry.root === undefined
-            ? defaultRemoteRoot(name, rootBase)
-            : assertRemoteRoot(requireString(entry, 'root', `hosts.${alias}`));
-        const tags = readTags(entry.tags, `hosts.${alias}.tags`);
-        const registered = registry.hosts[alias];
-        if (registered
-            && (!('ssh' in registered) || registered.ssh !== ssh || (registered.port ?? 22) !== port)
-            && !allowConflict) {
-            throw new TugError('config-invalid', `legacy host ${JSON.stringify(alias)} conflicts with the shared registry target`, {
-                file,
-                hint: 'run `tug init --force` to migrate the legacy target, or align the shared registry entry first',
-            });
-        }
-        const allow = registered?.allow;
-        const maxReplicas = entry.maxReplicas === undefined
-            ? registered?.maxReplicas ?? DEFAULT_MAX_REPLICAS
-            : requireMaxReplicas(entry.maxReplicas, `hosts.${alias}.maxReplicas`);
-        const replicaIdleHours = entry.replicaIdleHours === undefined
-            ? registered?.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS
-            : requireReplicaIdleHours(entry.replicaIdleHours, `hosts.${alias}.replicaIdleHours`);
-        hosts[alias] = resolveHost(alias, {
-            ssh,
-            port,
-            tags,
-            ...(allow === undefined ? {} : { allow: [...allow] }),
-            maxReplicas,
-            replicaIdleHours,
-        }, root);
-    }
-    return {
-        name,
-        label: name,
-        dir,
-        file,
-        hosts,
-        excludes: readExcludes(top),
-        env: readEnv(top),
-        shell: readShell(top),
-        source: 'legacy',
     };
 }
 function readHostRegistry(file, missingEmpty) {
@@ -1357,46 +1203,6 @@ function validateProjectSelection(project, registry, paths) {
         });
     }
 }
-function documentsFromConfig(config, paths, sourceFile) {
-    const hosts = {};
-    const roots = {};
-    for (const [alias, host] of Object.entries(config.hosts)) {
-        const endpoint = endpointFields(host.transport);
-        const common = {
-            ...(host.tags.length === 0 ? {} : { tags: [...host.tags] }),
-            ...(host.allow === undefined ? {} : { allow: [...host.allow] }),
-            ...(host.maxReplicas === DEFAULT_MAX_REPLICAS ? {} : { maxReplicas: host.maxReplicas }),
-            ...(host.replicaIdleHours === DEFAULT_REPLICA_IDLE_HOURS ? {} : { replicaIdleHours: host.replicaIdleHours }),
-        };
-        hosts[alias] = 'ssh' in endpoint
-            ? {
-                ssh: endpoint.ssh,
-                ...(endpoint.port === 22 ? {} : { port: endpoint.port }),
-                ...common,
-            }
-            : { transport: endpoint.transport, ...common };
-        if (host.root !== defaultRemoteRoot(config.name))
-            roots[alias] = host.root;
-    }
-    return {
-        ...paths,
-        hosts: { version: CONFIG_VERSION, hosts },
-        project: {
-            version: CONFIG_VERSION,
-            name: config.name,
-            hosts: Object.keys(config.hosts),
-            roots,
-            excludes: [...config.excludes],
-            env: { ...config.env },
-            shell: config.shell,
-        },
-        legacy: config.source === 'legacy'
-            || (sourceFile !== null
-                && (path.basename(sourceFile) === WORKSPACE_FILE || path.basename(sourceFile) === LEGACY_WORKSPACE_FILE)),
-        configSource: config.source === 'legacy' ? 'legacy' : 'file',
-        revision: configRevision(paths),
-    };
-}
 function emptyHostRegistry() {
     return { version: CONFIG_VERSION, hosts: {} };
 }
@@ -1410,16 +1216,39 @@ function defaultProjectConfig(name) {
         shell: 'bash',
     };
 }
-function explicitConfigPath(options) {
-    return options.config ?? process.env.TUG_CONFIG ?? null;
-}
+export const LEGACY_WORKSPACE_FILES = ['tug.json', 'fleet.json'];
 function legacyWorkspacePath(root) {
-    for (const name of [WORKSPACE_FILE, LEGACY_WORKSPACE_FILE]) {
+    for (const name of LEGACY_WORKSPACE_FILES) {
         const file = path.join(root, name);
         if (fs.existsSync(file))
             return file;
     }
     return null;
+}
+/** Read a legacy file only to make the refusal actionable; never load its settings. */
+function legacyInitHint(file) {
+    try {
+        const value = JSON.parse(fs.readFileSync(file, 'utf8'));
+        const alias = Object.keys(value.hosts ?? {})[0];
+        const host = alias === undefined ? undefined : value.hosts?.[alias];
+        return {
+            alias: alias !== undefined && /^[A-Za-z0-9._-]+$/.test(alias) ? alias : '<alias>',
+            ssh: typeof host?.ssh === 'string' && host.ssh.length > 0 ? host.ssh : 'user@host',
+            ...(typeof host?.root === 'string' && host.root.length > 0 ? { root: host.root } : {}),
+        };
+    }
+    catch {
+        return { alias: '<alias>', ssh: 'user@host' };
+    }
+}
+function legacyConfigError(file) {
+    const hint = legacyInitHint(file);
+    const name = path.basename(file);
+    const root = hint.root === undefined ? '' : ` --root ${hint.root}`;
+    return new TugError('config-legacy', `${name} is a legacy workspace file and 0.19 no longer reads it`, {
+        file,
+        hint: `run \`tug init --host ${hint.alias}\` (hosts already in the registry) or \`tug init --host ${hint.alias} --ssh ${hint.ssh}${root}\`, then delete ${name}`,
+    });
 }
 function readJson(file) {
     try {

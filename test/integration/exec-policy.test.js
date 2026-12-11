@@ -140,7 +140,7 @@ describe('policy-bound exec', { skip: !available && `agent binary not built at $
       });
       assert.equal(result.state, 'succeeded');
       assert.equal(result.replicaId, second.replicaId);
-      assert.equal(result.exec.stdout.toString('utf8'), 'BLOB\n');
+      assert.equal(result.exec.stdout.head, 'BLOB\n');
       assert.equal(fs.readFileSync(path.join(replicaRoot, 'cache/blob'), 'utf8'), 'BLOB\n');
       assert.equal(fs.existsSync(path.join(replicaRoot, 'stray.txt')), false, 'a non-excluded stray is swept');
     } finally {

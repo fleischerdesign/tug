@@ -25,9 +25,11 @@ jobs:
           node-version: ${{ matrix.node }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
       - name: Rust format
         run: cargo fmt --manifest-path agent/Cargo.toml -- --check
+      - name: Rust clippy
+        run: cargo clippy --manifest-path agent/Cargo.toml --all-targets -- -D warnings
       - name: Rust tests
         run: cargo test --manifest-path agent/Cargo.toml
       - name: Build agent
@@ -89,30 +91,15 @@ jobs:
           sha256sum --check --ignore-missing SHA256SUMS
           mv fleet-agent-x86_64-unknown-linux-gnu tug-agent-x86_64-unknown-linux-gnu
           chmod +x tug-agent-x86_64-unknown-linux-gnu
-      - name: Download the v0.15.0 agent
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/previous-015"
-          gh release download v0.15.0 \
-            --repo "$GITHUB_REPOSITORY" \
-            --pattern 'fleet-agent-x86_64-unknown-linux-gnu' \
-            --pattern SHA256SUMS \
-            --dir "$RUNNER_TEMP/previous-015"
-          cd "$RUNNER_TEMP/previous-015"
-          sha256sum --check --ignore-missing SHA256SUMS
-          mv fleet-agent-x86_64-unknown-linux-gnu tug-agent-x86_64-unknown-linux-gnu
-          chmod +x tug-agent-x86_64-unknown-linux-gnu
       - name: Build
         run: |
           npm ci
           npm run build
           cargo build --manifest-path agent/Cargo.toml
-      - name: State migrations survive 0.12 and 0.15 agents
+      - name: State migrations survive a 0.12 agent
         env:
           TUG_AGENT_BIN: agent/target/debug/tug-agent
           TUG_AGENT_PREV_BIN: ${{ runner.temp }}/previous-release/tug-agent-x86_64-unknown-linux-gnu
-          TUG_AGENT_015_BIN: ${{ runner.temp }}/previous-015/tug-agent-x86_64-unknown-linux-gnu
         run: node --test test/integration/migration.test.js
 
   nix:
@@ -125,3 +112,41 @@ jobs:
       - name: Run the declared flake gate
         run: nix flake check --max-jobs 1 --print-build-logs
 
+  # Portability is a product requirement: the controller, the plugin bundle and the agent build
+  # and test suite must pass on macOS.
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the agent
+        run: cargo build --locked --manifest-path agent/Cargo.toml
+      - name: Agent tests
+        run: cargo test --locked --manifest-path agent/Cargo.toml
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: npm ci
+      - name: Node controller tests
+        env:
+          TUG_AGENT_BIN: agent/target/debug/tug-agent
+          TUG_REQUIRE_BUN: '1'
+          TUG_BUN_VERSION: '1.4.4'
+        run: npm test
+      - name: Check the extension package against the OpenChamber SDK
+        run: npm run check:extension
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit the agent lockfile
+        run: cargo audit --file agent/Cargo.lock
+      - name: Audit the transport lockfile
+        run: cargo audit --file transport/Cargo.lock

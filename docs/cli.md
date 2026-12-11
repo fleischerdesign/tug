@@ -5,7 +5,6 @@ tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME]
 tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...
            [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]
 tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--force]
-tug init ... --workspace-file       # opt-in legacy tug.json in the repository
 tug default [<project-dir>] [--clear] [--json]
 tug doctor [--host <alias>] [--agent-path PATH]
 tug hosts [--tag a,b] [--json]
@@ -47,27 +46,24 @@ previous remote URL or 32-hex project id; the source remains in place. A fresh p
 `--excludes` (use `--excludes ""` for an empty list); Tug never invents a default. An equivalent
 remote spelling of the current `origin` is found automatically and its settings copied. The written
 file is always `scope: "checkout"` and carries no per-host roots. A name-scoped `from` source is
-refused unless `--force` is given. A legacy `tug.json` is not migrated by the self-init path; use
-the host-registration form. An OpenChamber internal chat directory is refused; use scratch or open a
-project. The tool form (`tug_init`) has the same selection but no `--ssh`, `--node`, `--root`,
+refused unless `--force` is given. `tug init` creates the split project beside a stray legacy
+`tug.json`/`fleet.json`; loading configuration refuses that file until the project exists. An
+OpenChamber internal chat directory is refused; use scratch or open a project. The tool form (`tug_init`) has the same selection but no `--ssh`, `--node`, `--root`,
 `--name`, `--scope`, `--force` or directory argument.
 `--scope name` creates one shared replica identity; the default for a project initialized over an
-existing host registry is `checkout`, and a fresh project with no legacy configuration uses its
+existing host registry is `checkout`, and a fresh project with no existing host registry uses its
 `name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity
 `defaultWorkspaceName + 10-hex digest of projectId+root`, so state created by the old derived view
 is found again. A former derived project no longer excludes `.git/` or `.direnv/` implicitly after
-`tug init`; list the excludes the remote tree needs. An existing legacy `tug.json` is migrated
-with its name, hosts, roots, excludes, environment and shell intact, so its excludes are kept. A second
-`tug init` that would change an existing project's recorded `name` or `scope` is refused with
-`config-invalid` unless `--force` is passed; adding or selecting hosts stays allowed.
-Use `--workspace-file` only when a repository-local legacy file is
-explicitly wanted; it is written at the workspace root even from a subdirectory.
-`--tag` adds host capabilities such as `linux,gpu`; `tug hosts` lists them and `tug run` can
-select a host by tags.
+`tug init`; list the excludes the remote tree needs. A second `tug init` that would change an
+existing project's recorded `name` or `scope` is refused with `config-invalid` unless `--force` is
+passed; adding or selecting hosts stays allowed. `--workspace-file` was removed in 0.19 and fails
+with `config-legacy`. `--tag` adds host capabilities such as `linux,gpu`; `tug hosts` lists them
+and `tug run` can select a host by tags.
 
 `tug default <project-dir>` sets the project that Tug uses when OpenChamber opens a chat without
 a project. The value lives in `defaults.json`; it is not written into the repository and is not a
-`tug.json`. `tug default` shows it, `tug default --clear` removes it. `tug_hosts` still lists
+`project.json`. `tug default` shows it, `tug default --clear` removes it. `tug_hosts` still lists
 the global registry when no default is set.
 
 ## Attached source
@@ -163,6 +159,10 @@ unless `--overwrite` is given. A download or fetch from a workspace with more th
 requires `--replica N`; the text output names the replica. With exactly one replica the id may be
 omitted. Old agents have only replica 0. `fetch --scratch` reads the same unmanaged scratch space
 as upload/exec, including migration of old managed scratch state.
+
+`--config` and `TUG_CONFIG` were removed in 0.19 and fail at startup, as does every `FLEET_*`
+environment variable; unset the old name. `--config-dir` with the split `hosts.json` and
+`workspaces/<project-id>.json` files is the only configuration override.
 
 Flag values are fail-closed: `--apply=false` is an error, not a fallback to auto, `--plan-token`
 needs a token, `tug sync` rejects `--sync`/positionals, duplicate flags are refused, and `--sync`

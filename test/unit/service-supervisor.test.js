@@ -5,6 +5,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
+import { SUPERVISOR_PROTOCOL } from '../../dist/jobs/protocol.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-service-supervisor-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -70,7 +71,7 @@ describe('Tug service supervisor launcher', () => {
         if (!fs.existsSync(file)) return null;
         return JSON.parse(fs.readFileSync(file, 'utf8'));
       }, 15_000, 'first supervisor discovery');
-      assert.equal(first.protocol, 3);
+      assert.equal(first.protocol, SUPERVISOR_PROTOCOL);
       assert.equal(first.pid > 0, true);
       supervisorPids.push(first.pid);
 
@@ -84,7 +85,7 @@ describe('Tug service supervisor launcher', () => {
       }, 20_000, 'replacement supervisor');
       supervisorPids.push(second.pid);
       assert.notEqual(second.pid, first.pid);
-      assert.equal(second.protocol, 3);
+      assert.equal(second.protocol, SUPERVISOR_PROTOCOL);
     } finally {
       try {
         const file = path.join(stateRoot, 'supervisor.json');

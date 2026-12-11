@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { compileMatcherDigest } from '../../dist/protocol/operations.js';
+import { canonicalPath } from '../helpers/paths.js';
 import {
   connectProcess,
   downloadFile,
@@ -19,7 +20,7 @@ import {
 
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-v1-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-v1-')));
 const source = path.join(base, 'source');
 const replica = path.join(base, 'replica');
 const state = path.join(base, 'state');
@@ -27,7 +28,6 @@ const state = path.join(base, 'state');
 process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(source, { recursive: true });
 fs.mkdirSync(state, { recursive: true });
-fs.writeFileSync(path.join(source, 'tug.json'), JSON.stringify({ name: 'v1-test' }));
 fs.mkdirSync(path.join(source, 'src'), { recursive: true });
 fs.writeFileSync(path.join(source, 'src/app.txt'), 'hello v1\n');
 fs.mkdirSync(path.join(source, 'target'), { recursive: true });
@@ -226,8 +226,8 @@ describe('tug.agent.v1 controller', { skip: !available && `agent binary not buil
     });
     assert.equal(result.state, 'failed');
     assert.equal(result.exitCode, 3);
-    assert.equal(result.stdout.toString(), 'hello v1\n');
-    assert.equal(result.stderr.toString(), 'err');
+    assert.equal(result.stdout.head, 'hello v1\n');
+    assert.equal(result.stderr.head, 'err');
   });
 
   test('starts a background exec, reports progress and cancels it through the protocol', async () => {

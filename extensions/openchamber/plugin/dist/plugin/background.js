@@ -30,6 +30,9 @@ export class BackgroundJobs {
         }
         if (detached)
             return detached;
+        if (input.target === 'attached') {
+            throw new AgentError('SUPERVISOR_UNAVAILABLE', 'the detached supervisor is unavailable or draining; an attached background job cannot use the in-process fallback. Retry when the supervisor is running.', true);
+        }
         // The runtime-bound path claims immediately, so the preparatory pin is no
         // longer needed; an in-process job never waits in a detached queue.
         await this.releasePin(input);
@@ -52,6 +55,9 @@ export class BackgroundJobs {
             const reason = error instanceof Error ? error.message : String(error);
             this.warn(`[tug] unpin ${input.pinId} failed for ${input.host.alias}: ${reason}`);
         }
+    }
+    async readLog(jobId, sessionID, stream, offset, limit) {
+        return this.supervised.readLog(jobId, sessionID, stream, offset, limit);
     }
     async status(jobId, sessionID) {
         const detached = await this.supervised.status(jobId, sessionID);

@@ -49,7 +49,7 @@ explicit empty array denies every operation.
 
 The registry must define at least one host. Unknown keys are an error. File mode is `0600`.
 `maxReplicas` and `replicaIdleHours` are the defaults every controller claim carries to
-`replica.claim`; a legacy `tug.json` may set them on a host entry too. `maxReplicas` is a hard
+`replica.claim`. `maxReplicas` is a hard
 bound: values above 16 are rejected, never silently reduced. `replicaIdleHours` is the default
 eviction age; a caller may override it per claim (`idleMs`). Eviction is opportunistic at claim
 time, never a background timer: idle counts from the last recorded claim or release, held replicas
@@ -58,8 +58,7 @@ the agent is killed before it records a release, the claim time remains the last
 replica can become eligible sooner than a full idle period after the job ended; a dropped transport
 connection ends in EOF and records the release normally. Replicas above a lowered cap are evicted
 by the same claim-time sweep. Leftover trash from an interrupted sweep is reclaimed by a later
-sweep. Reusing an existing registry
-alias in a legacy file keeps the registry's policy unless the legacy entry names its own value.
+sweep.
 
 ### iroh endpoints
 
@@ -103,8 +102,8 @@ must not also carry `ssh` or `port`; a mixed entry is a configuration error.
 
 `nodeId` is the endpoint identity: plan tokens, supervisor admission and endpoint-bound approvals
 use `iroh:<nodeId>`. `relay` and `addrs` are routing hints only; changing them never invalidates a
-plan token or an admission key. The legacy `tug.json` remains SSH-only and rejects a `transport`
-entry. A host that changes between SSH and iroh is a different target and needs `tug init --force`.
+plan token or an admission key. A host that changes between SSH and iroh is a different target and
+needs `tug init --force`.
 
 The controller runs a per-session `tug-iroh` helper that bridges one QUIC stream to the agent's
 stdio. Resolve it from `TUG_IROH_BIN` (a relative value is resolved against the working
@@ -117,8 +116,8 @@ tug init --host edge --node 0123…cdef --tag linux --root /srv/tug
 ```
 
 The host-registration form of `tug init` accepts either `--ssh`/`--port` or
-`--node`/`--relay`/`--addr`, never both. `--addr` may be repeated; `--workspace-file` remains the
-legacy SSH-only form. The self-init form (`--host <existing alias>` without a target, or
+`--node`/`--relay`/`--addr`, never both. `--addr` may be repeated. The self-init form (`--host
+<existing alias>` without a target, or
 `--requires`/`--from`/`--excludes`) is described under project identity below.
 
 ## Attached sources
@@ -170,6 +169,13 @@ complete environment of the remote shell: without `env.PATH` the shell has no PA
 shell may substitute its own fallback. `rg` and `find` above are examples; the host must actually
 provide the binaries a clause names.
 
+The attached `grep`, `glob` and directory-listing wrappers parse NUL records while the remote
+command is still running. They stop adding records at cap+1, send `exec.cancel`, and keep draining
+to `stream.end`; the result carries `truncated:true` and `reason:"cap"`. A 16 MiB backstop and the
+existing 60 s search budget do the same and report `reason:"cap"` or `reason:"timeout"`; a timeout
+returns the partial result instead of an error. Results are in traversal order, not the native
+mtime order. A 0 exit is not required after a cancellation.
+
 `tug status` does not report local files shadowed by the attached tree. Paths under D still route
 to the attachment; the omission is reporting-only. The native `patch` tool is refused for remote
 paths; use `write`/`edit` or the shell.
@@ -184,6 +190,70 @@ In an attached project `tug_read`, `tug_write`, `tug_download` and `tug_fetch` w
 with `background:true` starts an attached background job and returns its id; fetch the output with
 `tug_job_status`.
 
+### AOSP build tree (example)
+
+The following is an example, not a default. An AOSP checkout keeps its build environment in the
+project `env` map, because a remote shell starts with exactly that environment, and searches skip
+the generated trees with static clause elements.
+
+```json
+{
+  "version": 1,
+  "name": "aosp",
+  "source": { "kind": "attached", "host": "worker", "attachment": "aosp" },
+  "env": {
+    "PATH": "/usr/bin:/bin",
+    "JAVA_HOME": "/usr/lib/jvm/java-21-openjdk-amd64",
+    "USER": "builder",
+    "LC_ALL": "C.UTF-8",
+    "CCACHE_DIR": "/srv/ccache",
+    "CCACHE_BASEDIR": "/srv/aosp",
+    "USE_CCACHE": "1",
+    "OUT_DIR": "out"
+  },
+  "shell": "bash",
+  "search": {
+    "grep": { "argv": ["rg", "--null", "--line-number", "--no-heading", "--color=never",
+                       "--glob", "!out/**", "--glob", "!.repo/**", "-e", "{pattern}"],
+              "include": ["--glob", "{include}"], "path": ["--", "{path}"], "noMatchExit": 1,
+              "literal": ["-F"], "caseInsensitive": ["-i"] },
+    "glob": { "argv": ["rg", "--files", "--null", "--glob", "!out/**", "--glob", "!.repo/**"],
+              "pattern": ["--glob", "{pattern}"], "path": ["--", "{path}"],
+              "hidden": ["--hidden"] },
+    "list": { "argv": ["find", "{path}", "-maxdepth", "1", "-print0"] }
+  }
+}
+```
+
+`out/` and `.repo/` are skipped by these search clauses only; an attached project has no
+`excludes` list, and the wrappers never delete or rewrite the remote tree. A build is one shell
+call: `background:true` returns a job id immediately, `timeout` is the remote command's own budget
+in milliseconds, and `tug_job_status` returns output without waiting for the build to finish. The
+command below is an example for that host; `m` and `soong_ui` read the environment above.
+
+```json
+{
+  "command": "source build/envsetup.sh && lunch aosp_arm64-trunk_staging-userdebug && m -j\"$(nproc)\"",
+  "background": true,
+  "timeout": 14400000
+}
+```
+
+The project's `AGENTS.md` can repeat the operational rules for the model. This snippet is an
+example, not a Tug file:
+
+```markdown
+- This project is attached. `read`, `write`, `edit`, `glob`, `grep` and `shell` address the remote
+  tree; other absolute paths are local to the controller.
+- Read a file before editing it. If a write or edit returns `CONTENT_CHANGED`, read it again and
+  retry from the fresh digest instead of forcing the old content.
+- Start long builds (`m`, `ninja`, `soong_ui`) as one `shell` call with `background:true` and a
+  generous `timeout`; check `tug_job_status` instead of keeping the turn open.
+- The build environment is the project `env` map. Change it in the project file, not inside the
+  build command, so every step sees the same `JAVA_HOME`, `USER`, `LC_ALL`, `CCACHE_*` and
+  `OUT_DIR`.
+```
+
 ## Project configuration
 
 Machines belong to the host registry, not to a project. A project describes what it needs and owns
@@ -196,7 +266,7 @@ a default project form with the existing host registry so the first save can cre
 file without dropping hosts other projects use.
 
 `tug init` and `tug_init` write `workspaces/<project-id>.json` and never the repository. A fresh
-project with no legacy configuration and no existing host registry keeps the plain `name` scope. A
+project with no existing host registry keeps the plain `name` scope. A
 project initialized over an existing host registry, or with
 `--scope checkout`, stores `scope: "checkout"`: the settings file is shared by clones, but each
 checkout computes its own workspace id and root. That id is
@@ -250,8 +320,8 @@ host that survives the selection. `requires` is the preferred restriction: it sa
 needs, so a machine added later with the same tags becomes eligible without editing the project.
 
 `tug init` registers the machine globally and writes no `hosts` allowlist for a new project, so
-the project follows the registry. Migrating a legacy `tug.json` preserves its explicit host list,
-and `tug init` in a project that already has an allowlist adds the named machine to it.
+the project follows the registry. `tug init` in a project that already has an allowlist adds the
+named machine to it.
 
 Adding a host to the registry extends every project without an allowlist; a project with one is
 unchanged. Removing a host is refused while another project names it in `hosts` or `roots`;
@@ -299,9 +369,9 @@ registry. An unknown alias or tag is an error. The create is exclusive: mode `06
 file linked into place, and concurrent calls produce one `created: true` and one `created: false`.
 
 The tool asks for the dedicated `tug.init` permission before writing; a denial leaves no file. An
-existing project file is returned unchanged and asks for no permission. A legacy `tug.json` is
-refused and points to the CLI migration; an OpenChamber internal chat directory is refused and
-points to scratch.
+existing project file is returned unchanged and asks for no permission. `tug_init` creates the
+project beside a stray legacy file; loading configuration refuses that file until the project
+exists. An OpenChamber internal chat directory is refused and points to scratch.
 
 Use `--scope name` when a team intentionally wants one identity across checkouts. That remains a
 human-only CLI decision, as do host registration, retargeting, `allow`/pool limits, `--adopt`,
@@ -329,9 +399,6 @@ The default is a real project directory; Tug loads that project's normal split c
 It is consulted **only** for OpenChamber internal chat directories. A real project without Tug
 configuration is `CONFIG_MISSING` until `tug init` or `tug_init`; it never borrows another project.
 `tug_hosts` and `tug_jobs` also work in a projectless chat without a default.
-
-`tug.json` is not part of this. It remains a legacy fallback for old checkouts and is never
-written by `tug init`.
 
 ## Scratch and ad-hoc transfers
 
@@ -370,6 +437,15 @@ controller use the only replica. With more than one replica and no id the read i
 `REPLICA_REQUIRED` and the replica list instead of silently reading replica 0. A transfer into a replica root is outside the sync manifest and therefore not
 tracked by the next workspace sync.
 
+On the local side a transfer path is authorized and opened by its real path: a symlinked parent,
+including the OS's own `/var` and `/tmp` aliases, resolves to the canonical directory, and the
+permission descriptor, `expectedTarget` and the file actually opened all use that canonical path.
+A source symlink resolves to the canonical regular file; a symlink at the final **destination**
+component is still `PATH_UNSAFE`. The parent `dev`/`ino` binding and the pre-write recheck remain
+the protection against a redirect between approval and write, and they now bind the real parent.
+The remote rules above are unchanged: the agent still refuses a remote path that traverses or ends
+in a symlink.
+
 The workspace's `status`, `sync plan`, `sync inspect`/recovery inspection and `fetch` paths are
 read-only. A plan is a read-only preview, works even before the first apply, and never writes a
 transaction journal. On a host without a replica these paths report that it does not exist; they
@@ -378,36 +454,23 @@ replica.
 
 ## Resolution order
 
-1. `--config <file>` (legacy full configuration)
-2. `TUG_CONFIG` (legacy full configuration)
-3. the split project configuration above
-4. `tug.json` in the workspace (legacy full configuration, until a split project config exists)
-5. for an OpenChamber internal chat directory only: the default project from `defaults.json`
+1. the split project configuration above, keyed by the project id
+2. for an OpenChamber internal chat directory only: the default project from `defaults.json`
 
-The legacy shape is accepted for migration:
+`--config` and `TUG_CONFIG` were removed in 0.19 and fail at startup. So does every `FLEET_*`
+environment variable; unset it and use the `TUG_*` spelling.
 
-```json
-{
-  "name": "my-project",
-  "hosts": {
-    "workstation": {
-      "ssh": "philipp@10.10.100.20",
-      "port": 22,
-      "root": "/home/philipp/replicas/my-project"
-    }
-  },
-  "excludes": ["target/"]
-}
-```
+## Legacy workspace files
 
-`tug init` writes the split format. When a legacy `tug.json` exists and no split project
-configuration does, it migrates instead of replacing: the name, hosts, replica roots, excludes,
-environment and shell are preserved. Selecting an alias that already exists in the shared registry
-only adds it to the project; `--force` replaces its SSH target but preserves an existing
-`allow` list. A legacy alias also inherits the shared allowlist when one exists; if the legacy file
-names a different SSH target than the shared registry, loading refuses until `tug init --force`
-migrates the conflict. `tug init --workspace-file` is the
-explicit opt-in for the legacy file and writes it at the workspace root.
+`tug.json` and `fleet.json` are no longer read. When no split project file exists and either file is
+present in the project root, loading reports `config-legacy` and names the file. The hint is built
+from the legacy file's first host but the file is never loaded: run `tug init --host <alias>` when
+the host is already in the registry, or `tug init --host <alias> --ssh <user@host>` (plus `--root`
+when the legacy file records one), then delete the file. `tug init` itself creates the split project
+beside the legacy file; after that the legacy file is ignored, so deleting it is only cleanup.
+
+No settings migrate automatically. A set `TUG_CONFIG`, `--config` or any `FLEET_*` variable is a
+startup error, not a fallback.
 
 The OpenChamber panel saves the split format locally and never writes to the repository. It loads
 both documents independently, so a new project keeps the existing host registry and a project with a

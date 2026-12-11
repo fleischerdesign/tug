@@ -99,8 +99,8 @@ keep secrets out of it.
 
 ## Rollback after a crash-downgrade
 
-A 0.14 controller cannot read a protocol-3 supervisor lock and cannot clear it. After downgrading
-from a protocol-3 release, remove `supervisor.lock` from the controller's state root by hand:
+A 0.14 controller cannot read a protocol-3 or protocol-4 supervisor lock and cannot clear it. After
+downgrading from a protocol-3 or protocol-4 release, remove `supervisor.lock` from the controller's state root by hand:
 
 ```sh
 rm "${TUG_STATE_DIR:-$HOME/.local/state/tug}/supervisor.lock"

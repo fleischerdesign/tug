@@ -1,3 +1,4 @@
+import { outputText } from './protocol/output.js';
 import { hostAllows } from './config.js';
 import type { HostConfig } from './config.js';
 import { execCommand, poolStatus } from './protocol/operations.js';
@@ -252,7 +253,7 @@ export async function inspectProcesses(
     if (result.state !== 'succeeded' || result.exitCode !== 0) {
       return unavailableProcessReport(`scan ${result.state}${result.exitCode === null ? '' : ` (exit ${result.exitCode})`}`);
     }
-    scan = parseProcessScan(result.stdout.toString('utf8'));
+    scan = parseProcessScan(outputText(result.stdout));
   } catch (error) {
     return unavailableProcessReport(error instanceof Error ? error.message : String(error));
   }

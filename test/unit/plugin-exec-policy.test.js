@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import plugin from '../../dist/plugin/index.js';
+import { writeProject } from '../helpers/config.js';
 
 const agent = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
 const available = fs.existsSync(agent);
@@ -37,9 +38,9 @@ function environment() {
     version: 1,
     hosts: { local: { ssh: 'u@local', port: 22 } },
   });
-  writeJson(path.join(workspace, 'tug.json'), {
+  writeProject(workspace, configDir, {
     name: 'plugin-exec',
-    hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
+    roots: { local: remoteRoot },
     excludes: ['cache/'],
     env: {},
     shell: 'bash',

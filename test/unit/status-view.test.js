@@ -98,8 +98,10 @@ test('the truncation note fits inside the row budget', () => {
     fallbackLabel: null,
     probes: Array.from({ length: 12 }, (_, index) => ready(`host-${index}`)),
     hidden: 8,
+    routing: { state: 'degraded', missing: ['read'] },
   }));
   assert.ok(view.rows.length <= 16);
+  assert.ok(view.rows.some((row) => row.id === 'routing'));
   const last = view.rows.at(-1);
   assert.equal(last.id, 'limited');
   assert.match(last.text, /Showing 12 of 20 hosts/);
@@ -133,4 +135,28 @@ test('an attached probe row passes the SDK schema for every identity', () => {
     assert.equal(view.rows[0].value, label);
     assert.equal(view.rows[0].dot, state.tone);
   }
+});
+
+test('a degraded routing status adds one warning note', () => {
+  const view = assertContract(statusView({
+    kind: 'hosts',
+    fallbackLabel: null,
+    probes: [ready('worker')],
+    hidden: 0,
+    routing: { state: 'degraded', missing: ['read', 'shell.timeout'] },
+  }));
+  const note = view.rows.find((row) => row.id === 'routing');
+  assert.ok(note);
+  assert.equal(note.kind, 'note');
+  assert.equal(note.tone, 'warning');
+  assert.match(note.text, /Routing degraded: read, shell\.timeout missing/);
+
+  const ok = assertContract(statusView({
+    kind: 'hosts',
+    fallbackLabel: null,
+    probes: [ready('worker')],
+    hidden: 0,
+    routing: { state: 'ok', missing: [] },
+  }));
+  assert.equal(ok.rows.some((row) => row.id === 'routing'), false);
 });

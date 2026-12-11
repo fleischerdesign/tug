@@ -66,7 +66,9 @@ export interface StoredJob {
   sessionID: string;
   workspace: string;
   directory: string;
-  target?: 'workspace' | 'scratch';
+  target?: 'workspace' | 'scratch' | 'attached';
+  attachment?: string;
+  attachedRoot?: string;
   host: string;
   argv: string[];
   state: string;
@@ -85,6 +87,8 @@ export interface StoredJob {
   stderrBytes: number;
   stdoutTail: string;
   stderrTail: string;
+  stdoutLog?: 'complete' | 'capped' | 'error';
+  stderrLog?: 'complete' | 'capped' | 'error';
   error?: string;
   notified?: boolean;
 }

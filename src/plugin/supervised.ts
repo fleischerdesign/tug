@@ -3,7 +3,7 @@
 import { JobStore } from '../jobs/store.js';
 import { readHealthySupervisor, readLiveSupervisor } from '../jobs/health.js';
 import { readRuntimePointer, resolveStateRoot } from '../jobs/paths.js';
-import { sshPathOverride, stateDirOverride } from '../migrate.js';
+import { sshPathOverride, stateDirOverride } from '../env.js';
 import {
   DEFAULT_POLL_MS,
   RECONCILE_GRACE_MS,
@@ -89,6 +89,9 @@ export class SupervisedJobRegistry {
 
   async start(input: StartJobInput): Promise<StoredJob | null> {
     if (!input.sessionID) throw new AgentError('INVALID_REQUEST', 'a session is required for background jobs');
+    if (input.target === 'attached' && (input.attachment === undefined || input.attachedRoot === undefined || input.workspaceId === undefined)) {
+      throw new AgentError('INVALID_REQUEST', 'an attached background job needs attachment, attachedRoot and workspaceId');
+    }
     const live = this.live();
     if (live !== null && live.protocol !== SUPERVISOR_PROTOCOL) {
       this.requestForeignDrain(live);
@@ -105,9 +108,11 @@ export class SupervisedJobRegistry {
       version: 1,
       jobId,
       sessionID: input.sessionID,
-      workspace: input.config.name,
+      workspace: input.workspaceId ?? input.config.name,
       directory: this.ctx.location?.directory ?? input.config.dir,
       ...(input.target === undefined ? {} : { target: input.target }),
+      ...(input.attachment === undefined ? {} : { attachment: input.attachment }),
+      ...(input.attachedRoot === undefined ? {} : { attachedRoot: input.attachedRoot }),
       host: jobHostOf(input.host),
       argv: [...input.argv],
       ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
@@ -187,6 +192,21 @@ export class SupervisedJobRegistry {
     }
     if (!isTerminal(record.state)) this.watch(jobId);
     return this.stored(record);
+  }
+
+  async readLog(
+    jobId: string,
+    sessionID: string,
+    stream: 'stdout' | 'stderr',
+    offset: number,
+    limit: number,
+  ): Promise<{ chunk: string; offset: number; nextOffset: number; eof: boolean; totalBytes: number } | null> {
+    const record = this.store.readJob(jobId);
+    if (!record) return null;
+    if (!(await mayAccessSession(this.ctx, sessionID, record.sessionID))) {
+      throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+    }
+    return this.store.readLog(jobId, stream, offset, limit);
   }
 
   async list(sessionID: string): Promise<StoredJob[]> {
@@ -513,6 +533,8 @@ export class SupervisedJobRegistry {
       workspace: record.workspace,
       directory: record.directory,
       ...(record.target === undefined ? {} : { target: record.target }),
+      ...(record.attachment === undefined ? {} : { attachment: record.attachment }),
+      ...(record.attachedRoot === undefined ? {} : { attachedRoot: record.attachedRoot }),
       host: record.host.alias,
       argv: [...record.argv],
       state: record.state,
@@ -531,6 +553,8 @@ export class SupervisedJobRegistry {
       stderrBytes: record.stderrBytes,
       stdoutTail: record.stdoutTail,
       stderrTail: record.stderrTail,
+      ...(record.stdoutLog === undefined ? {} : { stdoutLog: record.stdoutLog }),
+      ...(record.stderrLog === undefined ? {} : { stderrLog: record.stderrLog }),
       ...(record.error === undefined ? {} : { error: record.error }),
       notified: false,
     };

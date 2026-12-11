@@ -6,19 +6,14 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import plugin from '../../dist/plugin/index.js';
 import { AgentError } from '../../dist/protocol/errors.js';
+import { writeHosts, writeProject } from '../helpers/config.js';
+import { canonicalPath } from '../helpers/paths.js';
 
-const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-text-'));
-fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
-  name: 'plugin-text-tests',
-  hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-  excludes: [],
-}));
-const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-text-config-'));
-fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
-  version: 1,
-  hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-}));
-const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-text-state-'));
+const workspace = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-text-')));
+const configDir = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-text-config-')));
+writeHosts(configDir);
+writeProject(workspace, configDir, { name: 'plugin-text-tests', excludes: [] });
+const stateDir = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-text-state-')));
 process.env.TUG_CONFIG_DIR = configDir;
 process.env.TUG_STATE_DIR = stateDir;
 after(() => {

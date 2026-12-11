@@ -1,7 +1,7 @@
 /** Controller-side operations for one attached source. Protocol 1.3 only, no fallback. */
 import crypto from 'node:crypto';
 import { AgentError } from './protocol/errors.js';
-import { connectHost } from './protocol/operations.js';
+import { connectHost, startExecCommand } from './protocol/operations.js';
 /** Which status path a project takes: attached or the managed/scratch status. */
 export function statusKind(config, scratch) {
     return config.attached !== undefined && !scratch ? 'attached' : 'managed';
@@ -170,38 +170,33 @@ export async function attachRemove(client, target) {
         dryRun: false,
     });
 }
-const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
-/** Run one command in the attached root. There is no claim and no replica. */
-export async function execAttached(client, target, options) {
-    const start = (await client.request('exec.start', {
+/**
+ * Start one command in the attached root. The shared `startExecCommand` stream/status/cancel
+ * implementation does the work; this wrapper only adapts names and streaming callbacks.
+ */
+export async function startAttachedExec(client, target, options) {
+    const handle = await startExecCommand(client, {
         workspaceId: target.workspaceId,
-        argv: options.argv,
+        root: target.root,
+        argv: [...options.argv],
         ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-        ...(options.env === undefined ? {} : { env: options.env }),
+        ...(options.env === undefined ? {} : { env: { ...options.env } }),
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-    }));
-    const waitMs = options.timeoutMs ?? 120_000;
-    const stdout = client.collect(start.stdoutStream, { initialCredit: 8 * 1024 * 1024, timeoutMs: waitMs + 60_000, signal: options.signal });
-    const stderr = client.collect(start.stderrStream, { initialCredit: 8 * 1024 * 1024, timeoutMs: waitMs + 60_000, signal: options.signal });
-    try {
-        const [out, err] = await Promise.all([stdout, stderr]);
-        let record = (await client.request('exec.status', { jobId: start.jobId }));
-        const deadline = Date.now() + waitMs + 60_000;
-        while (!TERMINAL.has(record.state) && Date.now() < deadline) {
-            await new Promise((resolve) => setTimeout(resolve, 100));
-            record = (await client.request('exec.status', { jobId: start.jobId }));
-        }
-        if (!TERMINAL.has(record.state)) {
-            throw new AgentError('OPERATION_UNKNOWN', `attached job ${start.jobId} did not finish`, true);
-        }
-        return { jobId: start.jobId, state: record.state, exitCode: record.exitCode, signal: record.signal, stdout: out, stderr: err };
-    }
-    catch (error) {
-        try {
-            await client.request('exec.cancel', { jobId: start.jobId, graceMs: 2000 }, 5000);
-        }
-        catch { /* connection gone */ }
-        throw error;
-    }
+        attached: { root: target.root },
+        ...(options.onStart === undefined ? {} : { onStart: options.onStart }),
+        ...(options.onStdout === undefined ? {} : { stdoutSink: options.onStdout }),
+        ...(options.onStderr === undefined ? {} : { stderrSink: options.onStderr }),
+        ...(options.signal === undefined ? {} : { signal: options.signal }),
+    });
+    return {
+        jobId: handle.jobId,
+        result: handle.result,
+        cancel: (graceMs) => handle.cancel(graceMs),
+    };
+}
+/** Run one command in the attached root and wait for its bounded result. */
+export async function execAttached(client, target, options) {
+    const handle = await startAttachedExec(client, target, options);
+    return handle.result;
 }
 //# sourceMappingURL=attached.js.map

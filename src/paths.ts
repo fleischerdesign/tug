@@ -19,6 +19,12 @@ export function assertSshTarget(value: string): string {
   if (!SSH_TARGET.test(value)) {
     throw new TugError('config-invalid', `ssh target ${JSON.stringify(value)} must be user@host`);
   }
+  const separator = value.indexOf('@');
+  const user = value.slice(0, separator);
+  const host = value.slice(separator + 1);
+  if (user.startsWith('-') || host.startsWith('-')) {
+    throw new TugError('config-invalid', `ssh target ${JSON.stringify(value)} must not start its user or host with "-"`);
+  }
   return value;
 }
 

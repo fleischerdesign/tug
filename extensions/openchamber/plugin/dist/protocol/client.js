@@ -162,31 +162,62 @@ export class AgentClient {
             throw new Error(`stream ${streamId} is already collected`);
         return new Promise((resolve, reject) => {
             const signal = options.signal;
+            let idleTimer;
+            const clearIdle = () => {
+                if (idleTimer !== undefined)
+                    clearTimeout(idleTimer);
+                idleTimer = undefined;
+            };
+            const armIdle = () => {
+                const idle = options.idleTimeoutMs;
+                if (idle === undefined || idle === null)
+                    return;
+                clearIdle();
+                idleTimer = setTimeout(() => {
+                    idleTimer = undefined;
+                    if (timer !== undefined)
+                        clearTimeout(timer);
+                    this.streams.delete(streamId);
+                    signal?.removeEventListener('abort', onAbort);
+                    reject(new AgentError('TRANSFER_STALLED', `stream ${streamId} received no data for ${idle}ms`, true));
+                }, idle);
+            };
             const onAbort = () => {
-                clearTimeout(timer);
+                if (timer !== undefined)
+                    clearTimeout(timer);
+                clearIdle();
                 signal?.removeEventListener('abort', onAbort);
                 this.streams.delete(streamId);
                 reject(new AgentError('CANCELLED', 'operation cancelled'));
             };
-            const timer = setTimeout(() => {
-                this.streams.delete(streamId);
-                signal?.removeEventListener('abort', onAbort);
-                reject(new AgentError('OPERATION_UNKNOWN', `stream ${streamId} did not end`, true));
-            }, options.timeoutMs ?? 120_000);
+            const timer = options.timeoutMs === null
+                ? undefined
+                : setTimeout(() => {
+                    clearIdle();
+                    this.streams.delete(streamId);
+                    signal?.removeEventListener('abort', onAbort);
+                    reject(new AgentError('OPERATION_UNKNOWN', `stream ${streamId} did not end`, true));
+                }, options.timeoutMs ?? 120_000);
             if (signal?.aborted) {
-                clearTimeout(timer);
+                if (timer !== undefined)
+                    clearTimeout(timer);
+                clearIdle();
                 reject(new AgentError('CANCELLED', 'operation cancelled'));
                 return;
             }
             signal?.addEventListener('abort', onAbort, { once: true });
+            armIdle();
             this.streams.set(streamId, {
                 chunks: [],
                 bytes: 0,
                 nextSeq: 0n,
                 onData: options.onData,
                 ...(options.sink === undefined ? {} : { sink: options.sink }),
-                resolve: (value) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(value); },
-                reject: (error) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(error); },
+                ...(options.idleTimeoutMs === undefined || options.idleTimeoutMs === null ? {} : { resetIdle: armIdle }),
+                resolve: (value) => { if (timer !== undefined)
+                    clearTimeout(timer); clearIdle(); signal?.removeEventListener('abort', onAbort); resolve(value); },
+                reject: (error) => { if (timer !== undefined)
+                    clearTimeout(timer); clearIdle(); signal?.removeEventListener('abort', onAbort); reject(error); },
             });
             void this.credit(streamId, options.initialCredit ?? DEFAULT_CREDIT).catch(() => { });
         });
@@ -365,6 +396,7 @@ export class AgentClient {
             return;
         }
         stream.nextSeq += 1n;
+        stream.resetIdle?.();
         if (stream.sink) {
             try {
                 stream.sink(header.bytes);

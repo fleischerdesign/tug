@@ -97,6 +97,9 @@ A1–A7 are attached-specific. Managed and scratch roots keep their existing `sa
 A process, not a service: it is spawned over SSH stdio or by the iroh connector, serves one
 connection and exits. The agent has no listener, no credential store, no upgrade daemon.
 
+The agent builds and its tests run on Linux and macOS. Darwin's `dev_t`/`mode_t` widths and its
+extra xattr arguments are isolated behind cfg-gated helpers; CI runs the agent suite on `macos-15`.
+
 ### Controller (TypeScript, `src/`)
 
 - `protocol/frame` and `protocol/client`: framing, JSON-RPC, streams, credits, structured error
@@ -164,9 +167,9 @@ in-memory preview for `mode=plan`.
   path uses ino/size/mtime/ctime. A missing path is recorded as missing; a missing or stale baseline
   is re-verified by content hash against the manifest, repaired, and only then recaptured. A
   corrupt stat cache is derived-data corruption and rebuilds the same way; corrupt state, manifest
-  or journal files are `STORE_CORRUPT`. A valid cache survives agent restarts: only a legacy
-  `fleet` migration (or a cache whose `schema` is missing or not the current one) discards it, so a
-  warm no-op verifies by lstat alone instead of hashing the managed tree again on every start.
+  or journal files are `STORE_CORRUPT`. A valid cache survives agent restarts: only a cache whose
+  `schema` is missing or not the current one is discarded, so a warm no-op verifies by lstat alone
+  instead of hashing the managed tree again on every start.
 - The controller's local scan has its own advisory digest cache (0.16.4, on by default since
   0.16.5, `TUG_SCAN_CACHE`). It is keyed by the scan root's real path and by each file's
   `dev/ino/mode/size/mtimeMs/ctimeMs`; only `digest` can come from it, and every other manifest
@@ -288,8 +291,18 @@ outside the project. One command runs on exactly one host.
 
 
 
+- An attached background job uses the same detached supervisor with `target:"attached"` and the
+  attach workspace id. It carries the attachment name and root, never a claim, pin, sync, expected
+  generation or replica field. The supervisor survives a plugin or extension reload; a supervisor
+  restart marks the job `interrupted` because the agent cancels on connection loss (SPEC §8), and a
+  server restart kills it. There is no reattach protocol.
 - Execution runs under a claim on one replica; a second replica runs the same command in parallel
-  without waiting for a workspace-wide lease.
+  without waiting for a workspace-wide lease. Foreground output is captured as an exact 32 KiB head
+  plus a 96 KiB tail per stream, with a visible omitted-byte marker and UTF-8-safe boundaries; the
+  full bytes are never retained. The supervisor writes the full stdout/stderr to
+  `<stateRoot>/logs/<jobId>.stdout|.stderr` (1 GiB per stream, 4 GiB store budget, overridable
+  with `TUG_JOB_LOG_BUDGET_BYTES`, oldest terminal logs evicted first) through the same sink, records only `complete|capped|error`, and
+  `tug_job_status` reads bounded chunks by `stream`, `offset` and `limit`.
 - Scratch is registered with `workspace.open {unmanaged:true}`: the root is created private if
   absent but no state directory, manifest or journal exists. `transfer.put`, `transfer.get` and a
   claim-less `exec.start` work there; managed workspaces always require a claim. Scratch upload and
@@ -310,6 +323,9 @@ outside the project. One command runs on exactly one host.
   mutating the tree underneath the read. The read has no multi-file snapshot across calls.
   `workspace.remove` probes the claim file exclusively, so an open managed transfer or read makes
   removal `WORKSPACE_BUSY`.
+- A download streams through `collectToFile` only. The stream watchdog is an inactivity timer: no
+  DATA for 120 s is `TRANSFER_STALLED`, every DATA chunk resets the window, and the absolute budget
+  is 24 h. The controller still verifies the received size and SHA-256 before publishing.
 - Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
   copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
   hardlinks the store blob. Deletes are deepest-first, so an empty managed directory is removed;
@@ -373,17 +389,17 @@ expected manifest to `startExecCommand`, which acquires a claim (preferring the 
 materializes the expected manifest with `ensureReplica` when needed, and releases the claim after
 the job is terminal. The supervisor unpins on the same connection once `exec.start` has resolved;
 start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
-the job outcome. A protocol-1 or protocol-2 supervisor is structurally recognised but gets no new
+the job outcome. A protocol-3 supervisor is structurally recognised but gets no new
 work: the plugin requests a cooperative drain once, runs in-process and releases the pin until the
 old supervisor exits, and never grace-interrupts its jobs. A dead recognised lock is cleared and
-replaced by the current protocol. Supervisor protocol 3 is the current one; the known set is
-`{1, 2, 3}`. Only protocol 3 is admitted for new work.
+replaced by the current protocol. Supervisor protocol 4 is the current one; the known set is
+`{3, 4}`. Only protocol 4 is admitted for new work.
 
-Rollback note: a 0.14 build cannot read a protocol-3 lock, so its `readLock` returns null and its
+Rollback note: a 0.14 build cannot read a protocol-3 or protocol-4 lock, so its `readLock` returns null and its
 acquire path cannot clear a stale one. After a crash followed by a downgrade, an operator must
 remove `supervisor.lock` from the state root (`$TUG_STATE_DIR`, default
 `~/.local/state/tug`) by hand before 0.14 can start a supervisor. A 0.14 plugin
-beside a live protocol-3 supervisor is not supported: it cannot see the protocol-3 discovery, so it
+beside a live protocol-4 supervisor is not supported: it cannot see the protocol-4 discovery, so it
 would treat that supervisor's running records as orphaned. Do not share one state root between a
 0.15 and a 0.14 install.
 
@@ -401,6 +417,14 @@ held count, store bytes, `maxReplicas`, `idleMs`, per-replica state and store co
 `poolSupported:false` with empty pool fields. `tug_gc` and `tug gc` default to a dry run and
 accept a duration grace age; the agent skips collection while a sync holds the exclusive store lock.
 Pins, replica manifests, journals and transaction source manifests are references.
+
+`tug_status` also reports `routing`. It is `ok` when every native tool the attached wrappers
+override (`read`, `write`, `edit`, `glob`, `grep`, `shell`, `patch`) and every input field they read
+is present; otherwise it is `degraded` with the missing names, and the extension status section adds
+one warning note read from the plugin's `routing.json` under the state root. The same list is
+checked against the latest OpenChamber bundled OpenCode server by `.github/workflows/contract.yml`
+daily, on dispatch and before a release publishes; a missing tool, field, output shape or plugin API
+fails the job by name.
 
 ## 8. Errors and recovery
 

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { installAttachedTools } from '../../dist/plugin/attached-tools.js';
+import { NATIVE_TOOL_CONTRACT } from '../../dist/plugin/native-contract.js';
 import { configPaths } from '../../dist/config.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 
@@ -133,8 +134,13 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
           throw new Error(`unexpected method ${method}`);
       }
     },
-    async collect(streamId) {
-      return buffers.get(streamId) ?? Buffer.alloc(0);
+    async collect(streamId, options = {}) {
+      const bytes = buffers.get(streamId) ?? Buffer.alloc(0);
+      if (bytes.length > 0) {
+        options.sink?.(bytes);
+        options.onData?.(bytes);
+      }
+      return bytes;
     },
     async upload(streamId, bytes) {
       uploads.push(bytes);
@@ -175,6 +181,24 @@ async function harness(project, client, declared) {
   const cleanup = await installAttachedTools(ctx, {
     connect: async () => client,
     assertPermission: async (...args) => { permissions.push(args); },
+    startBackground: async ({ session, argv }) => ({
+      key: 'attached:job-1',
+      jobId: 'job-1',
+      sessionID: 'ses_attached_tools',
+      workspace: session.config.name,
+      directory: session.directory,
+      target: 'attached',
+      host: session.host.alias,
+      argv: [...argv],
+      state: 'running',
+      supervised: true,
+      notificationID: 'attached:job-1',
+      startedAt: Date.now(),
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      stdoutTail: '',
+      stderrTail: '',
+    }),
   });
   return { tools: natives, local, permissions, cleanup };
 }
@@ -309,6 +333,26 @@ describe('attached native wrapper outputs', () => {
     }
   });
 
+  test('a background shell refuses an empty session id before starting a job', async () => {
+    const { project, configDir } = attachedProject();
+    const client = fakeClient({});
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { tools, cleanup } = await harness(project, client, new Set(['shell']));
+    try {
+      await assert.rejects(
+        () => tools.get('shell').execute({ command: 'true', background: true }, { sessionID: '' }),
+        (error) => error instanceof AgentError
+          && error.code === 'INVALID_REQUEST'
+          && /session id/i.test(error.message),
+      );
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
   test('write creates missing parent directories like the native tool', async () => {
     const { project, configDir } = attachedProject();
     const client = fakeClient({});
@@ -326,5 +370,62 @@ describe('attached native wrapper outputs', () => {
       if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
       else process.env.TUG_CONFIG_DIR = oldConfigDir;
     }
+  });
+});
+
+describe('attached routing status', () => {
+  async function routing(editor) {
+    let status = null;
+    const cleanup = await installAttachedTools(
+      { tool: { transform: async (edit) => edit(editor) } },
+      { onRouting: (value) => { status = value; } },
+    );
+    await cleanup();
+    return status;
+  }
+
+  function editor({ omit = null, without = new Map() } = {}) {
+    const tools = new Map();
+    for (const [name, contract] of Object.entries(NATIVE_TOOL_CONTRACT)) {
+      if (name === omit) continue;
+      const fields = (without.get(name) ?? contract.fields);
+      tools.set(name, {
+        name,
+        input: { ast: { propertySignatures: fields.map((field) => ({ name: field })) } },
+        execute: async () => ({ content: '' }),
+      });
+    }
+    return {
+      get: (name) => tools.get(name),
+      update: (name, change) => {
+        const entry = tools.get(name);
+        if (entry !== undefined) change(entry);
+      },
+    };
+  }
+
+  test('every native override and input field reports ok', async () => {
+    assert.deepEqual(await routing(editor()), { state: 'ok', missing: [] });
+  });
+
+  test('a missing override and a missing input field report degraded', async () => {
+    const status = await routing(editor({ omit: 'patch', without: new Map([['read', ['path', 'limit']]]) }));
+    assert.deepEqual(status, { state: 'degraded', missing: ['patch', 'read.offset'] });
+  });
+
+  test('a JSON-schema input reports the same field names', async () => {
+    const tools = new Map();
+    for (const [name, contract] of Object.entries(NATIVE_TOOL_CONTRACT)) {
+      tools.set(name, {
+        name,
+        input: { type: 'object', properties: Object.fromEntries(contract.fields.map((field) => [field, { type: 'string' }])) },
+        execute: async () => ({ content: '' }),
+      });
+    }
+    const status = await routing({
+      get: (name) => tools.get(name),
+      update: (name, change) => { const entry = tools.get(name); if (entry !== undefined) change(entry); },
+    });
+    assert.deepEqual(status, { state: 'ok', missing: [] });
   });
 });

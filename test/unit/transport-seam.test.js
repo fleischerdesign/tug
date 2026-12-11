@@ -5,12 +5,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { loadConfig, loadConfigDocuments, saveConfigDocuments } from '../../dist/config.js';
+import { writeProject } from '../helpers/config.js';
 import { isStartRequest, jobHostOf, transportOfJobHost } from '../../dist/jobs/protocol.js';
 import { JobStore } from '../../dist/jobs/store.js';
 import plugin from '../../dist/plugin/index.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { syncPlanToken } from '../../dist/protocol/operations.js';
 import { endpointFields, endpointIdentity, sshArgs } from '../../dist/protocol/transport.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const roots = [];
 after(() => {
@@ -18,7 +20,7 @@ after(() => {
 });
 
 function temp(prefix) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const directory = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   roots.push(directory);
   return directory;
 }
@@ -32,17 +34,18 @@ const HOST = { ssh: 'philipp@10.0.0.5', port: 2222, root: '/w' };
 const CONFIG_DIR = temp('tug-transport-config-');
 process.env.TUG_CONFIG_DIR = CONFIG_DIR;
 process.env.TUG_STATE_DIR = temp('tug-transport-state-');
-// The scratch tools read the host registry directly, and a legacy workspace consults it for policy.
+// The scratch tools read the host registry directly, and the split project resolves its hosts from it.
 writeJson(path.join(CONFIG_DIR, 'hosts.json'), {
   version: 1,
   hosts: { box: { ssh: HOST.ssh, port: HOST.port } },
 });
 
-function legacyWorkspace() {
+function splitWorkspace() {
   const workspace = temp('tug-transport-workspace-');
-  writeJson(path.join(workspace, 'tug.json'), {
+  writeProject(workspace, CONFIG_DIR, {
     name: 'golden',
-    hosts: { box: { ssh: HOST.ssh, port: HOST.port, root: HOST.root } },
+    scope: 'name',
+    roots: { box: HOST.root },
     excludes: [],
   });
   return workspace;
@@ -107,7 +110,7 @@ describe('endpoint-bound permission descriptors', () => {
   const ENV_DIGEST = '4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945';
 
   test('all seven endpoint descriptors are byte-stable, key order included', async () => {
-    const workspace = legacyWorkspace();
+    const workspace = splitWorkspace();
     const out = path.join(workspace, 'out');
     fs.mkdirSync(out);
     fs.writeFileSync(path.join(workspace, 'source.txt'), 'source\n');
@@ -176,7 +179,7 @@ describe('endpoint-bound permission descriptors', () => {
 
 describe('host endpoint identity and plan tokens', () => {
   test('the endpoint identity is ssh:port, not the alias', () => {
-    const workspace = legacyWorkspace();
+    const workspace = splitWorkspace();
     const host = loadConfig(workspace, { configDir: CONFIG_DIR }).hosts.box;
     assert.equal(host.transport.kind, 'ssh');
     assert.equal(endpointIdentity(host.transport), 'philipp@10.0.0.5:2222');
@@ -233,63 +236,41 @@ describe('configuration documents keep the on-disk grammar', () => {
     assert.equal(fs.readFileSync(hostsFile, 'utf8'), fixture);
   });
 
-  test('a legacy tug.json round-trips into a stable split registry without rewriting the legacy file', () => {
-    const workspace = temp('tug-transport-legacy-roundtrip-');
-    const configDir = temp('tug-transport-legacy-config-');
-    const legacyFile = path.join(workspace, 'tug.json');
+  test('a split project round-trips byte-identically', () => {
+    const workspace = temp('tug-transport-project-roundtrip-');
+    const configDir = temp('tug-transport-project-config-');
+    writeJson(path.join(configDir, 'hosts.json'), {
+      version: 1,
+      hosts: { box: { ssh: 'philipp@10.0.0.5', port: 2222 } },
+    });
+    const { paths } = writeProject(workspace, configDir, {
+      name: 'golden',
+      roots: { box: '/w' },
+      excludes: ['target/'],
+      env: { TOKEN: 'x' },
+      shell: 'zsh',
+    });
     const fixture = `${JSON.stringify({
-      name: 'legacy-golden',
-      hosts: {
-        box: {
-          ssh: 'philipp@10.0.0.5',
-          port: 2222,
-          root: '/w',
-          tags: ['linux'],
-          maxReplicas: 2,
-          replicaIdleHours: 48,
-        },
-      },
+      version: 1,
+      name: 'golden',
+      scope: 'name',
+      roots: { box: '/w' },
       excludes: ['target/'],
       env: { TOKEN: 'x' },
       shell: 'zsh',
     }, null, 2)}\n`;
-    writeJson(legacyFile, JSON.parse(fixture));
-    const legacyBefore = fs.readFileSync(legacyFile, 'utf8');
-    assert.equal(legacyBefore, fixture);
+    assert.equal(fs.readFileSync(paths.projectFile, 'utf8'), fixture);
 
     const first = loadConfigDocuments(workspace, { configDir });
-    assert.equal(first.legacy, true);
     saveConfigDocuments(workspace, first.hosts, first.project, {
       configDir,
       expectedRevision: first.revision,
     });
-    assert.equal(fs.readFileSync(legacyFile, 'utf8'), legacyBefore);
-    const hostsFile = path.join(configDir, 'hosts.json');
-    const generated = fs.readFileSync(hostsFile, 'utf8');
-    assert.equal(generated, `${JSON.stringify({
-      version: 1,
-      hosts: {
-        box: {
-          ssh: 'philipp@10.0.0.5',
-          port: 2222,
-          tags: ['linux'],
-          maxReplicas: 2,
-          replicaIdleHours: 48,
-        },
-      },
-    }, null, 2)}\n`);
-
-    const second = loadConfigDocuments(workspace, { configDir });
-    saveConfigDocuments(workspace, second.hosts, second.project, {
-      configDir,
-      expectedRevision: second.revision,
-    });
-    assert.equal(fs.readFileSync(hostsFile, 'utf8'), generated);
+    assert.equal(fs.readFileSync(paths.projectFile, 'utf8'), fixture);
     const resolved = loadConfig(workspace, { configDir });
     assert.equal(resolved.hosts.box.transport.ssh, 'philipp@10.0.0.5');
     assert.equal(resolved.hosts.box.transport.port, 2222);
-    // The saved project is checkout-scoped, so the configured base root gains the checkout identity.
-    assert.ok(resolved.hosts.box.root.startsWith('/w/'));
+    assert.equal(resolved.hosts.box.root, '/w');
   });
 });
 
@@ -400,8 +381,8 @@ describe('admission is keyed by endpoint, not alias', () => {
           state: 'succeeded',
           exitCode: 0,
           signal: null,
-          stdout: Buffer.alloc(0),
-          stderr: Buffer.alloc(0),
+          stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
+          stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
         });
       }
       await core.shutdown(0);
@@ -421,11 +402,20 @@ describe('ssh argv', () => {
         '-o', 'ServerAliveInterval=15',
         '-o', 'ServerAliveCountMax=4',
         '-p', '2222',
+        '--',
         'philipp@10.0.0.5',
         '/opt/tug/bin/tug-agent',
         'stdio',
       ],
     );
+  });
+
+  test('puts -- immediately before the destination and only once', () => {
+    const args = sshArgs({ ssh: 'u@h', port: 22 }, 'tug-agent');
+    const separators = args.filter((value) => value === '--');
+    assert.equal(separators.length, 1);
+    assert.equal(args.indexOf('--'), args.indexOf('u@h') - 1);
+    assert.equal(args.at(-1), 'stdio');
   });
 });
 

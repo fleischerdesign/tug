@@ -3356,6 +3356,23 @@ mod tests {
     #[test]
     fn an_exact_filesystem_keeps_case_distinct_names_before_apply() {
         let (root, state, _guard) = temp_workspace("name-distinct");
+        // The probe can pretend the volume is exact, but the backing store must actually keep
+        // `A` and `a` distinct; a case-folding volume cannot represent this premise.
+        let upper = root.join("tug-case-probe-A");
+        let lower = root.join("tug-case-probe-a");
+        let distinct = fs::write(&upper, b"upper").is_ok()
+            && fs::write(&lower, b"lower").is_ok()
+            && fs::read(&upper)
+                .map(|bytes| bytes == b"upper")
+                .unwrap_or(false);
+        let _ = fs::remove_file(&upper);
+        let _ = fs::remove_file(&lower);
+        if !distinct {
+            eprintln!(
+                "skipping an_exact_filesystem_keeps_case_distinct_names_before_apply: the volume folds case"
+            );
+            return;
+        }
         let mut replica = replica(&root, &state);
         let _guard = crate::probe::set_test_probe(crate::probe::FsProbe::exact());
         let mut txn = begin_sweep(&replica, Policy::default(), 0, "t", "lease").unwrap();
@@ -4101,7 +4118,7 @@ mod tests {
         path: &Path,
         mode: u32,
         child: Option<&str>,
-    ) -> stat::ObjectIdentity {
+    ) -> Option<stat::ObjectIdentity> {
         use std::os::unix::fs::MetadataExt;
         let _guard = crate::stat::inode_reuse_guard();
         for _ in 0..64 {
@@ -4133,15 +4150,16 @@ mod tests {
                     if let Some(child) = child {
                         fs::write(path.join(child), b"third party\n").unwrap();
                     }
-                    return original_identity;
+                    return Some(original_identity);
                 }
                 fs::remove_dir(path).unwrap();
             }
         }
-        panic!(
-            "the filesystem did not reuse a fresh directory inode at {}; the inode-reuse test cannot run here",
+        eprintln!(
+            "skipping the inode-reuse test: the filesystem did not reuse a fresh directory inode at {}; the inode-reuse test cannot run here",
             path.display()
         );
+        None
     }
 
     fn set_state_root_identity(state: &Path, identity: RootIdentity) {
@@ -4450,7 +4468,6 @@ mod tests {
         replica.root_identity = workspace::current_root_identity(&root);
         let old_policy = Policy {
             excludes: vec!["secret.txt".into()],
-            ..managed_policy()
         };
         set_replica_policy(&mut replica, &old_policy);
         fs::write(root.join("secret.txt"), b"secret").unwrap();
@@ -4750,7 +4767,11 @@ mod tests {
                 vec![("d", "overwrite")]
             );
             persist_applying(&mut txn, &replica);
-            let original = replace_directory_with_a_reused_inode(&root.join("d"), 0o700, None);
+            let Some(original) =
+                replace_directory_with_a_reused_inode(&root.join("d"), 0o700, None)
+            else {
+                return;
+            };
             // The fixture may have started from a fresh original; the journal must name it.
             record_pre(&mut txn, "d", original);
             persist(&replica, &txn).unwrap();
@@ -4785,7 +4806,11 @@ mod tests {
             let planned = plan(&mut txn, &replica).unwrap();
             assert_eq!(planned.changes.len(), 1);
             persist_applying(&mut txn, &replica);
-            let original = replace_directory_with_a_reused_inode(&root.join("gone"), 0o700, None);
+            let Some(original) =
+                replace_directory_with_a_reused_inode(&root.join("gone"), 0o700, None)
+            else {
+                return;
+            };
             record_pre(&mut txn, "gone", original);
             persist(&replica, &txn).unwrap();
             let mut loaded = applied_journal(&replica);
@@ -4903,7 +4928,7 @@ mod tests {
         persist_applying(&mut second, &replica);
 
         replace_with_a_different_identity(&root.join("d"));
-        fs::set_permissions(&root.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(root.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.join("d/third"), b"third party\n").unwrap();
 
         let mut loaded = applied_journal(&replica);
@@ -5160,7 +5185,6 @@ mod tests {
         replica.root_identity = workspace::current_root_identity(&root);
         let policy = Policy {
             excludes: vec!["excluded/".into()],
-            ..managed_policy()
         };
         crate::ownership::reset_sweep_reads();
         let scan = scan_now(&replica, &Manifest::empty(), &policy);
@@ -5304,7 +5328,6 @@ mod tests {
         fs::write(root.join("a/x.log"), b"x").unwrap();
         let policy = Policy {
             excludes: vec!["*.log".into()],
-            ..managed_policy()
         };
         let mut txn = begin_sweep(&replica, policy, 0, "retained-1", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();
@@ -5454,7 +5477,6 @@ mod tests {
         let replica = adopted_replica(&root, &state, &[]);
         let policy = Policy {
             excludes: vec!["excluded/".into()],
-            ..managed_policy()
         };
         let mut txn = begin_sweep(&replica, policy, 0, "special-2", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();
@@ -5469,7 +5491,15 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
         let (root, state, _guard) = temp_workspace("non-utf8");
         let name = std::ffi::OsString::from_vec(vec![b'f', 0xFF]);
-        fs::write(root.join(&name), b"x").unwrap();
+        if let Err(error) = fs::write(root.join(&name), b"x") {
+            if error.raw_os_error() == Some(libc::EILSEQ) {
+                eprintln!(
+                    "skipping a_non_utf8_name_is_refused_loudly: the filesystem refuses non-UTF-8 names (EILSEQ)"
+                );
+                return;
+            }
+            panic!("could not create the non-UTF-8 fixture: {error}");
+        }
         let replica = adopted_replica(&root, &state, &[]);
         let mut txn = begin_sweep(&replica, managed_policy(), 0, "non-utf8-1", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();

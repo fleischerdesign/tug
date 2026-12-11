@@ -1,14 +1,12 @@
 {
+  "version": 1,
   "name": "my-project",
-  "hosts": {
-    "workstation": {
-      "ssh": "philipp@10.10.100.20",
-      "port": 22,
-      "root": "~/.cache/tug/my-project"
-    }
+  "roots": {
+    "workstation": "~/.cache/tug/my-project"
   },
   "excludes": ["target/", "node_modules/", ".direnv/", "dist/"],
   "env": {
     "CARGO_TERM_COLOR": "never"
-  }
+  },
+  "shell": "bash"
 }

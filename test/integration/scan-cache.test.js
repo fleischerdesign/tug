@@ -30,8 +30,9 @@ import {
   scanWorkspace,
 } from '../../dist/protocol/workspace.js';
 import { formatScanStats } from '../../dist/timing.js';
+import { canonicalPath } from '../helpers/paths.js';
 
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scan-cache-it-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scan-cache-it-')));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
@@ -191,7 +192,20 @@ describe('cold and warm', () => {
 });
 
 describe('mutation matrix', () => {
-  test('every change misses, stays equal to uncached and is stored', { timeout: 120_000 }, async () => {
+  test('every change misses, stays equal to uncached and is stored', { timeout: 120_000 }, async (t) => {
+    const probeDir = path.join(base, `non-utf8-probe-${process.pid}-${Date.now()}`);
+    fs.mkdirSync(probeDir, { recursive: true });
+    try {
+      fs.writeFileSync(Buffer.concat([Buffer.from(probeDir + path.sep), Buffer.from([0xff])]), 'x');
+    } catch (error) {
+      if (error.code === 'EILSEQ') {
+        t.skip('the filesystem refuses non-UTF-8 names (EILSEQ); the mutation matrix cannot run here');
+        return;
+      }
+      throw error;
+    } finally {
+      fs.rmSync(probeDir, { recursive: true, force: true });
+    }
     const root = source('matrix', {
       'a.txt': 'aaaa',
       'b.txt': 'bbbb',
@@ -730,7 +744,7 @@ describe('scan stats helpers', () => {
 
 describe('runWorkspace with the cache', { skip: !agentAvailable && `agent binary not built at ${agentBinary}` }, () => {
   test('on and off produce the same manifest; warm and verify runs are noops with one scan', { timeout: 120_000 }, async () => {
-    const runBase = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scan-run-'));
+    const runBase = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scan-run-')));
     const project = path.join(runBase, 'project');
     const remote = path.join(runBase, 'remote');
     const agentState = path.join(runBase, 'agent-state');

@@ -41,17 +41,6 @@ if (previousAvailable) {
   }
 }
 const previousIs012 = previousVersion !== null && previousVersion.includes('0.12.');
-const newerBinary = process.env.TUG_AGENT_015_BIN
-  ?? (previousVersion !== null && previousVersion.includes('0.15.') ? previousBinary : undefined);
-let newerVersion = null;
-if (typeof newerBinary === 'string' && fs.existsSync(newerBinary)) {
-  try {
-    newerVersion = execFileSync(newerBinary, ['--version'], { encoding: 'utf8' }).trim();
-  } catch {
-    newerVersion = null;
-  }
-}
-const newerIs015 = newerVersion !== null && newerVersion.includes('0.15.');
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-migration-'));
 const stateRoot = path.join(base, 'state');
 process.env.TUG_AGENT_STATE_DIR = stateRoot;
@@ -621,104 +610,6 @@ describe('protocol 1.3 clean break', { skip: !available && `agent binary not bui
     }
     assert.equal(snapshot(derivedRoot), tree, 'the derived tree is not wiped');
     assert.equal(snapshot(derivedState), state, 'the derived state is not wiped');
-  });
-  test('0.15 state survives the Fleet-to-Tug rename', { skip: !newerIs015 && 'set TUG_AGENT_015_BIN or TUG_AGENT_PREV_BIN to a 0.15 fleet-agent', timeout: 120_000 }, async () => {
-    const workspaceId = 'old-015';
-    const root = rootFor(workspaceId);
-    const source = sourceTree(workspaceId, { 'a.txt': 'a\n' });
-    const home = path.join(base, 'old-015-home');
-    fs.mkdirSync(home, { recursive: true });
-    const wrapper = (name, bin) => {
-      const file = path.join(base, name);
-      fs.writeFileSync(
-        file,
-        `#!/bin/sh\nunset TUG_AGENT_STATE_DIR FLEET_AGENT_STATE_DIR\nexport HOME='${home}'\nexec '${bin}' "$@"\n`,
-      );
-      fs.chmodSync(file, 0o700);
-      return file;
-    };
-    const oldWrapper = wrapper('old-015-old.sh', newerBinary);
-    const newWrapper = wrapper('old-015-new.sh', binary);
-    const oldState = path.join(home, '.local', 'state', 'fleet-agent');
-    const newState = path.join(home, '.local', 'state', 'tug-agent');
-    const oldMarker = path.join(base, 'roots', `${workspaceId}.fleet`);
-    const newMarker = path.join(base, 'roots', `${workspaceId}.tug`);
-
-    const old = await connectProcess(oldWrapper);
-    try {
-      await syncWorkspace(old, {
-        workspaceId,
-        source,
-        root,
-        excludes: [],
-        mode: 'apply',
-        maxReplicas: 2,
-      });
-      const matcherDigest = await compileMatcherDigest(old, []);
-      const zero = await acquireClaim(old, {
-        workspaceId,
-        root,
-        excludes: [],
-        matcherDigest,
-        prefer: 0,
-        maxReplicas: 2,
-      });
-      const derived = await acquireClaim(old, {
-        workspaceId,
-        root,
-        excludes: [],
-        matcherDigest,
-        maxReplicas: 2,
-      });
-      assert.equal(derived.replicaId, 1);
-      await zero.release();
-      const applied = await syncWorkspace(old, {
-        workspaceId,
-        source,
-        root,
-        excludes: [],
-        mode: 'apply',
-        claim: derived,
-      });
-      assert.ok(applied.generation >= 1);
-      await derived.release();
-    } finally {
-      old.close();
-    }
-    assert.equal(fs.existsSync(oldState), true, 'the 0.15 agent wrote its default state root');
-    assert.equal(fs.existsSync(newState), false);
-    assert.equal(fs.existsSync(oldMarker), true, 'the 0.15 agent wrote <root>.fleet');
-
-    const fresh = await connectProcess(newWrapper);
-    try {
-      const listed = await listWorkspaces(fresh);
-      const entry = listed.workspaces.find((workspace) => workspace.workspaceId === workspaceId);
-      assert.ok(entry, 'the migrated workspace is visible');
-      assert.equal(entry.replicas.length, 2);
-      assert.ok(entry.replicas.some((replica) => replica.root.includes(`${workspaceId}.tug`)));
-      const workspaceState = path.join(newState, 'workspaces', workspaceId);
-      assert.equal(fs.existsSync(path.join(workspaceState, 'stat.json')), false);
-      assert.equal(fs.existsSync(path.join(workspaceState, 'replicas', '1', 'stat.json')), false);
-      const synced = await syncWorkspace(fresh, {
-        workspaceId,
-        source,
-        root,
-        excludes: [],
-        mode: 'apply',
-      });
-      assert.ok(synced.generation >= 1);
-    } finally {
-      fresh.close();
-    }
-
-    assert.equal(fs.existsSync(oldState), false);
-    assert.equal(fs.existsSync(newState), true);
-    assert.equal(fs.existsSync(oldMarker), false);
-    assert.equal(fs.existsSync(newMarker), true);
-    const workspaceState = path.join(newState, 'workspaces', workspaceId);
-    const derivedState = path.join(workspaceState, 'replicas', '1');
-    const derived = JSON.parse(fs.readFileSync(path.join(derivedState, 'state.json'), 'utf8'));
-    assert.ok(derived.root.endsWith(`${workspaceId}.tug/replicas/1`), derived.root);
   });
 
 });

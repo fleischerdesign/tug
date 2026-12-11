@@ -1,6 +1,6 @@
 {
   "name": "@fleischerdesign/tug-extension",
-  "version": "0.18.3",
+  "version": "0.19.0",
   "private": true,
   "type": "module",
   "openchamber": {
@@ -58,6 +58,10 @@
               {
                 "label": "Workspace",
                 "value": "{output.workspace}"
+              },
+              {
+                "label": "Routing",
+                "value": "{output.routing.state}"
               },
               {
                 "label": "Next step",

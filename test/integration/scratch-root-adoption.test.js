@@ -8,10 +8,11 @@ import {
   openWorkspaceUnmanaged,
   resetScratchRootWarningsForTest,
 } from '../../dist/protocol/operations.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scratch-root-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-scratch-root-')));
 const state = path.join(base, 'agent-state');
 process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });

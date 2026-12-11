@@ -75,8 +75,8 @@ function execResult() {
     state: 'succeeded',
     exitCode: 0,
     signal: null,
-    stdout: Buffer.alloc(0),
-    stderr: Buffer.alloc(0),
+    stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
+    stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
   };
 }
 

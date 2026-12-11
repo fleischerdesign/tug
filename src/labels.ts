@@ -13,6 +13,12 @@ export const STATE_LABELS: Record<string, string> = {
   'sync-required': 'Sync required',
 };
 
+export function targetLabelOf(target: string): string {
+  if (target === 'attached') return 'Attached';
+  if (target === 'scratch') return 'Remote-only';
+  return 'Workspace';
+}
+
 export function stateLabelOf(state: string): string {
   return STATE_LABELS[state] ?? state;
 }

@@ -19,7 +19,7 @@ export type ErrorCode =
   | 'usage'
   | 'config-missing'
   | 'config-invalid'
-  | 'migration-conflict'
+  | 'config-legacy'
   | 'node-unreachable'
   | 'host-key-mismatch'
   | 'ssh-auth-failed'
@@ -40,7 +40,7 @@ const EXIT_BY_CODE: Record<ErrorCode, number> = {
   usage: EXIT.usage,
   'config-missing': EXIT.config,
   'config-invalid': EXIT.config,
-  'migration-conflict': EXIT.config,
+  'config-legacy': EXIT.config,
   'node-unreachable': EXIT.unreachable,
   'host-key-mismatch': EXIT.unreachable,
   'ssh-auth-failed': EXIT.unreachable,

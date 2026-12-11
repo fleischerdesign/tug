@@ -7,6 +7,7 @@ import type { StartRequest } from '../jobs/protocol.js';
 import { AgentError } from '../protocol/errors.js';
 import { connectSsh, startExecCommand } from '../protocol/operations.js';
 import type { ConnectOptions, ExecHandle, ExecProgress, ExecResult, SyncPolicy } from '../protocol/operations.js';
+import { outputTailText } from '../protocol/output.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
 import { mayAccessSession, sessionAccessCache } from './session-access.js';
 import type { PluginContext, StoredJob } from './types.js';
@@ -23,7 +24,11 @@ interface ActiveJob {
 export interface StartJobInput {
   config: WorkspaceConfig;
   host: HostConfig;
-  target?: 'workspace' | 'scratch';
+  target?: 'workspace' | 'scratch' | 'attached';
+  /** Agent workspace id when it differs from the project config name (attached sources). */
+  workspaceId?: string;
+  attachment?: string;
+  attachedRoot?: string;
   sessionID: string;
   argv: string[];
   cwd?: string;
@@ -151,6 +156,10 @@ export class InProcessJobRegistry {
 
   async start(input: StartJobInput): Promise<StoredJob> {
     if (!input.sessionID) throw new AgentError('INVALID_REQUEST', 'a session is required for background jobs');
+    if (input.target === 'attached') {
+      throw new AgentError('INVALID_REQUEST', 'attached background jobs require the detached supervisor');
+    }
+    const workspaceId = input.workspaceId ?? input.config.name;
     const startup = new AbortController();
     const onAbort = () => startup.abort();
     input.startupSignal?.addEventListener('abort', onAbort, { once: true });
@@ -160,7 +169,7 @@ export class InProcessJobRegistry {
     let handle: ExecHandle;
     try {
       handle = await this.executor.start(client, {
-        workspaceId: input.config.name,
+        workspaceId,
         root: input.host.root,
         argv: input.argv,
         cwd: input.cwd,
@@ -184,13 +193,13 @@ export class InProcessJobRegistry {
     }
     input.startupSignal?.removeEventListener('abort', onAbort);
 
-    const key = jobKey(input.config.name, input.host.alias, handle.jobId);
+    const key = jobKey(workspaceId, input.host.alias, handle.jobId);
     const record: StoredJob = {
       key,
       jobId: handle.jobId,
       ...(handle.replicaId === undefined ? {} : { replicaId: handle.replicaId }),
       sessionID: input.sessionID,
-      workspace: input.config.name,
+      workspace: workspaceId,
       directory: this.ctx.location?.directory ?? input.config.dir,
       ...(input.target === undefined ? {} : { target: input.target }),
       host: input.host.alias,
@@ -329,10 +338,10 @@ export class InProcessJobRegistry {
     active.record.exitCode = result.exitCode;
     active.record.signal = result.signal;
     active.record.endedAt = result.endedAt ?? Date.now();
-    active.record.stdoutBytes = result.stdout.length;
-    active.record.stderrBytes = result.stderr.length;
-    active.record.stdoutTail = result.stdout.toString('utf8').slice(-4096);
-    active.record.stderrTail = result.stderr.toString('utf8').slice(-4096);
+    active.record.stdoutBytes = result.stdout.totalBytes;
+    active.record.stderrBytes = result.stderr.totalBytes;
+    active.record.stdoutTail = outputTailText(result.stdout);
+    active.record.stderrTail = outputTailText(result.stderr);
     active.record.notified = false;
     active.handle.close();
     if (await this.persist(active.record)) this.jobs.delete(active.record.key);

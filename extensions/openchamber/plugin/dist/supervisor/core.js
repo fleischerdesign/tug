@@ -1,6 +1,7 @@
 /** The job state machine: claims requests, owns transport handles, writes durable records. */
 import { AgentError } from '../protocol/errors.js';
 import { connectHost, startExecCommand, unpinManifest } from '../protocol/operations.js';
+import { DEFAULT_LOG_CAP_BYTES, FileSpool, outputTailText } from '../protocol/output.js';
 import { JobStore } from '../jobs/store.js';
 import { DEFAULT_MAX_REPLICAS, MAX_ACTIVE_JOBS, isStartRequest, isTerminal, startTransportOptions, transportOfJobHost, } from '../jobs/protocol.js';
 import { endpointIdentity } from '../protocol/transport.js';
@@ -15,9 +16,6 @@ function messageOf(error) {
     if (error instanceof Error)
         return error.message;
     return String(error);
-}
-function tailOf(buffer) {
-    return buffer.subarray(Math.max(0, buffer.length - 4096)).toString('utf8');
 }
 function delay(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
@@ -169,8 +167,12 @@ export class SupervisorCore {
             if (active.closed)
                 continue;
             active.closed = true;
+            const stdoutLog = active.stdoutSpool?.finish();
+            const stderrLog = active.stderrSpool?.finish();
             this.write({
                 ...active.record,
+                ...(stdoutLog === undefined ? {} : { stdoutLog }),
+                ...(stderrLog === undefined ? {} : { stderrLog }),
                 state: 'interrupted',
                 updatedAt: this.now(),
                 endedAt: this.now(),
@@ -303,7 +305,7 @@ export class SupervisorCore {
      * actual pool. An admission wait cannot outlive the pin protection window.
      */
     admissionBlocked(record, request) {
-        if (record.target === 'scratch')
+        if (record.target === 'scratch' || record.target === 'attached')
             return false;
         const limit = request.maxReplicas ?? DEFAULT_MAX_REPLICAS;
         const key = this.jobKey(record);
@@ -377,6 +379,8 @@ export class SupervisorCore {
         this.write({ ...record, state: 'starting', updatedAt: now, waiting: undefined });
         let client;
         let handle;
+        const stdoutSpool = new FileSpool(this.store.logPath(record.jobId, 'stdout'), { capBytes: DEFAULT_LOG_CAP_BYTES });
+        const stderrSpool = new FileSpool(this.store.logPath(record.jobId, 'stderr'), { capBytes: DEFAULT_LOG_CAP_BYTES });
         try {
             client = await this.executor.connect(record.host, startTransportOptions(request));
             if (this.stopping || (this.requireLock && !this.store.ownsLock(this.supervisor.instance))) {
@@ -393,6 +397,7 @@ export class SupervisorCore {
                 current.stdoutTail = update.stdoutTail;
                 current.stderrTail = update.stderrTail;
             };
+            const attached = record.target === 'attached';
             handle = await this.executor.start(client, {
                 workspaceId: record.workspace,
                 root: record.host.root,
@@ -400,16 +405,22 @@ export class SupervisorCore {
                 ...(record.cwd === undefined ? {} : { cwd: record.cwd }),
                 env: request.env,
                 ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
-                ...(request.expectedGeneration === undefined ? {} : { expectedGeneration: request.expectedGeneration }),
-                ...(request.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: request.expectedManifestDigest }),
-                owner: request.owner ?? `supervisor:${this.supervisor.instance}`,
-                ...(request.preferReplica === undefined ? {} : { preferReplica: request.preferReplica }),
-                ...(request.maxReplicas === undefined ? {} : { maxReplicas: request.maxReplicas }),
-                ...(request.idleMs === undefined ? {} : { idleMs: request.idleMs }),
-                ...(request.syncPolicy === undefined ? {} : { syncPolicy: request.syncPolicy }),
-                ...(record.target === 'scratch' ? { unmanaged: true } : {}),
-                assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
+                ...(attached
+                    ? { attached: { root: record.attachedRoot ?? '' } }
+                    : {
+                        ...(request.expectedGeneration === undefined ? {} : { expectedGeneration: request.expectedGeneration }),
+                        ...(request.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: request.expectedManifestDigest }),
+                        owner: request.owner ?? `supervisor:${this.supervisor.instance}`,
+                        ...(request.preferReplica === undefined ? {} : { preferReplica: request.preferReplica }),
+                        ...(request.maxReplicas === undefined ? {} : { maxReplicas: request.maxReplicas }),
+                        ...(request.idleMs === undefined ? {} : { idleMs: request.idleMs }),
+                        ...(request.syncPolicy === undefined ? {} : { syncPolicy: request.syncPolicy }),
+                        ...(record.target === 'scratch' ? { unmanaged: true } : {}),
+                        assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
+                    }),
                 onProgress: progress,
+                stdoutSink: (chunk) => stdoutSpool.write(chunk),
+                stderrSink: (chunk) => stderrSpool.write(chunk),
             });
             // The job now holds its own claim; the preparatory pin has done its job.
             this.requeueAttempts.delete(record.jobId);
@@ -439,13 +450,15 @@ export class SupervisorCore {
                 updatedAt: runningAt,
             };
             this.write(running);
-            const active = { record: running, handle, closed: false };
+            const active = { record: running, handle, closed: false, stdoutSpool, stderrSpool };
             this.active.set(record.jobId, active);
             this.pending.delete(record.jobId);
             void handle.result.then((result) => this.finish(active, result), (error) => this.fail(active, error));
         }
         catch (error) {
             this.pending.delete(record.jobId);
+            const stdoutLog = stdoutSpool.finish();
+            const stderrLog = stderrSpool.finish();
             if (handle)
                 handle.close();
             const current = this.store.readJob(record.jobId);
@@ -496,6 +509,8 @@ export class SupervisorCore {
             if (current !== null && !isTerminal(current.state)) {
                 this.write({
                     ...current,
+                    ...(stdoutLog === undefined ? {} : { stdoutLog }),
+                    ...(stderrLog === undefined ? {} : { stderrLog }),
                     state: 'failed',
                     updatedAt: attemptAt,
                     endedAt: attemptAt,
@@ -514,8 +529,12 @@ export class SupervisorCore {
             return;
         active.closed = true;
         const now = this.now();
+        const stdoutLog = active.stdoutSpool?.finish();
+        const stderrLog = active.stderrSpool?.finish();
         this.write({
             ...active.record,
+            ...(stdoutLog === undefined ? {} : { stdoutLog }),
+            ...(stderrLog === undefined ? {} : { stderrLog }),
             state: result.state,
             ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
             ...(result.generation === undefined ? {} : { generation: result.generation }),
@@ -524,23 +543,28 @@ export class SupervisorCore {
             signal: result.signal,
             endedAt: now,
             updatedAt: now,
-            stdoutBytes: result.stdout.length,
-            stderrBytes: result.stderr.length,
-            stdoutTail: tailOf(result.stdout),
-            stderrTail: tailOf(result.stderr),
+            stdoutBytes: result.stdout.totalBytes,
+            stderrBytes: result.stderr.totalBytes,
+            stdoutTail: outputTailText(result.stdout),
+            stderrTail: outputTailText(result.stderr),
             error: undefined,
         });
         active.handle.close();
         this.active.delete(active.record.jobId);
+        this.store.pruneLogs(now);
         this.pump();
     }
     fail(active, error) {
         if (active.closed)
             return;
         active.closed = true;
+        const stdoutLog = active.stdoutSpool?.finish();
+        const stderrLog = active.stderrSpool?.finish();
         const state = error instanceof AgentError && error.code === 'OPERATION_UNKNOWN' ? 'unknown' : 'failed';
         this.write({
             ...active.record,
+            ...(stdoutLog === undefined ? {} : { stdoutLog }),
+            ...(stderrLog === undefined ? {} : { stderrLog }),
             state,
             updatedAt: this.now(),
             endedAt: this.now(),
@@ -548,6 +572,7 @@ export class SupervisorCore {
         });
         active.handle.close();
         this.active.delete(active.record.jobId);
+        this.store.pruneLogs(this.now());
         this.pump();
     }
     async processCancels() {
@@ -656,7 +681,7 @@ export class SupervisorCore {
     }
     /** Best effort and never part of the job outcome; the pin expires on its own if this fails. */
     async releasePin(request, client) {
-        if (request.pinId === undefined)
+        if (request.target === 'attached' || request.pinId === undefined)
             return;
         let owned;
         try {
@@ -694,6 +719,8 @@ export class SupervisorCore {
             workspace: request.workspace,
             directory: request.directory,
             ...(request.target === undefined ? {} : { target: request.target }),
+            ...(request.attachment === undefined ? {} : { attachment: request.attachment }),
+            ...(request.attachedRoot === undefined ? {} : { attachedRoot: request.attachedRoot }),
             host: request.host,
             argv: [...request.argv],
             ...(request.cwd === undefined ? {} : { cwd: request.cwd }),

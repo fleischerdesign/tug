@@ -398,12 +398,84 @@ fn is_regular(stat: &libc::stat) -> bool {
     stat.st_mode & libc::S_IFMT == libc::S_IFREG
 }
 
+#[cfg(target_os = "macos")]
+fn mode_u32(mode: libc::mode_t) -> u32 {
+    u32::from(mode)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn mode_u32(mode: libc::mode_t) -> u32 {
+    mode
+}
+
 fn mode_of(stat: &libc::stat) -> u32 {
-    stat.st_mode as u32
+    mode_u32(stat.st_mode)
+}
+
+/// Device numbers are `u64` on Linux and `i32` on Darwin; the rest of the agent compares them as
+/// `u64`. Keep the conversion in one cfg-gated place so neither target needs a same-type cast.
+#[cfg(target_os = "macos")]
+pub fn device_number(dev: libc::dev_t) -> u64 {
+    dev as u64
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn device_number(dev: libc::dev_t) -> u64 {
+    dev
+}
+
+#[cfg(target_os = "macos")]
+fn list_xattr_names(fd: libc::c_int, names: *mut libc::c_char, len: usize) -> libc::ssize_t {
+    unsafe { libc::flistxattr(fd, names, len, 0) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn list_xattr_names(fd: libc::c_int, names: *mut libc::c_char, len: usize) -> libc::ssize_t {
+    unsafe { libc::flistxattr(fd, names, len) }
+}
+
+#[cfg(target_os = "macos")]
+fn get_xattr_value(
+    fd: libc::c_int,
+    name: *const libc::c_char,
+    value: *mut libc::c_void,
+    len: usize,
+) -> libc::ssize_t {
+    unsafe { libc::fgetxattr(fd, name, value, len, 0, 0) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn get_xattr_value(
+    fd: libc::c_int,
+    name: *const libc::c_char,
+    value: *mut libc::c_void,
+    len: usize,
+) -> libc::ssize_t {
+    unsafe { libc::fgetxattr(fd, name, value, len) }
+}
+
+#[cfg(target_os = "macos")]
+fn set_xattr_value(
+    fd: libc::c_int,
+    name: *const libc::c_char,
+    value: *const libc::c_void,
+    len: usize,
+) -> libc::c_int {
+    unsafe { libc::fsetxattr(fd, name, value, len, 0, 0) }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn set_xattr_value(
+    fd: libc::c_int,
+    name: *const libc::c_char,
+    value: *const libc::c_void,
+    len: usize,
+) -> libc::c_int {
+    unsafe { libc::fsetxattr(fd, name, value, len, 0) }
 }
 
 fn mtime_ms_of(stat: &libc::stat) -> u64 {
-    (stat.st_mtime as i64 * 1000 + stat.st_mtime_nsec as i64 / 1_000_000).max(0) as u64
+    (stat.st_mtime * 1000 + stat.st_mtime_nsec / 1_000_000).max(0) as u64
 }
 
 fn components(path: &str) -> Result<Vec<&str>, FsError> {
@@ -923,11 +995,11 @@ pub struct StatTuple {
 
 pub fn stat_tuple(stat: &libc::stat) -> StatTuple {
     StatTuple {
-        dev: stat.st_dev as u64,
-        ino: stat.st_ino as u64,
+        dev: device_number(stat.st_dev),
+        ino: stat.st_ino,
         size: stat.st_size.max(0) as u64,
-        mtime_ns: stat.st_mtime as i64 * 1_000_000_000 + stat.st_mtime_nsec as i64,
-        ctime_ns: stat.st_ctime as i64 * 1_000_000_000 + stat.st_ctime_nsec as i64,
+        mtime_ns: stat.st_mtime * 1_000_000_000 + stat.st_mtime_nsec,
+        ctime_ns: stat.st_ctime * 1_000_000_000 + stat.st_ctime_nsec,
     }
 }
 
@@ -960,7 +1032,7 @@ pub fn list_xattrs(file: &File) -> Result<Vec<(String, Vec<u8>)>, FsError> {
     let fd = file.as_raw_fd();
     let mut names = vec![0u8; 4096];
     loop {
-        let count = unsafe { libc::flistxattr(fd, names.as_mut_ptr().cast(), names.len()) };
+        let count = list_xattr_names(fd, names.as_mut_ptr().cast(), names.len());
         if count < 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(libc::ENOTSUP)
@@ -999,9 +1071,7 @@ pub fn list_xattrs(file: &File) -> Result<Vec<(String, Vec<u8>)>, FsError> {
         };
         let mut value = vec![0u8; 4096];
         loop {
-            let size = unsafe {
-                libc::fgetxattr(fd, name_c.as_ptr(), value.as_mut_ptr().cast(), value.len())
-            };
+            let size = get_xattr_value(fd, name_c.as_ptr(), value.as_mut_ptr().cast(), value.len());
             if size < 0 {
                 return Err(FsError::with_data(
                     "UNSUPPORTED_METADATA",
@@ -1031,15 +1101,12 @@ pub fn set_xattr(file: &File, name: &str, value: &[u8]) -> Result<(), FsError> {
             json!({"reason": "xattr", "names": [name]}),
         )
     })?;
-    if unsafe {
-        libc::fsetxattr(
-            file.as_raw_fd(),
-            name.as_ptr(),
-            value.as_ptr().cast(),
-            value.len(),
-            0,
-        )
-    } != 0
+    if set_xattr_value(
+        file.as_raw_fd(),
+        name.as_ptr(),
+        value.as_ptr().cast(),
+        value.len(),
+    ) != 0
     {
         return Err(FsError::with_data(
             "UNSUPPORTED_METADATA",
@@ -1123,7 +1190,7 @@ pub fn acquire_attach_exclusive(state: &Path) -> Result<Option<File>, FsError> {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     fn temp_root() -> (PathBuf, Root) {
         let path = std::env::temp_dir().join(format!(
