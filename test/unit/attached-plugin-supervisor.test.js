@@ -162,6 +162,7 @@ describe('plugin attached background path', { skip: !available && `agent binary 
       assert.equal(record.attachment, 'aosp');
       assert.equal(record.attachedRoot, fixture.root);
       await waitFor(() => notifications.find((entry) => entry.metadata?.jobId === jobId), 5000, 'plugin attached notification');
+      assert.equal(notifications.filter((entry) => entry.metadata?.jobId === jobId).length, 1);
 
       const statusTool = first.tools.find((tool) => tool.name === 'tug_job_status');
       const chunk = await statusTool.execute(
