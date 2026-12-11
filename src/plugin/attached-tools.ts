@@ -633,6 +633,10 @@ export async function installAttachedTools(
       await runtime.assertPermission(ctx, context, 'tug.run', [JSON.stringify(metadata)], metadata, [JSON.stringify(metadata)]);
       await runtime.assertPermission(ctx, context, 'shell', [command], metadata, [command]);
       if (input?.background === true) {
+        const sessionID = context?.sessionID;
+        if (typeof sessionID !== 'string' || sessionID.length === 0) {
+          throw new AgentError('INVALID_REQUEST', 'an attached background shell requires a session id');
+        }
         const connect = runtime.connect ?? connectAttached;
         const client = await connect(session.target, runtime.agentPath === undefined ? {} : { agentPath: runtime.agentPath });
         await attachWorkspace(client, session.target, { register: false });
@@ -642,7 +646,7 @@ export async function installAttachedTools(
           workspace: session.config.name,
           directory: session.directory,
           host: session.host.alias,
-          sessionID: context?.sessionID ?? '',
+          sessionID,
           argv: [session.config.shell, '-c', command],
           ...(cwd === undefined ? {} : { cwd }),
           env: session.config.env,

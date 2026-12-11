@@ -309,6 +309,26 @@ describe('attached native wrapper outputs', () => {
     }
   });
 
+  test('a background shell refuses an empty session id before starting a job', async () => {
+    const { project, configDir } = attachedProject();
+    const client = fakeClient({});
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { tools, cleanup } = await harness(project, client, new Set(['shell']));
+    try {
+      await assert.rejects(
+        () => tools.get('shell').execute({ command: 'true', background: true }, { sessionID: '' }),
+        (error) => error instanceof AgentError
+          && error.code === 'INVALID_REQUEST'
+          && /session id/i.test(error.message),
+      );
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
   test('write creates missing parent directories like the native tool', async () => {
     const { project, configDir } = attachedProject();
     const client = fakeClient({});

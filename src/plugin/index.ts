@@ -1291,6 +1291,7 @@ export default {
               if (extra.length > 0) {
                 throw new AgentError('INVALID_REQUEST', 'attached projects refuse excludes');
               }
+              await assertShellPermission(ctx, context, exec, { target: selected, background, sync: syncMode, excludes });
               if (background) {
                 const client = await connectAttached(attached.target, { agentPath: agentPath() });
                 try {

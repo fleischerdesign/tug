@@ -25,7 +25,7 @@ function writeProject(configDir, directory, body) {
   fs.writeFileSync(paths.projectFile, body);
 }
 
-async function harness(directory, sessionGet) {
+async function harness(directory, sessionGet, permission = async () => {}) {
   const native = new Map();
   const calls = [];
   for (const name of ['read', 'write', 'edit', 'glob', 'grep', 'shell', 'patch']) {
@@ -48,7 +48,7 @@ async function harness(directory, sessionGet) {
     location: { directory },
     tool: { transform: async (edit) => edit(editor) },
     session: { get: sessionGet },
-    permission: { assert: async () => {} },
+    permission: { assert: permission },
     storage: {
       get: async (key) => storage.get(key),
       set: async (key, value) => { storage.set(key, value); },
@@ -63,6 +63,39 @@ async function harness(directory, sessionGet) {
 const context = { sessionID: 'ses_fallback' };
 
 describe('attached routing never falls back across hosts', () => {
+  test('tug_run asserts both the run and shell permissions for an attached project', async () => {
+    const directory = fs.mkdtempSync(path.join(root, 'permission-'));
+    const configDir = fs.mkdtempSync(path.join(root, 'permission-config-'));
+    writeProject(configDir, directory, JSON.stringify({
+      version: 1,
+      name: 'attached',
+      env: {},
+      shell: 'bash',
+      source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+    }));
+    process.env.TUG_CONFIG_DIR = configDir;
+    const actions = [];
+    const { cleanup, tools } = await harness(
+      directory,
+      async () => ({ location: { directory } }),
+      async (input) => {
+        actions.push(input.action);
+        if (input.action === 'shell') throw new Error('shell denied');
+      },
+    );
+    try {
+      await assert.rejects(
+        () => tools.get('tug_run').execute({ argv: ['true'] }, context),
+        /shell denied/,
+      );
+      assert.ok(actions.includes('tug.run'), 'tug.run was not asserted');
+      assert.ok(actions.includes('shell'), 'shell was not asserted');
+    } finally {
+      await cleanup();
+      delete process.env.TUG_CONFIG_DIR;
+    }
+  });
+
   test('a session.get failure is rethrown for an attached project, not routed to native', async () => {
     const directory = fs.mkdtempSync(path.join(root, 'session-failure-'));
     const configDir = fs.mkdtempSync(path.join(root, 'session-failure-config-'));
