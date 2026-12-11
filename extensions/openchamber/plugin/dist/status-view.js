@@ -59,6 +59,10 @@ export function statusView(input) {
     if (input.fallbackLabel !== null) {
         rows.push(note('default', `Default workspace: ${input.fallbackLabel} (no project selected).`, 'muted'));
     }
+    if (input.routing?.state === 'degraded') {
+        const missing = input.routing.missing.length === 0 ? 'an override' : input.routing.missing.join(', ');
+        rows.push(note('routing', `Routing degraded: ${missing} missing; attached sessions keep those tools local.`, 'warning'));
+    }
     if (probes.length === 0) {
         rows.push(note('host-policy', 'No configured host is allowed for workspace operations.', 'warning'));
     }
@@ -93,10 +97,6 @@ export function statusView(input) {
     });
     if (hidden > 0) {
         rows.push(note('limited', `Showing ${probes.length} of ${probes.length + hidden} hosts allowed for workspace operations.`, 'muted'));
-    }
-    if (input.routing?.state === 'degraded') {
-        const missing = input.routing.missing.length === 0 ? 'an override' : input.routing.missing.join(', ');
-        rows.push(note('routing', `Routing degraded: ${missing} missing; attached sessions keep those tools local.`, 'warning'));
     }
     return { rows };
 }

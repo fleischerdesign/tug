@@ -98,8 +98,10 @@ test('the truncation note fits inside the row budget', () => {
     fallbackLabel: null,
     probes: Array.from({ length: 12 }, (_, index) => ready(`host-${index}`)),
     hidden: 8,
+    routing: { state: 'degraded', missing: ['read'] },
   }));
   assert.ok(view.rows.length <= 16);
+  assert.ok(view.rows.some((row) => row.id === 'routing'));
   const last = view.rows.at(-1);
   assert.equal(last.id, 'limited');
   assert.match(last.text, /Showing 12 of 20 hosts/);
@@ -135,7 +137,7 @@ test('an attached probe row passes the SDK schema for every identity', () => {
   }
 });
 
-test('a degraded routing status adds one warning note after the host rows', () => {
+test('a degraded routing status adds one warning note', () => {
   const view = assertContract(statusView({
     kind: 'hosts',
     fallbackLabel: null,
