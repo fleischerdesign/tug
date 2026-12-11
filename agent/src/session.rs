@@ -1038,7 +1038,7 @@ impl Session {
         }
         let mut policy = pool::load_policy(&workspace);
         if let Some(max) = max_replicas {
-            policy.max_replicas = max.max(1).min(pool::HARD_MAX_REPLICAS);
+            policy.max_replicas = max.clamp(1, pool::HARD_MAX_REPLICAS);
         }
         if let Some(idle) = idle_ms {
             policy.idle_ms = Some(idle);
@@ -2351,6 +2351,7 @@ impl Session {
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
     }
 
+    #[allow(clippy::too_many_arguments)] // The wire request has these fields; splitting it only moves the list.
     fn attached_transfer_put(
         &mut self,
         request: &Request,

@@ -346,6 +346,7 @@ pub fn acquire_scratch_shared(state: &Path) -> Result<File, String> {
     for attempt in 0..5 {
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&path)
@@ -369,6 +370,7 @@ pub fn acquire_scratch_exclusive(state: &Path) -> Result<Option<File>, String> {
     let path = scratch_lock_path(state);
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&path)
@@ -912,6 +914,7 @@ pub fn registry_lock() -> Result<File, String> {
     ensure_dir(&root)?;
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(root.join(".registry.lock"))
@@ -2260,11 +2263,8 @@ fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<(), OpenErro
             continue;
         };
         if let Ok(stat) = crate::fsat::stat_leaf(&parent, temp) {
-            let matches = stat.st_ino as u64 == ino
-                && pending
-                    .dev
-                    .map(|dev| stat.st_dev as u64 == dev)
-                    .unwrap_or(true);
+            let matches =
+                stat.st_ino == ino && pending.dev.map(|dev| stat.st_dev == dev).unwrap_or(true);
             if matches {
                 let _ = crate::fsat::unlink(&parent, temp);
             }
@@ -2495,6 +2495,7 @@ pub fn acquire_claim_lock(lock_path: &Path) -> Result<File, String> {
     for attempt in 0..5 {
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(lock_path)
@@ -2529,6 +2530,7 @@ pub fn acquire_claim_shared(lock_path: &Path) -> Result<Option<File>, String> {
     }
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path)
@@ -2913,6 +2915,7 @@ mod tests {
         let lock = state.join("lease.lock");
         let holder = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&lock)

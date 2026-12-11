@@ -399,11 +399,11 @@ fn is_regular(stat: &libc::stat) -> bool {
 }
 
 fn mode_of(stat: &libc::stat) -> u32 {
-    stat.st_mode as u32
+    stat.st_mode
 }
 
 fn mtime_ms_of(stat: &libc::stat) -> u64 {
-    (stat.st_mtime as i64 * 1000 + stat.st_mtime_nsec as i64 / 1_000_000).max(0) as u64
+    (stat.st_mtime * 1000 + stat.st_mtime_nsec / 1_000_000).max(0) as u64
 }
 
 fn components(path: &str) -> Result<Vec<&str>, FsError> {
@@ -923,11 +923,11 @@ pub struct StatTuple {
 
 pub fn stat_tuple(stat: &libc::stat) -> StatTuple {
     StatTuple {
-        dev: stat.st_dev as u64,
-        ino: stat.st_ino as u64,
+        dev: stat.st_dev,
+        ino: stat.st_ino,
         size: stat.st_size.max(0) as u64,
-        mtime_ns: stat.st_mtime as i64 * 1_000_000_000 + stat.st_mtime_nsec as i64,
-        ctime_ns: stat.st_ctime as i64 * 1_000_000_000 + stat.st_ctime_nsec as i64,
+        mtime_ns: stat.st_mtime * 1_000_000_000 + stat.st_mtime_nsec,
+        ctime_ns: stat.st_ctime * 1_000_000_000 + stat.st_ctime_nsec,
     }
 }
 
@@ -1123,7 +1123,7 @@ pub fn acquire_attach_exclusive(state: &Path) -> Result<Option<File>, FsError> {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     fn temp_root() -> (PathBuf, Root) {
         let path = std::env::temp_dir().join(format!(

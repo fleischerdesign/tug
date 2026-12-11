@@ -122,6 +122,7 @@
             nodejs_22
             typescript
             cargo
+            clippy
             rustc
             rustfmt
             gcc

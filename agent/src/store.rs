@@ -184,6 +184,7 @@ pub fn lock_shared(state: &Path) -> Result<StoreLock, String> {
     }
     let file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(state.join("store.lock"))
@@ -286,10 +287,11 @@ pub fn stats(state: &Path) -> StoreStats {
     if let Ok(entries) = fs::read_dir(manifest_dir(state)) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with('.') && name.ends_with(".json") {
-                if entry.metadata().map(|meta| meta.is_file()).unwrap_or(false) {
-                    result.manifests += 1;
-                }
+            if !name.starts_with('.')
+                && name.ends_with(".json")
+                && entry.metadata().map(|meta| meta.is_file()).unwrap_or(false)
+            {
+                result.manifests += 1;
             }
         }
     }
@@ -481,6 +483,7 @@ pub fn gc(state: &Path, dry_run: bool, min_age_ms: Option<u64>) -> Result<GcRepo
     }
     let lock = match OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(state.join("store.lock"))

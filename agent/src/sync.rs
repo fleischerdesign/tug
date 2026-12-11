@@ -4450,7 +4450,6 @@ mod tests {
         replica.root_identity = workspace::current_root_identity(&root);
         let old_policy = Policy {
             excludes: vec!["secret.txt".into()],
-            ..managed_policy()
         };
         set_replica_policy(&mut replica, &old_policy);
         fs::write(root.join("secret.txt"), b"secret").unwrap();
@@ -4903,7 +4902,7 @@ mod tests {
         persist_applying(&mut second, &replica);
 
         replace_with_a_different_identity(&root.join("d"));
-        fs::set_permissions(&root.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(root.join("d"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(root.join("d/third"), b"third party\n").unwrap();
 
         let mut loaded = applied_journal(&replica);
@@ -5160,7 +5159,6 @@ mod tests {
         replica.root_identity = workspace::current_root_identity(&root);
         let policy = Policy {
             excludes: vec!["excluded/".into()],
-            ..managed_policy()
         };
         crate::ownership::reset_sweep_reads();
         let scan = scan_now(&replica, &Manifest::empty(), &policy);
@@ -5304,7 +5302,6 @@ mod tests {
         fs::write(root.join("a/x.log"), b"x").unwrap();
         let policy = Policy {
             excludes: vec!["*.log".into()],
-            ..managed_policy()
         };
         let mut txn = begin_sweep(&replica, policy, 0, "retained-1", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();
@@ -5454,7 +5451,6 @@ mod tests {
         let replica = adopted_replica(&root, &state, &[]);
         let policy = Policy {
             excludes: vec!["excluded/".into()],
-            ..managed_policy()
         };
         let mut txn = begin_sweep(&replica, policy, 0, "special-2", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();

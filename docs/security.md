@@ -201,6 +201,22 @@ by default since 0.16.5); `verify` hashes every file on every scan and reports a
 - Without the extension service (the npm-only plugin path), background jobs stay in the OpenCode
   plugin runtime and a restart interrupts them; the tool reports `supervised: false`.
 
+## Dependency audit
+
+CI runs `cargo audit` against `agent/Cargo.lock` and `transport/Cargo.lock`. A vulnerability fails
+the job (and the release gate); the advisory warnings accepted at 0.19.0 are:
+
+- `chrono 0.4.45` is unmaintained (RUSTSEC-2026-0543). It arrives through the transport's iroh
+  stack; there is no maintained replacement in that tree. It is used only for timestamps, not for
+  security decisions.
+- `serde 1.0.229` and its `serde_core`/`serde_derive` crates are yanked, and `pin-project-lite
+  0.2.18` is yanked. A yanked version is not a vulnerability; the lockfile keeps a reproducible
+  build until the parent crates move.
+- `serde_json` was upgraded from 1.0.154 to 1.0.157 for RUSTSEC-2026-0649, -0650 and -0659 in both
+  lockfiles when 0.19.0 was cut.
+
+A new advisory that changes these entries is a release blocker, not an accepted warning.
+
 ## Reporting
 
 The agent is a stdio process with no listener and no credential store; the optional iroh connector

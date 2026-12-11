@@ -22,9 +22,8 @@ pub struct Frame {
 /// Read one frame. `Ok(None)` means the peer closed cleanly between frames.
 pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Frame>> {
     let mut length = [0u8; 4];
-    match read_exact_or_eof(reader, &mut length)? {
-        false => return Ok(None),
-        true => {}
+    if !read_exact_or_eof(reader, &mut length)? {
+        return Ok(None);
     }
     let length = u32::from_be_bytes(length) as usize;
     if length == 0 || length > MAX_FRAME {
