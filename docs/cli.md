@@ -269,6 +269,11 @@ my-project@workstation: deleted 12 blob(s), 34816000 byte(s), 3 manifest(s)
 a pool agent; the human line prints a `pool:` detail row. An old agent reports no pool rather than
 failing status.
 
+In an attached project `tug status` does not probe a managed root. It reports `kind: "attached"`,
+`state: "ATTACHED"`, the remote root, `rootIdentity`, the identity comparison and the free/total
+space. `--json` carries the same object. `--processes` is not applicable and reports
+`processes: unavailable (attached projects have no replica pool)` while status still exits 0.
+
 `tug status --processes` reads the host's `/proc` through one fixed unmanaged `exec.start` and joins
 the result with the replica pool. A process whose cwd or open file lies in a replica whose claim is
 `FREE` is reported as unclaimed, which is the drift this release fixes for claimed jobs. The scan is

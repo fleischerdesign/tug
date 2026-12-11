@@ -9,7 +9,7 @@ import { WORKSPACE_FILE, agentPathOverride, migrateControllerState } from './mig
 import { TUG_VERSION } from './version.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
-import { attachRemove, attachWorkspace, attachedTarget, connectAttached } from './attached.js';
+import { attachRemove, attachWorkspace, attachedStatus, attachedTarget, connectAttached } from './attached.js';
 import { initAttachedProject, saveHostAttachment } from './config.js';
 import { processOwner } from './protocol/claim.js';
 import { inspectProcesses, unavailableProcessReport } from './processes.js';
@@ -189,6 +189,10 @@ function configOf(flags, hostsOnly = false) {
         }
         throw error;
     }
+}
+/** Which status path a project takes: attached or the managed/scratch status. */
+export function statusKind(config, scratch) {
+    return config.attached !== undefined && !scratch ? 'attached' : 'managed';
 }
 /** Project config by default; `--scratch` gives a remote-only session space. */
 function executionConfigOf(flags) {
@@ -497,6 +501,9 @@ async function cmdStatus(parsed) {
     const scratchTarget = flagSet(parsed.flags, 'scratch');
     const host = hostOf(config, parsed.flags, scratchTarget ? 'scratch' : 'workspace');
     const wantProcesses = flagSet(parsed.flags, 'processes');
+    if (statusKind(config, scratchTarget) === 'attached') {
+        return cmdAttachedStatus(config, host, parsed, wantProcesses);
+    }
     const client = await connectSsh(host, connectOptions(host, parsed.flags));
     try {
         const info = await status(client, config.name, host.root);
@@ -552,6 +559,37 @@ async function cmdStatus(parsed) {
                 process.stdout.write(`pool: ${summary.label}\n`);
             if (processes !== null)
                 printProcessReport(processes);
+        }
+    }
+    finally {
+        client.close();
+    }
+}
+async function cmdAttachedStatus(config, host, parsed, wantProcesses) {
+    const target = attachedTarget(host, config.attached.attachment);
+    const client = await connectAttached(target, connectOptions(host, parsed.flags));
+    try {
+        const attached = await attachWorkspace(client, target, { register: false });
+        const info = await attachedStatus(client, target);
+        const value = { ...attached, ...info, kind: 'attached', state: 'ATTACHED', space: attached.space };
+        if (flagSet(parsed.flags, 'json')) {
+            const view = wantProcesses
+                ? { ...value, processes: unavailableProcessReport('attached projects have no replica pool') }
+                : value;
+            process.stdout.write(`${JSON.stringify(view, null, 2)}\n`);
+            return;
+        }
+        process.stdout.write(`${host.alias}:${target.attachment}: kind attached, state ATTACHED, root ${value.root}\n`);
+        if (value.rootIdentity !== undefined && value.rootIdentity !== null) {
+            process.stdout.write(`rootIdentity: ${JSON.stringify(value.rootIdentity)}\n`);
+        }
+        if (typeof value.identity === 'string')
+            process.stdout.write(`identity: ${value.identity}\n`);
+        if (value.space !== undefined) {
+            process.stdout.write(`space: ${value.space.freeBytes} free / ${value.space.totalBytes} total\n`);
+        }
+        if (wantProcesses) {
+            printProcessReport(unavailableProcessReport('attached projects have no replica pool'));
         }
     }
     finally {

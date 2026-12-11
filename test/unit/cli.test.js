@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { scanCacheOptionsFor } from '../../dist/cli.js';
+import { scanCacheOptionsFor, statusKind } from '../../dist/cli.js';
 import { defaultWorkspaceName } from '../../dist/config.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
@@ -57,6 +57,14 @@ describe('scan cache adapter policy', () => {
     const verify = scanCacheOptionsFor(envFor('verify', verifyState));
     assert.ok(verify.scanCache, 'verify uses the cache');
     assert.equal(verify.scanVerify, true);
+  });
+});
+
+describe('status resolution', () => {
+  test('an attached source chooses attached status and never a managed probe', () => {
+    assert.equal(statusKind({ attached: { host: 'worker', attachment: 'aosp' } }, false), 'attached');
+    assert.equal(statusKind({ attached: { host: 'worker', attachment: 'aosp' } }, true), 'managed');
+    assert.equal(statusKind({}, false), 'managed');
   });
 });
 
@@ -324,6 +332,68 @@ describe('tug init', () => {
 });
 
 const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
+
+describe('CLI attached status through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('reports ATTACHED without probing a managed root', { timeout: 60_000 }, () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'attached-status-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const project = path.join(root, 'project');
+    const remoteRoot = path.join(root, 'remote');
+    for (const dir of [home, configDir, stateDir, project, remoteRoot]) fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
+      version: 1,
+      hosts: { local: { ssh: 'u@local', port: 22 } },
+    }));
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      TUG_CONFIG_DIR: configDir,
+      TUG_STATE_DIR: stateDir,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
+    };
+    const run = (args, cwd = project) => spawnSync(process.execPath, [cli, ...args], {
+      cwd, encoding: 'utf8', env, timeout: 30_000,
+    });
+    const added = run(['attach', 'add', 'local', 'aosp', remoteRoot, '--config-dir', configDir], root);
+    assert.equal(added.status, 0, added.stderr);
+    const init = run(['init', '--attach', 'local:aosp', '--config-dir', configDir]);
+    assert.equal(init.status, 0, init.stderr);
+
+    const json = run(['status', '--host', 'local', '--json', '--config-dir', configDir]);
+    assert.equal(json.status, 0, json.stderr);
+    const value = JSON.parse(json.stdout);
+    assert.equal(value.kind, 'attached');
+    assert.equal(value.state, 'ATTACHED');
+    assert.equal(value.root, remoteRoot);
+    assert.equal(typeof value.space.freeBytes, 'number');
+    assert.equal(typeof value.space.totalBytes, 'number');
+    assert.equal(value.workspaceId, 'attached-local-aosp');
+
+    const text = run(['status', '--host', 'local', '--config-dir', configDir]);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /kind attached/);
+    assert.match(text.stdout, /ATTACHED/);
+    assert.match(text.stdout, new RegExp(remoteRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    assert.doesNotMatch(text.stdout, /WORKSPACE_ROOT_CONFLICT/);
+
+    const processes = run(['status', '--host', 'local', '--processes', '--json', '--config-dir', configDir]);
+    assert.equal(processes.status, 0, processes.stderr);
+    const withProcesses = JSON.parse(processes.stdout);
+    assert.equal(withProcesses.processes.available, false);
+    assert.match(withProcesses.processes.reason, /attached projects/);
+
+    const human = run(['status', '--host', 'local', '--processes', '--config-dir', configDir]);
+    assert.equal(human.status, 0, human.stderr);
+    assert.match(human.stdout, /processes: unavailable \(attached projects have no replica pool\)/);
+  });
+});
 
 describe('CLI scratch transfer through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
   test('fetch --scratch reads a freshly uploaded file', () => {
