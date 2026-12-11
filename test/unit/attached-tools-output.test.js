@@ -63,6 +63,7 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
   return {
     info: { capabilities: { 'workspace.attach@1': 1 } },
     uploads,
+    files,
     async request(method, params) {
       switch (method) {
         case 'workspace.attach':
@@ -80,13 +81,32 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
               reason: 'not-regular',
             });
           }
-          if (!files.has(params.path)) throw new AgentError('NOT_FOUND', `missing ${params.path}`);
+          if (!files.has(params.path)) {
+            const parent = path.posix.dirname(params.path);
+            const parentKnown = parent === '.'
+              || directories.has(parent)
+              || [...files.keys()].some((value) => path.posix.dirname(value) === parent);
+            if (!parentKnown) {
+              throw new AgentError('PATH_UNSAFE', `a parent of ${params.path} does not exist`, false, {
+                path: params.path,
+                reason: 'missing-parent',
+              });
+            }
+            throw new AgentError('NOT_FOUND', `missing ${params.path}`);
+          }
           const bytes = files.get(params.path);
           const streamId = nextStream++;
           buffers.set(streamId, bytes);
           return { streamId, size: bytes.length, digest: digest(bytes), path: params.path, mode: '100644' };
         }
         case 'transfer.put': {
+          if (params.createParents === true) {
+            let parent = path.posix.dirname(params.path);
+            while (parent !== '.' && parent !== '/' && !directories.has(parent)) {
+              directories.add(parent);
+              parent = path.posix.dirname(parent);
+            }
+          }
           const streamId = nextStream++;
           uploadPaths.set(streamId, params.path);
           buffers.set(streamId, Buffer.alloc(0));
@@ -286,6 +306,25 @@ describe('attached native wrapper outputs', () => {
     );
     for (const [name, result] of Object.entries(withoutOutput.results)) {
       assert.equal(Object.hasOwn(result, 'output'), false, `${name} must omit output when the native tool does`);
+    }
+  });
+
+  test('write creates missing parent directories like the native tool', async () => {
+    const { project, configDir } = attachedProject();
+    const client = fakeClient({});
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { tools, cleanup } = await harness(project, client, new Set(['write']));
+    try {
+      const result = await tools.get('write').execute({ path: 'nested/deeper/probe.txt', content: 'hello\n' }, context);
+      assert.equal(result.output, 'Created file successfully: nested/deeper/probe.txt');
+      assert.match(String(result.content), /Created file successfully: nested\/deeper\/probe\.txt/);
+      assert.equal(client.files.has('nested/deeper/probe.txt'), true);
+      assert.equal(client.files.get('nested/deeper/probe.txt').toString(), 'hello\n');
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
     }
   });
 });
