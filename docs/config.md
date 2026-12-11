@@ -190,6 +190,13 @@ In an attached project `tug_read`, `tug_write`, `tug_download` and `tug_fetch` w
 with `background:true` starts an attached background job and returns its id; fetch the output with
 `tug_job_status`.
 
+The plugin's tool surface table (`src/plugin/surface.ts`) is the authoritative list of which tool
+is allowed in which root, target, host-allowlist and capability context, and of the stable code and
+alternative when it is refused. `tug_status.surface` returns the complete, stably sorted table;
+`tug status --json` includes the same field. The attached-session instruction, the tool description
+summary lines and the plugin-level refusals are generated from those rows. A later slice adds its
+rows there, not as a new handler-local refusal.
+
 ### AOSP build tree (example)
 
 The following is an example, not a default. An AOSP checkout keeps its build environment in the

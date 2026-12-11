@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
 import plugin, { runOutput, scanCacheOptionsFor, storedJobOutput } from '../../dist/plugin/index.js';
+import { surfaceStatus } from '../../dist/plugin/surface.js';
 import { configPaths } from '../../dist/config.js';
 import { writeHosts, writeProject } from '../helpers/config.js';
 import { AgentError } from '../../dist/protocol/errors.js';
@@ -143,9 +144,10 @@ describe('OpenCode plugin surface', () => {
         assert.equal(typeof entry.execute, 'function');
       }
       const statusTool = tool(tools, 'tug_status');
-      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'routing']) {
+      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'routing', 'surface']) {
         assert.ok(statusTool.output.properties[key], `tug_status lacks ${key}`);
       }
+      assert.ok(statusTool.output.required.includes('surface'), 'tug_status surface is required');
       const initTool = tool(tools, 'tug_init');
       assert.deepEqual(Object.keys(initTool.input.properties).sort(), ['excludes', 'from', 'hosts', 'requires']);
       assert.deepEqual(initTool.input.required, []);
@@ -253,6 +255,7 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(result.output.space, { freeBytes: 10, totalBytes: 20 });
       assert.equal(result.output.processes.available, false);
       assert.match(result.output.processes.reason, /attached projects have no replica pool/);
+      assert.deepEqual(result.output.surface, surfaceStatus());
       assert.equal(permissions.length, 0, 'the attached status must not ask for tug.processes');
       assert.deepEqual(client.calls, ['workspace.attach', 'workspace.status']);
       assert.doesNotMatch(result.content, /WORKSPACE_ROOT_CONFLICT/);

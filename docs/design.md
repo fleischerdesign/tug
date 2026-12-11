@@ -426,6 +426,31 @@ checked against the latest OpenChamber bundled OpenCode server by `.github/workf
 daily, on dispatch and before a release publishes; a missing tool, field, output shape or plugin API
 fails the job by name.
 
+### Tool surface (0.20.0)
+
+`src/plugin/surface.ts` is the single source of truth for whether a tool may run in a context and,
+when it may not, which stable code and alternative apply. Its rows are
+`(tool, rootKind, target, hostAllow, capability) -> ok | refused(code, alternative)`:
+
+- `rootKind` is `managed`, `attached`, `scratch`, `projectless` or the reserved `attached-root`
+  (secondary attached roots, Slice 4).
+- `target` is `workspace`, `scratch` or `-` for a tool without that parameter.
+- `hostAllow` is the result of the operation's host allowlist, or `-` when the tool does not ask.
+- `capability` is whether the optional `workspace.attach@1` capability is present, or `-`.
+
+The table generates four consumers: the runtime refusal where the decision is plugin-level, the
+complete `tug_status.surface` list (stably sorted, additive in the tool result and `tug status
+--json`), the appended description line for every Tug tool, and the attached-session instruction.
+Only an attached project gets an instruction; a managed session is the default and gets none. The
+attached instruction is generated from the rows and names every attached deviation, so a row
+cannot be added without the session text carrying it. Refusals whose source is the agent or the
+native route stay where they are; the row declares the observed code and the drift test compares
+it.
+
+Every later 0.20 slice that adds a tool or context adds its rows and its drift coverage in the same
+change. A surface refusal in a tool handler outside this table is a bug. The external native-tool
+contract remains `.github/workflows/contract.yml`; the table does not replace it.
+
 ## 8. Errors and recovery
 
 Stable codes (`protocol/errors.json`) and a `retryable` hint. Mutations are not replayed

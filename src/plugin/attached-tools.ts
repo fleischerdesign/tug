@@ -24,6 +24,7 @@ import { applyEdit, decodeText, encodeText } from '../remote-text.js';
 import { renderOutput } from '../protocol/output.js';
 import type { PluginContext, StoredJob, ToolContext, ToolResult } from './types.js';
 import { NATIVE_TOOL_CONTRACT, nativeContractProblems, type RoutingStatus } from './native-contract.js';
+import { surfaceInstruction } from './surface.js';
 import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, rewriteGlobPattern, routePatch, routePath } from './route.js';
 
 const FILE_CONTENT_LIMIT = 64 * 1024;
@@ -534,7 +535,12 @@ export async function installAttachedTools(
     const sessionID = context?.sessionID;
     if (!sessionID || instructions.has(sessionID)) return;
     instructions.add(sessionID);
-    const value = `This project is attached: its files live on ${session.host.alias} at ${session.target.root}. Relative paths and paths under ${session.directory} mean that remote tree for read, write, edit, glob, grep and shell, even if a local file exists. Exceptions stay local: .opencode/, opencode.json(c), AGENTS.md and CLAUDE.md in the project root. Any other absolute path is local to the controller host. shell runs remotely in the project; set workdir outside the project to run locally. One command runs on one host: never mix local and project paths in one command; move files with tug_upload/tug_download. Remote shell has only the declared environment. The remote shell has no PATH unless the project declares env.PATH. No LSP; session undo does not restore remote files. Every result starts with its host.`;
+    const value = surfaceInstruction('attached', {
+      host: session.host.alias,
+      root: session.target.root,
+      directory: session.directory,
+    });
+    if (value === null) return;
     try {
       const instructionsApi = (ctx.session as any)?.instructions?.entry;
       if (instructionsApi?.put) await instructionsApi.put({ sessionID, key: 'tug-attached', value });

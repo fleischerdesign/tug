@@ -26,6 +26,7 @@ import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
 import { installAttachedTools } from './attached-tools.js';
 import { ROUTING_OK } from './native-contract.js';
+import { evaluateSurface, surfaceStatus, surfaceSummary, } from './surface.js';
 import { writeRoutingStatus } from './routing-status.js';
 import { attachWorkspace, attachedTarget, connectAttached, execAttached, probeAttached, readAttached, writeAttached } from '../attached.js';
 import { renderOutput } from '../protocol/output.js';
@@ -51,8 +52,8 @@ function attachedOf(config) {
     }
     return { target: attachedTarget(host, config.attached.attachment), host };
 }
-async function withAttachedClient(target, call) {
-    const client = await connectAttached(target, { agentPath: agentPath() });
+async function withAttachedClient(target, call, connect = connectAttached) {
+    const client = await connect(target, { agentPath: agentPath() });
     try {
         await attachWorkspace(client, target, { register: false });
         return await call(client);
@@ -204,6 +205,20 @@ function targetOf(input) {
         return 'workspace';
     return undefined;
 }
+function assertSurface(tool, context) {
+    const result = evaluateSurface(tool, context);
+    if (result.verdict === 'refused')
+        throw new AgentError(result.code, result.alternative);
+}
+/** The root a resolved operation touches; the capability itself is checked at the point of use. */
+function surfaceRootOf(config, target) {
+    if (target === 'scratch')
+        return 'scratch';
+    return config.attached ? 'attached' : 'managed';
+}
+function surfaceCapabilityOf(rootKind) {
+    return rootKind === 'attached' ? 'present' : '-';
+}
 function positiveInteger(value, name) {
     if (value === undefined)
         return undefined;
@@ -213,7 +228,7 @@ function positiveInteger(value, name) {
     return value;
 }
 /** Resolve the explicit target; absent target means the session's project. */
-async function workspaceOfTarget(ctx, context, target) {
+async function workspaceOfTarget(ctx, context, target, tool) {
     if (target === 'scratch') {
         const directory = await sessionDirectoryOf(ctx, context);
         try {
@@ -231,12 +246,19 @@ async function workspaceOfTarget(ctx, context, target) {
     }
     catch (error) {
         if (error instanceof AgentError && error.code === 'CONFIG_MISSING' && target === undefined) {
-            throw new AgentError('TARGET_REQUIRED', 'This chat has no project workspace. Run `tug init` or call `tug_init` in the project, pass target="scratch" for remote-only execution, or open a project / set a default workspace.');
+            // The table owns the TARGET_REQUIRED alternative; the CONFIG_MISSING text stays the
+            // configuration error so an explicit target keeps its detailed message.
+            assertSurface(tool, {
+                rootKind: 'projectless',
+                target: '-',
+                hostAllow: '-',
+                capability: '-',
+            });
         }
         throw error;
     }
 }
-function hostOf(config, input, operation) {
+function hostOf(config, input, operation, surface) {
     const alias = input.host;
     if (typeof alias !== 'string' || alias.length === 0)
         throw new AgentError('INVALID_REQUEST', 'host is required');
@@ -244,7 +266,24 @@ function hostOf(config, input, operation) {
     if (!host) {
         throw new AgentError('INVALID_REQUEST', `unknown host ${JSON.stringify(alias)}; known: ${Object.keys(config.hosts).join(', ')}`);
     }
-    if (operation !== undefined && !hostAllows(host, operation)) {
+    if (surface !== undefined) {
+        const hostAllow = operation === undefined ? '-' : hostAllows(host, operation) ? 'allowed' : 'not-allowed';
+        const result = evaluateSurface(surface.tool, {
+            rootKind: surface.rootKind,
+            target: surface.target,
+            hostAllow,
+            capability: hostAllow === 'not-allowed' ? '-' : surfaceCapabilityOf(surface.rootKind),
+        });
+        if (result.verdict === 'refused') {
+            // Keep the existing alias-qualified message for the allowlist refusal; the table owns the
+            // decision and every other code's alternative text.
+            const message = result.code === 'HOST_NOT_ALLOWED'
+                ? `host ${JSON.stringify(alias)} is not allowed for ${operation}`
+                : result.alternative;
+            throw new AgentError(result.code, message);
+        }
+    }
+    else if (operation !== undefined && !hostAllows(host, operation)) {
         throw new AgentError('HOST_NOT_ALLOWED', `host ${JSON.stringify(alias)} is not allowed for ${operation}`);
     }
     return host;
@@ -483,6 +522,7 @@ export default {
         const scanOptions = scanCacheOptionsFor();
         const connect = options.connect ?? connectHost;
         const connectAttachment = options.connectAttached ?? connectAttached;
+        const withAttached = (target, run) => withAttachedClient(target, run, connectAttachment);
         const withClient = (host, context, run, clientOptions = {}) => withClientBase(host, context, run, { ...clientOptions, connect });
         const registry = new BackgroundJobs(ctx, agentPath());
         await registry.recoverInterrupted();
@@ -596,7 +636,14 @@ export default {
         /** Filled by installAttachedTools after every native override is registered. */
         let attachedRouting = ROUTING_OK;
         await ctx.tool.transform((tools) => {
-            tools.add({
+            const addTool = (definition) => {
+                const name = definition.name;
+                tools.add({
+                    ...definition,
+                    description: `${definition.description} ${surfaceSummary(name)}`,
+                });
+            };
+            addTool({
                 name: 'tug_status',
                 description: 'Show the effective workspace and whether a host replica is ready, synchronized, or needs recovery. Read-only: it never creates a workspace. Set processes=true to read the host /proc and report processes in replicas without a held claim.',
                 options: { codemode: false },
@@ -637,6 +684,19 @@ export default {
                         },
                         required: ['state', 'missing'],
                     },
+                    surface: {
+                        type: 'array',
+                        items: schema({
+                            tool: string,
+                            rootKind: string,
+                            target: string,
+                            hostAllow: string,
+                            capability: string,
+                            verdict: { type: 'string', enum: ['ok', 'refused'] },
+                            code: string,
+                            alternative: string,
+                        }, ['tool', 'rootKind', 'target', 'hostAllow', 'capability', 'verdict']),
+                    },
                     root: string,
                     rootIdentity: {
                         type: ['object', 'null'],
@@ -667,14 +727,18 @@ export default {
                         },
                         required: ['available', 'reason', 'scanned', 'truncated', 'unclaimed', 'claimed', 'stale', 'unknown'],
                     },
-                }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'processes', 'routing']),
+                }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'processes', 'routing', 'surface']),
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
-                    const config = await workspaceOfTarget(ctx, context, targetOf(input));
+                    const config = await workspaceOfTarget(ctx, context, targetOf(input), 'tug_status');
                     const attachment = config.attached !== undefined && selected !== 'scratch' ? attachedOf(config) : null;
                     const host = attachment !== null
                         ? attachment.host
-                        : hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace');
+                        : hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace', {
+                            tool: 'tug_status',
+                            rootKind: selected === 'scratch' ? 'scratch' : 'managed',
+                            target: selected,
+                        });
                     const wantProcesses = input.processes === true;
                     if (input.processes !== undefined && typeof input.processes !== 'boolean') {
                         throw new AgentError('INVALID_REQUEST', 'processes must be a boolean');
@@ -717,6 +781,7 @@ export default {
                             rootIdentity: probe.rootIdentity ?? null,
                             identity: probe.identity ?? null,
                             routing: attachedRouting,
+                            surface: surfaceStatus(),
                             ...(probe.space === undefined ? {} : { space: probe.space }),
                         });
                     }
@@ -791,11 +856,12 @@ export default {
                         store: summary.store,
                         processes,
                         routing: attachedRouting,
+                        surface: surfaceStatus(),
                         kind: selected === 'scratch' ? 'scratch' : 'managed',
                     });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_init',
                 description: 'Create the local project configuration for this session directory from the existing shared host registry. It never writes into the repository, never changes the host registry and never adopts another checkout. It also recovers settings from an equivalent remote spelling or from a previous remote URL / 32-hex project id. A fresh project must name its excludes explicitly.',
                 options: { codemode: false },
@@ -886,7 +952,7 @@ export default {
                     }
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_sync',
                 description: 'Plan or apply workspace replication to a configured Tug host. Use mode=plan before apply when changes need review. grantOwnership consents to the foreign paths the plan lists.',
                 options: { codemode: false },
@@ -940,9 +1006,14 @@ export default {
                 }, ['workspace', 'host', 'mode', 'modeLabel', 'planDigest', 'planToken', 'changes', 'needed', 'foreign', 'ownershipRequired', 'foreignItems', 'items']),
                 async execute(input, context) {
                     const config = await workspaceOf(ctx, context);
-                    if (config.attached)
-                        throw new AgentError('WORKSPACE_ATTACHED', 'attached projects have no sync');
-                    const host = hostOf(config, input, 'workspace');
+                    if (config.attached) {
+                        assertSurface('tug_sync', { rootKind: 'attached', target: '-', hostAllow: '-', capability: '-' });
+                    }
+                    const host = hostOf(config, input, 'workspace', {
+                        tool: 'tug_sync',
+                        rootKind: 'managed',
+                        target: '-',
+                    });
                     if (input.mode !== 'plan' && input.mode !== 'apply') {
                         throw new AgentError('INVALID_REQUEST', 'mode must be plan or apply');
                     }
@@ -1047,7 +1118,7 @@ export default {
                     return jsonResult(syncOutput(config, host, mode, result), { host: host.alias, mode, planDigest: result.planDigest });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_run',
                 description: 'Run one command against a snapshot of your local checkout on a configured host. It scans the checkout, synchronizes it when it changed, then runs the command there. Edit and explore files locally; every non-excluded change is replicated and an excluded path never leaves your machine. Files persist between calls but shell state does not: put dependent steps in one command. A server or watcher uses background=true, returns a jobId, and resumes this session when it finishes; target="scratch" runs in a private per-session remote space with no sync.',
                 options: { codemode: false, permission: 'shell' },
@@ -1095,11 +1166,18 @@ export default {
                 }, ['workspace', 'target', 'host', 'argv', 'commandLabel', 'background', 'supervised', 'modeLabel', 'state', 'stateLabel', 'exitCode', 'exitLabel', 'jobId', 'replicaId', 'syncLabel', 'syncChanges', 'syncGeneration', 'syncPlanDigest', 'syncItems', 'syncTruncated', 'stdout', 'stderr', 'nextStep']),
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
-                    const config = await workspaceOfTarget(ctx, context, targetOf(input));
+                    const config = await workspaceOfTarget(ctx, context, targetOf(input), 'tug_run');
                     const host = selectHost(config, {
                         ...(typeof input.host === 'string' ? { host: input.host } : {}),
                         ...(Array.isArray(input.tags) ? { tags: input.tags.map(String) } : {}),
                         operation: selected === 'scratch' ? 'scratch' : 'workspace',
+                    });
+                    const runRoot = selected === 'scratch' ? 'scratch' : config.attached ? 'attached' : 'managed';
+                    assertSurface('tug_run', {
+                        rootKind: runRoot,
+                        target: selected,
+                        hostAllow: 'allowed',
+                        capability: surfaceCapabilityOf(runRoot),
                     });
                     const exec = validateExec(config, host, input);
                     const extra = Array.isArray(input.excludes) ? input.excludes.map(String) : [];
@@ -1167,7 +1245,7 @@ export default {
                                     attached: true,
                                 });
                             }
-                            const result = await withAttachedClient(attached.target, (client) => execAttached(client, attached.target, {
+                            const result = await withAttached(attached.target, (client) => execAttached(client, attached.target, {
                                 argv: exec.argv,
                                 ...(exec.cwd === undefined ? {} : { cwd: exec.cwd }),
                                 env: exec.env,
@@ -1199,7 +1277,7 @@ export default {
                     });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_hosts',
                 description: 'List configured hosts and their tags. Use it to choose a host or pass tags to tug_run/host=auto. In a projectless chat this also works without a workspace; target="scratch" lists only hosts allowed for scratch and defaults operation to scratch.',
                 options: { codemode: false },
@@ -1218,7 +1296,7 @@ export default {
                 async execute(input, context) {
                     const selectedTarget = targetOf(input);
                     const config = selectedTarget === 'scratch'
-                        ? await workspaceOfTarget(ctx, context, 'scratch')
+                        ? await workspaceOfTarget(ctx, context, 'scratch', 'tug_hosts')
                         : await hostsWorkspaceOf(ctx, context);
                     const operation = input.operation === 'workspace' || input.operation === 'scratch' || input.operation === 'transfer'
                         ? input.operation
@@ -1243,7 +1321,7 @@ export default {
                     return jsonResult({ workspace: workspaceLabel(config), target: selectedTarget ?? 'workspace', hosts: views, items: views, selected });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_jobs',
                 description: 'List background jobs of this session and its child sessions, newest first.',
                 options: { codemode: false },
@@ -1297,7 +1375,7 @@ export default {
                     return jsonResult({ jobs: rows, items: rows });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_fetch',
                 description: 'Copy one artifact from the selected workspace or scratch space to a local directory, verifying its digest before writing. For arbitrary single files use tug_download.',
                 options: { codemode: false, permission: 'edit' },
@@ -1322,8 +1400,13 @@ export default {
                 }, ['workspace', 'target', 'host', 'artifact', 'file', 'bytes', 'digest', 'statusLabel']),
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
-                    const config = await workspaceOfTarget(ctx, context, targetOf(input));
-                    const host = hostOf(config, input, 'transfer');
+                    const config = await workspaceOfTarget(ctx, context, targetOf(input), 'tug_fetch');
+                    const rootKind = surfaceRootOf(config, selected);
+                    const host = hostOf(config, input, 'transfer', {
+                        tool: 'tug_fetch',
+                        rootKind,
+                        target: selected,
+                    });
                     if (typeof input.artifact !== 'string' || typeof input.dest !== 'string') {
                         throw new AgentError('INVALID_REQUEST', 'artifact and dest are required');
                     }
@@ -1370,7 +1453,7 @@ export default {
                     if (selected === 'workspace') {
                         const attached = attachedOf(config);
                         if (attached) {
-                            const file = await withAttachedClient(attached.target, (client) => receiveAttachedFile(client, attached.target, artifact, target, input.overwrite === true, context?.signal));
+                            const file = await withAttached(attached.target, (client) => receiveAttachedFile(client, attached.target, artifact, target, input.overwrite === true, context?.signal));
                             return jsonResult({
                                 workspace: workspaceLabel(config),
                                 target: selected,
@@ -1409,7 +1492,7 @@ export default {
                     });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_upload',
                 description: 'Upload one local regular file into the session scratch space on a host. Use this for files outside the workspace, such as /tmp artifacts. It never needs a project config and never syncs a workspace.',
                 options: { codemode: false, permission: 'tug.upload' },
@@ -1433,8 +1516,12 @@ export default {
                     if (typeof input.localPath !== 'string' || typeof input.remotePath !== 'string') {
                         throw new AgentError('INVALID_REQUEST', 'localPath and remotePath are required');
                     }
-                    const config = await workspaceOfTarget(ctx, context, 'scratch');
-                    const host = hostOf(config, input, 'transfer');
+                    const config = await workspaceOfTarget(ctx, context, 'scratch', 'tug_upload');
+                    const host = hostOf(config, input, 'transfer', {
+                        tool: 'tug_upload',
+                        rootKind: 'scratch',
+                        target: '-',
+                    });
                     let sourceIdentity;
                     try {
                         sourceIdentity = transferSourceIdentity(path.resolve(config.dir, input.localPath));
@@ -1499,7 +1586,7 @@ export default {
                     }, { host: host.alias, bytes: result.bytes, digest: result.digest });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_download',
                 description: 'Download one regular file from the selected workspace or session scratch space to a local path. The remote path must stay below that workspace root or scratch root; use an absolute remote path only through the workspace that owns it.',
                 options: { codemode: false, permission: 'edit' },
@@ -1527,8 +1614,13 @@ export default {
                         throw new AgentError('INVALID_REQUEST', 'remotePath and localPath are required');
                     }
                     const selected = targetOf(input) ?? 'workspace';
-                    const config = await workspaceOfTarget(ctx, context, targetOf(input));
-                    const host = hostOf(config, input, 'transfer');
+                    const config = await workspaceOfTarget(ctx, context, targetOf(input), 'tug_download');
+                    const rootKind = surfaceRootOf(config, selected);
+                    const host = hostOf(config, input, 'transfer', {
+                        tool: 'tug_download',
+                        rootKind,
+                        target: selected,
+                    });
                     let remotePath;
                     try {
                         remotePath = assertRelativePath(input.remotePath);
@@ -1577,7 +1669,7 @@ export default {
                     if (selected === 'workspace') {
                         const attached = attachedOf(config);
                         if (attached) {
-                            const file = await withAttachedClient(attached.target, (client) => receiveAttachedFile(client, attached.target, remotePath, destination, input.overwrite === true, context?.signal));
+                            const file = await withAttached(attached.target, (client) => receiveAttachedFile(client, attached.target, remotePath, destination, input.overwrite === true, context?.signal));
                             return jsonResult({
                                 workspace: workspaceLabel(config),
                                 target: selected,
@@ -1618,7 +1710,7 @@ export default {
                     }, { host: host.alias, bytes: result.bytes, digest: result.digest });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_read',
                 description: 'Read one UTF-8 text file from the session scratch space or a managed replica. target is required: scratch reads the session scratch space, workspace reads a replica (a held claim is WORKSPACE_BUSY). Returns at most 64 Ki characters per call (2000 lines by default); files above 8 MiB are refused with TOO_LARGE and a hint to tug_run head/tail/grep or tug_download. A single line longer than the character cap is cut mid-line and reported truncated with no continuation (nextOffset: null); use tug_run with line-breaking tools such as fold, cut or grep for such files. Digest and size describe the whole file.',
                 options: { codemode: false, permission: 'tug.read' },
@@ -1670,8 +1762,13 @@ export default {
                         throw new AgentError('INVALID_REQUEST', 'replicaId must be a non-negative integer');
                     }
                     const replicaId = typeof input.replicaId === 'number' ? input.replicaId : undefined;
-                    const config = await workspaceOfTarget(ctx, context, selected);
-                    const host = hostOf(config, input, 'transfer');
+                    const config = await workspaceOfTarget(ctx, context, selected, 'tug_read');
+                    const readRoot = surfaceRootOf(config, selected);
+                    const host = hostOf(config, input, 'transfer', {
+                        tool: 'tug_read',
+                        rootKind: readRoot,
+                        target: selected,
+                    });
                     const endpoint = endpointIdentity(host.transport);
                     await assertPermission(ctx, context, 'tug.read', [
                         `${host.alias}@${endpoint}:${host.root}:${remotePath}:replica:${replicaId ?? 'auto'}`,
@@ -1685,7 +1782,7 @@ export default {
                     if (selected === 'workspace') {
                         const attached = attachedOf(config);
                         if (attached) {
-                            return withAttachedClient(attached.target, async (client) => {
+                            return withAttached(attached.target, async (client) => {
                                 const file = await readAttached(client, attached.target, remotePath, context?.signal);
                                 let decoded;
                                 try {
@@ -1764,7 +1861,7 @@ export default {
                     });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_write',
                 description: 'Write one UTF-8 text file into the session scratch space or, with target="workspace" in an attached project, the attached source. Managed workspaces still use native write plus sync. The publish is atomic; overwrite=false refuses an existing path with DEST_EXISTS. The parent directory must already exist for scratch; an attached write creates parents.',
                 options: { codemode: false, permission: 'tug.write' },
@@ -1812,7 +1909,7 @@ export default {
                     const lines = countTextLines(content);
                     const overwrite = input.overwrite === true;
                     const selected = targetOf(input) ?? 'scratch';
-                    const config = await workspaceOfTarget(ctx, context, selected);
+                    const config = await workspaceOfTarget(ctx, context, selected, 'tug_write');
                     const host = hostOf(config, input, 'transfer');
                     const endpoint = endpointIdentity(host.transport);
                     const preview = content.slice(0, PERMISSION_PREVIEW_CHARS);
@@ -1833,9 +1930,15 @@ export default {
                     if (selected === 'workspace') {
                         const attached = attachedOf(config);
                         if (!attached) {
+                            assertSurface('tug_write', {
+                                rootKind: 'managed',
+                                target: 'workspace',
+                                hostAllow: 'allowed',
+                                capability: '-',
+                            });
                             throw new AgentError('INVALID_REQUEST', 'tug_write target="workspace" is only valid for an attached project; managed workspaces use native write plus sync');
                         }
-                        const existing = await withAttachedClient(attached.target, async (client) => {
+                        const existing = await withAttached(attached.target, async (client) => {
                             try {
                                 return await readAttached(client, attached.target, remotePath, context?.signal);
                             }
@@ -1847,7 +1950,7 @@ export default {
                         });
                         if (existing !== null && !overwrite)
                             throw new AgentError('DEST_EXISTS', remotePath);
-                        const written = await withAttachedClient(attached.target, (client) => writeAttached(client, attached.target, remotePath, bytes, {
+                        const written = await withAttached(attached.target, (client) => writeAttached(client, attached.target, remotePath, bytes, {
                             overwrite: existing !== null,
                             ...(existing === null ? {} : { expectedDigest: existing.digest, mode: existing.mode }),
                             createParents: true,
@@ -1901,7 +2004,7 @@ export default {
                     });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_edit',
                 description: 'Edit one UTF-8 text file in the session scratch space by replacing exactly one occurrence of oldString with newString. Scratch only; never creates a file (NOT_FOUND). The content basis is the digest-verified bytes returned by the agent\'s transfer.get plus one replacement. The published target is always either the previous or the new content, never partial; an abort before the commit request leaves it unchanged; after the commit request the agent may still publish. The file is published at mode 0600, so an edited 0755 script becomes 0600. Tug serializes its own writes to one path in this process, but this is not a compare-and-swap: a foreign process writing between the read and the publish wins (last writer wins). Pass expectedDigest from a prior read/edit/write to refuse a changed file before writing; without it the edit applies to the current bytes. No fuzzy or whitespace matching, and no replaceAll in this version.',
                 options: { codemode: false, permission: 'tug.write' },
@@ -1958,8 +2061,12 @@ export default {
                         throw new AgentError('INVALID_REQUEST', friendlyErrorMessage(error));
                     }
                     const expectedDigest = typeof input.expectedDigest === 'string' ? input.expectedDigest : undefined;
-                    const config = await workspaceOfTarget(ctx, context, 'scratch');
-                    const host = hostOf(config, input, 'transfer');
+                    const config = await workspaceOfTarget(ctx, context, 'scratch', 'tug_edit');
+                    const host = hostOf(config, input, 'transfer', {
+                        tool: 'tug_edit',
+                        rootKind: 'scratch',
+                        target: '-',
+                    });
                     const endpoint = endpointIdentity(host.transport);
                     await assertPermission(ctx, context, 'tug.write', [
                         `${host.alias}@${endpoint}:${host.root}:${remotePath}`,
@@ -2032,7 +2139,7 @@ export default {
                     });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_job_status',
                 description: 'Show the state and bounded output tail of a background Tug job. The job must belong to this session or to a session below it.',
                 options: { codemode: false },
@@ -2085,7 +2192,7 @@ export default {
                     return jsonResult(storedJobOutput(job));
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_job_cancel',
                 description: 'Request cancellation of a background Tug job by id. The job must belong to this session or to a session below it.',
                 options: { codemode: false, permission: 'tug.job.cancel' },
@@ -2125,7 +2232,7 @@ export default {
                     return jsonResult(storedJobOutput(cancelled));
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_recover',
                 description: 'Inspect and resolve a Tug workspace left in RECOVERY. Default mode=recover completes an interrupted apply; mode=abort only works before apply.',
                 options: { codemode: false, permission: 'tug.recover' },
@@ -2144,9 +2251,14 @@ export default {
                 }, ['workspace', 'host', 'state', 'recovered', 'resultLabel', 'nextStep']),
                 async execute(input, context) {
                     const config = await workspaceOf(ctx, context);
-                    if (config.attached)
-                        throw new AgentError('WORKSPACE_ATTACHED', 'attached projects have no recovery: there is no journal');
-                    const host = hostOf(config, input, 'workspace');
+                    if (config.attached) {
+                        assertSurface('tug_recover', { rootKind: 'attached', target: '-', hostAllow: '-', capability: '-' });
+                    }
+                    const host = hostOf(config, input, 'workspace', {
+                        tool: 'tug_recover',
+                        rootKind: 'managed',
+                        target: '-',
+                    });
                     if (input.mode !== undefined && input.mode !== 'abort' && input.mode !== 'recover') {
                         throw new AgentError('INVALID_REQUEST', 'mode must be recover or abort');
                     }
@@ -2187,7 +2299,7 @@ export default {
                     });
                 },
             });
-            tools.add({
+            addTool({
                 name: 'tug_gc',
                 description: 'Collect unreferenced blobs and manifests from the project store on one host. Dry-run by default: it reports what would be deleted unless dryRun=false. minAge accepts a duration such as 30m, 1h or 7d; the agent default is seven days.',
                 options: { codemode: false, permission: 'tug.gc' },
@@ -2210,7 +2322,13 @@ export default {
                 }, ['workspace', 'host', 'dryRun', 'deletedBlobs', 'deletedBytes', 'deletedManifests', 'skipped', 'reason', 'nextStep']),
                 async execute(input, context) {
                     const config = await workspaceOf(ctx, context);
-                    const host = hostOf(config, input, 'workspace');
+                    // The attached refusal is produced by the agent (`WORKSPACE_UNKNOWN`); the plugin does
+                    // not pre-empt it, so the declared row stays an observed surface.
+                    const host = hostOf(config, input, 'workspace', config.attached ? undefined : {
+                        tool: 'tug_gc',
+                        rootKind: 'managed',
+                        target: '-',
+                    });
                     const dryRun = input.dryRun !== false;
                     let minAgeMs;
                     if (input.minAge !== undefined) {
@@ -2286,6 +2404,7 @@ export default {
         const restoreAttached = await installAttachedTools(ctx, {
             assertPermission,
             agentPath: agentPath(),
+            connect: connectAttachment,
             startBackground: startAttachedBackground,
             onRouting: (routing) => {
                 attachedRouting = routing;

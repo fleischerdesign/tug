@@ -29,6 +29,7 @@ import { inspectProcesses, unavailableProcessReport } from './processes.js';
 import type { ProcessReport } from './processes.js';
 import { scratchConfig } from './scratch.js';
 import { configuredStateRoot } from './jobs/paths.js';
+import { surfaceStatus } from './plugin/surface.js';
 import { createFileScanCacheStore } from './protocol/scan-cache.js';
 import type { ScanCacheStore } from './protocol/scan-cache.js';
 import { emptyScanStats } from './protocol/workspace.js';
@@ -553,6 +554,7 @@ async function cmdStatus(parsed: Parsed): Promise<void> {
         idleMs: summary.idleMs,
         replicas: summary.replicas,
         store: summary.store,
+        surface: surfaceStatus(),
         ...(processes === null ? {} : { processes }),
       }, null, 2) + '\n');
     } else {
@@ -576,9 +578,11 @@ async function cmdAttachedStatus(
   try {
     const value = await probeAttached(client, target);
     if (flagSet(parsed.flags, 'json')) {
-      const view = wantProcesses
-        ? { ...value, processes: unavailableProcessReport('attached projects have no replica pool') }
-        : value;
+      const view = {
+        ...value,
+        surface: surfaceStatus(),
+        ...(wantProcesses ? { processes: unavailableProcessReport('attached projects have no replica pool') } : {}),
+      };
       process.stdout.write(`${JSON.stringify(view, null, 2)}\n`);
       return;
     }

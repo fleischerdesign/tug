@@ -90,6 +90,7 @@ same variable with a v0.19.x agent. Both prove refusals, not compatibility.
 | Clean-break refusal of removed agent fields and a 0.19 agent | CTL-11 | `test/integration/migration.test.js`, `test/integration/clean-break.test.js`, `test/integration/protocol-1.4.test.js` |
 | v0.12 agent refused after one connection; v0.12 journal `STATE_TOO_OLD` untouched; 0.12 state data adopted; derived journal not wiped | CTL-45 | `test/integration/migration.test.js` with `TUG_AGENT_PREV_BIN` |
 | v0.19 agent refused once; 0.19 controller handshake refused by the 1.4 agent | CTL-57 | `test/integration/protocol-1.4.test.js` with `TUG_AGENT_PREV_BIN` |
+| One tool-surface table: unique rows, drift-checked refusals, status list, descriptions and attached instruction | CTL-58 | `test/unit/surface.test.js`, `test/unit/plugin.test.js` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/integration/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
 | Project self-init, equivalent remote spellings and `from` recovery | PROJ-05…PROJ-14 | `test/unit/config.test.js`, `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
