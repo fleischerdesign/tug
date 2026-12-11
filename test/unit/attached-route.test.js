@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { checkMixedCommand, commandMentions, routePatch, routePath } from '../../dist/plugin/route.js';
+import { checkMixedCommand, commandMentions, rewriteGlobPattern, routePatch, routePath } from '../../dist/plugin/route.js';
 
 const directory = '/local/project';
 const root = '/remote/aosp';
@@ -67,6 +67,15 @@ describe('attached routing', () => {
     }
     assert.equal(commandMentions(`${directory}2/x`, directory), false);
     assert.equal(commandMentions(`x${directory}/x`, directory), false);
+  });
+
+  test('an absolute glob keeps its wildcard when its prefix is rewritten', () => {
+    assert.equal(rewriteGlobPattern('/usr/lib/**/*.so', '/usr/lib/', '/usr/lib'), '/usr/lib/**/*.so');
+    assert.equal(
+      rewriteGlobPattern('/remote/aosp/.opencode/**/*.md', '/remote/aosp/.opencode/', '/local/project/.opencode'),
+      '/local/project/.opencode/**/*.md',
+    );
+    assert.equal(rewriteGlobPattern('/remote/aosp/*', '/remote/aosp/', '/local/project'), '/local/project/*');
   });
 
   test('patches split by host and refuse remote deletes', () => {

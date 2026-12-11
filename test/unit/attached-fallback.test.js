@@ -63,8 +63,17 @@ async function harness(directory, sessionGet) {
 const context = { sessionID: 'ses_fallback' };
 
 describe('attached routing never falls back across hosts', () => {
-  test('a session.get failure is rethrown, not routed to native', async () => {
+  test('a session.get failure is rethrown for an attached project, not routed to native', async () => {
     const directory = fs.mkdtempSync(path.join(root, 'session-failure-'));
+    const configDir = fs.mkdtempSync(path.join(root, 'session-failure-config-'));
+    writeProject(configDir, directory, JSON.stringify({
+      version: 1,
+      name: 'attached',
+      env: {},
+      shell: 'bash',
+      source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+    }));
+    process.env.TUG_CONFIG_DIR = configDir;
     const { calls, cleanup, tools } = await harness(directory, async () => { throw new Error('session store unavailable'); });
     try {
       await assert.rejects(
@@ -74,6 +83,7 @@ describe('attached routing never falls back across hosts', () => {
       assert.equal(calls.length, 0, 'native read was called after session.get failed');
     } finally {
       await cleanup();
+      delete process.env.TUG_CONFIG_DIR;
     }
   });
 
@@ -89,6 +99,52 @@ describe('attached routing never falls back across hosts', () => {
         /JSON|Unexpected end|config/i,
       );
       assert.equal(calls.length, 0, 'native read was called after a config parse error');
+    } finally {
+      await cleanup();
+      delete process.env.TUG_CONFIG_DIR;
+    }
+  });
+
+  test('a clearly non-attached project delegates despite a malformed host registry', async () => {
+    const directory = fs.mkdtempSync(path.join(root, 'non-attached-'));
+    const configDir = fs.mkdtempSync(path.join(root, 'non-attached-config-'));
+    writeProject(configDir, directory, JSON.stringify({
+      version: 1,
+      name: 'managed',
+      env: {},
+      shell: 'bash',
+    }));
+    fs.writeFileSync(path.join(configDir, 'hosts.json'), '{');
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { calls, cleanup, tools } = await harness(directory, async () => ({ location: { directory } }));
+    try {
+      await tools.get('read').execute({ path: 'src/a.txt' }, context);
+      assert.equal(calls.length, 1, 'native read was not used for a non-attached project');
+      assert.equal(calls[0].name, 'read');
+    } finally {
+      await cleanup();
+      delete process.env.TUG_CONFIG_DIR;
+    }
+  });
+
+  test('an absolute glob rewrites only the routed prefix before native', async () => {
+    const directory = fs.mkdtempSync(path.join(root, 'glob-'));
+    const configDir = fs.mkdtempSync(path.join(root, 'glob-config-'));
+    writeProject(configDir, directory, JSON.stringify({
+      version: 1,
+      name: 'glob',
+      env: {},
+      shell: 'bash',
+      source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+    }));
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { calls, cleanup, tools } = await harness(directory, async () => ({ location: { directory } }));
+    try {
+      await tools.get('glob').execute({ pattern: '/remote/tree/.opencode/**/*.md' }, context);
+      assert.equal(calls[0].name, 'glob');
+      assert.equal(calls[0].input.pattern, path.join(directory, '.opencode/**/*.md'));
+      await tools.get('glob').execute({ pattern: '/usr/lib/**/*.so' }, context);
+      assert.equal(calls[1].input.pattern, '/usr/lib/**/*.so');
     } finally {
       await cleanup();
       delete process.env.TUG_CONFIG_DIR;

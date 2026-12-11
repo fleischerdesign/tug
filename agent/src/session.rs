@@ -3005,7 +3005,9 @@ impl Session {
                     keep_pending = true;
                 }
             }
-            crate::fsat::fsync_dir(&attached.parent)?;
+            // The file is published. A directory fsync failure must not turn a successful
+            // publish into an error; durability is best effort after this point.
+            let _ = crate::fsat::fsync_dir(&attached.parent);
             let mut value = json!({
                 "digest": digest,
                 "size": size,
@@ -5207,6 +5209,42 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("live.txt")).unwrap(), "new");
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn attached_remove_replays_a_pending_temp_before_deleting_the_state() {
+        let (mut session, _guard) = test_session("attached-remove-replay");
+        init(&mut session);
+        let root = attached_root("remove-replay");
+        let first = attach_value(&mut session, "attached-remove-replay", &root, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let state = workspace::state_root().join("attached-remove-replay");
+        let temp = root.join(".tug-upload-remove");
+        fs::write(&temp, "partial").unwrap();
+        let metadata = fs::metadata(&temp).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        workspace::write_pending(
+            &state,
+            "test-owner",
+            21,
+            &workspace::PendingWrite {
+                parent: ".".into(),
+                name: "file.txt".into(),
+                temp: Some(".tug-upload-remove".into()),
+                ino: Some(metadata.ino()),
+                dev: Some(metadata.dev()),
+            },
+        )
+        .unwrap();
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"workspace.remove","params":{
+                "workspaceId":"attached-remove-replay","dryRun":false}}),
+        );
+        assert!(removed.get("result").is_some(), "{removed}");
+        assert!(!temp.exists(), "remove left the pending temp in the root");
+        assert!(root.exists(), "remove deleted the attached root");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

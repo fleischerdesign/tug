@@ -4,21 +4,48 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { TugError } from '../errors.js';
 import { AgentError } from '../protocol/errors.js';
-import { loadSessionConfig } from '../config.js';
+import { configPaths, loadSessionConfig } from '../config.js';
 import { attachedTarget, attachWorkspace, connectAttached, execAttached, readAttached, writeAttached, } from '../attached.js';
 import { applyEdit, decodeText, encodeText } from '../remote-text.js';
 import { startAttachedJob } from './attached-jobs.js';
-import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, routePatch, routePath } from './route.js';
+import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, rewriteGlobPattern, routePatch, routePath } from './route.js';
 const FILE_CONTENT_LIMIT = 64 * 1024;
 const SEARCH_CAP = 100;
+/** Classify the project file without validating the host registry. */
+function projectSourceKind(directory) {
+    let projectFile;
+    try {
+        projectFile = configPaths(directory).projectFile;
+    }
+    catch {
+        return 'unknown';
+    }
+    if (!fs.existsSync(projectFile))
+        return 'other';
+    try {
+        const value = JSON.parse(fs.readFileSync(projectFile, 'utf8'));
+        return value?.source?.kind === 'attached' ? 'attached' : 'other';
+    }
+    catch {
+        return 'unknown';
+    }
+}
 async function sessionDirectory(ctx, context) {
     const sessionID = context?.sessionID;
     if (!sessionID)
         return ctx.location?.directory ?? process.cwd();
     if (!ctx.session)
         return ctx.location?.directory ?? process.cwd();
-    const session = await ctx.session.get({ sessionID });
-    return session.location?.directory ?? ctx.location?.directory ?? process.cwd();
+    try {
+        const session = await ctx.session.get({ sessionID });
+        return session.location?.directory ?? ctx.location?.directory ?? process.cwd();
+    }
+    catch (error) {
+        const fallback = ctx.location?.directory ?? process.cwd();
+        if (projectSourceKind(fallback) === 'other')
+            return fallback;
+        throw error;
+    }
 }
 async function attachedSession(ctx, context) {
     const directory = await sessionDirectory(ctx, context);
@@ -28,6 +55,8 @@ async function attachedSession(ctx, context) {
     }
     catch (error) {
         if (error instanceof TugError && error.code === 'config-missing')
+            return null;
+        if (projectSourceKind(directory) === 'other')
             return null;
         throw error;
     }
@@ -343,11 +372,18 @@ export async function installAttachedTools(ctx, runtime) {
                 return native.execute(input, context);
             await ensureInstruction(session, context);
             const pattern = typeof input?.pattern === 'string' ? input.pattern : '';
-            const route = path.isAbsolute(pattern)
-                ? routeFor(session, globStaticPrefix(pattern) || path.dirname(pattern))
-                : routeFor(session, typeof input?.path === 'string' ? input.path : '.');
-            if (route.target === 'local')
-                return tagged(await native.execute({ ...input, ...(typeof input?.path === 'string' ? { path: route.path } : {}), ...(path.isAbsolute(pattern) ? { pattern: route.path } : {}) }, context), session, 'local');
+            const staticPrefix = path.isAbsolute(pattern) ? (globStaticPrefix(pattern) || path.dirname(pattern)) : undefined;
+            const route = staticPrefix === undefined
+                ? routeFor(session, typeof input?.path === 'string' ? input.path : '.')
+                : routeFor(session, staticPrefix);
+            if (route.target === 'local') {
+                const rewritten = staticPrefix === undefined ? undefined : rewriteGlobPattern(pattern, staticPrefix, route.path);
+                return tagged(await native.execute({
+                    ...input,
+                    ...(typeof input?.path === 'string' ? { path: route.path } : {}),
+                    ...(rewritten === undefined ? {} : { pattern: rewritten }),
+                }, context), session, 'local');
+            }
             const clause = session.config.search?.glob;
             if (clause === undefined)
                 throw new AgentError('ROUTE_UNSUPPORTED', 'tug route: no search.glob clause; use shell');

@@ -2215,6 +2215,11 @@ fn replay_pending_if_exclusive(state: &Path, root: &crate::fsat::Root) -> Result
     result
 }
 
+/// Replay while the caller already holds `attach.lock` exclusively.
+pub fn replay_pending_locked(state: &Path, root: &crate::fsat::Root) -> Result<(), String> {
+    replay_pending(state, root).map_err(|error| error.message)
+}
+
 /// Remove our own temp file when its name and recorded inode still match. The check runs before
 /// any target existence test, so a crash before an overwrite or between link and unlink cannot
 /// leave the temp behind.

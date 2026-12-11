@@ -133,6 +133,18 @@ export function globStaticPrefix(pattern) {
         index += 1;
     return pattern.slice(0, index);
 }
+/** Rewrite an absolute glob pattern when only its static prefix moved (for example R -> D). */
+export function rewriteGlobPattern(pattern, staticPrefix, routedPath) {
+    const prefix = normalizeAbsolute(staticPrefix);
+    const routed = normalizeAbsolute(routedPath);
+    if (prefix === routed)
+        return pattern;
+    const suffix = pattern.slice(staticPrefix.length);
+    if (suffix.length === 0) {
+        return pattern.endsWith('/') ? `${routed.replace(/\/+$/, '')}/` : routed;
+    }
+    return `${routed}${suffix.startsWith('/') || routed.endsWith('/') ? '' : '/'}${suffix}`;
+}
 /** Whether a command mentions a boundary path at a literal word/path boundary. */
 export function commandMentions(command, boundary) {
     const escaped = boundary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

@@ -34,7 +34,9 @@ exec or transfer alive against removal.
 The plugin keeps the native tool names and delegates unchanged in every non-attached session.
 For an attached session it routes each call with the pure function in `src/plugin/route.ts`:
 paths under D or R go to Tug, everything else goes to the captured native executor. There is no
-fallback to the other host and no configuration for the route. `.opencode/**`, `opencode.json`,
+fallback to the other host and no configuration for the route. A session lookup or config error
+fails closed when the project source is attached or the project file exists but cannot be parsed;
+a clearly non-attached project delegates as before, even if an unrelated host registry is broken. `.opencode/**`, `opencode.json`,
 `opencode.jsonc`, `AGENTS.md` and `CLAUDE.md` stay local metadata. `shell` routes by `workdir`;
 the project shell and declared environment are used for the remote command.
 

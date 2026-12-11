@@ -1223,6 +1223,16 @@ fn remove_attached(
             "replicas": [],
         }));
     }
+    // Remove a crashed upload's temp before the state directory and its journal disappear. The
+    // exclusive attach.lock is already held; a replaced or missing root cannot be replayed.
+    if let Ok(root) = crate::fsat::Root::open_checked(
+        Path::new(&attached.root),
+        state_dir,
+        attached.root_identity.as_ref(),
+    ) {
+        workspace::replay_pending_locked(state_dir, &root)
+            .map_err(|error| PoolError::new("INTERNAL", error, false))?;
+    }
     let stamp = stamp();
     let tombstone = state_dir.with_file_name(format!(".remove-{id}@{stamp}"));
     if let Err(error) = fs::rename(state_dir, &tombstone) {

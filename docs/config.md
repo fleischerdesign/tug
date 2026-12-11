@@ -171,6 +171,10 @@ a clause the wrapper tells the model to use the shell.
 to the attachment; the omission is reporting-only. The native `patch` tool is refused for remote
 paths; use `write`/`edit` or the shell.
 
+A session lookup or config failure fails closed only when the project source is attached, or when
+the project file exists but cannot be parsed (so its source is unknown). A clearly non-attached
+project delegates to the native tools as before, even when an unrelated host registry is broken.
+
 In an attached project `tug_read`, `tug_write`, `tug_download` and `tug_fetch` with
 `target:"workspace"` address the attachment rather than a replica; `tug_run` with
 `target:"workspace"` executes there. `tug_sync` and `tug_recover` are refused. A native `shell`
