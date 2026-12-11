@@ -19,10 +19,11 @@ import {
 } from '../../dist/protocol/operations.js';
 import { runWorkspace } from '../../dist/run.js';
 import { scanWorkspace } from '../../dist/protocol/workspace.js';
+import { canonicalPath, caseSensitiveVolume } from '../helpers/paths.js';
 
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-strategy-d-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-strategy-d-')));
 const stateRoot = path.join(base, 'state');
 process.env.TUG_AGENT_STATE_DIR = stateRoot;
 fs.mkdirSync(stateRoot, { recursive: true });
@@ -608,7 +609,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
     }
   });
 
-  test('alias: preview and claim agree on the foreign set and never delete an alias', { timeout: 60_000 }, async () => {
+  test('alias: preview and claim agree on the foreign set and never delete an alias', { timeout: 60_000 }, async (t) => {
     process.env.TUG_AGENT_TEST_PROBE = 'case';
     const name = 'sd-alias';
     const root = rootFor(name);
@@ -616,6 +617,10 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
     const client = await connectProcess(binary);
     try {
       fs.mkdirSync(root, { recursive: true });
+      if (!caseSensitiveVolume(root)) {
+        t.skip('the volume folds case; the simulated folding probe needs a case-sensitive store');
+        return;
+      }
       await sync(client, name, source, root, { adopt: true });
       fs.renameSync(path.join(root, 'Dir'), path.join(root, 'dir'));
       fs.writeFileSync(path.join(root, 'dir/foreign.txt'), 'foreign\n');
@@ -669,13 +674,17 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
     }
   });
 
-  test('alias: an exact filesystem has no alias', { timeout: 60_000 }, async () => {
+  test('alias: an exact filesystem has no alias', { timeout: 60_000 }, async (t) => {
     const name = 'sd-alias-exact';
     const root = rootFor(name);
     const source = sourceTree(name, { 'Dir/app.txt': 'app\n' });
     const client = await connectProcess(binary);
     try {
       fs.mkdirSync(root, { recursive: true });
+      if (!caseSensitiveVolume(root)) {
+        t.skip('the volume folds case; an exact filesystem cannot be represented here');
+        return;
+      }
       await sync(client, name, source, root, { adopt: true });
       fs.renameSync(path.join(root, 'Dir'), path.join(root, 'dir'));
       fs.writeFileSync(path.join(root, 'dir/foreign.txt'), 'foreign\n');

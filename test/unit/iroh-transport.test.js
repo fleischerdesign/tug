@@ -33,6 +33,7 @@ import { scratchIdentity } from '../../dist/scratch.js';import {
   irohHelperPath,
   irohKeyPath,
 } from '../../dist/protocol/transport.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const roots = [];
 after(() => {
@@ -40,7 +41,7 @@ after(() => {
 });
 
 function temp(prefix = 'tug-iroh-') {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const directory = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   roots.push(directory);
   return directory;
 }

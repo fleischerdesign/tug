@@ -22,10 +22,11 @@ import {
 import { startExecCommand } from '../../dist/protocol/operations.js';
 import { JobStore } from '../../dist/jobs/store.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-pin-lifecycle-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-pin-lifecycle-')));
 const agentState = path.join(base, 'agent-state');
 process.env.TUG_AGENT_STATE_DIR = agentState;
 fs.mkdirSync(agentState, { recursive: true });

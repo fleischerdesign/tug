@@ -22,10 +22,11 @@ import {
 import { manifestDigest, scanWorkspace } from '../../dist/protocol/workspace.js';
 import { prepareBackgroundRun, runWorkspace } from '../../dist/run.js';
 import { InProcessJobRegistry } from '../../dist/plugin/in-process-jobs.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-pool-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-pool-')));
 const state = path.join(base, 'state');
 process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });

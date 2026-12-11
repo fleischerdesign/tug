@@ -19,6 +19,7 @@ import {
   downloadFile,
   syncWorkspace,
 } from '../../dist/protocol/operations.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
 const available = fs.existsSync(agentBinary);
@@ -28,7 +29,7 @@ after(() => {
 });
 
 function temp(prefix) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const directory = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   roots.push(directory);
   return directory;
 }

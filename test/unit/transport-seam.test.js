@@ -12,6 +12,7 @@ import plugin from '../../dist/plugin/index.js';
 import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { syncPlanToken } from '../../dist/protocol/operations.js';
 import { endpointFields, endpointIdentity, sshArgs } from '../../dist/protocol/transport.js';
+import { canonicalPath } from '../helpers/paths.js';
 
 const roots = [];
 after(() => {
@@ -19,7 +20,7 @@ after(() => {
 });
 
 function temp(prefix) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const directory = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
   roots.push(directory);
   return directory;
 }

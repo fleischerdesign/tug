@@ -5,8 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, test } from 'node:test';
 import { manifestDigest, scanWorkspace } from '../../dist/protocol/workspace.js';
+import { canonicalPath } from '../helpers/paths.js';
 
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-workspace-unit-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-workspace-unit-')));
 process.on('exit', () => fs.rmSync(base, { recursive: true, force: true }));
 
 function entry(entryPath, type = 'file') {
@@ -82,12 +83,20 @@ describe('identity mode', () => {
 });
 
 describe('scan source report', () => {
-  test('samples FIFOs and non-UTF-8 names without failing the scan', async () => {
+  test('samples FIFOs and non-UTF-8 names without failing the scan', async (t) => {
     const source = path.join(base, 'report');
     fs.mkdirSync(source);
     execFileSync('mkfifo', [path.join(source, 'pipe')]);
     const invalidName = Buffer.from([0xff, 0xfe]);
-    fs.writeFileSync(Buffer.concat([Buffer.from(source + path.sep), invalidName]), 'x');
+    try {
+      fs.writeFileSync(Buffer.concat([Buffer.from(source + path.sep), invalidName]), 'x');
+    } catch (error) {
+      if (error.code === 'EILSEQ') {
+        t.skip('the filesystem refuses non-UTF-8 names (EILSEQ); the fixture cannot exist here');
+        return;
+      }
+      throw error;
+    }
     // U+FFFD is a valid UTF-8 character; a name that contains it must not be mistaken for a
     // non-UTF-8 name.
     const replacement = 'replacement-\uFFFD.txt';

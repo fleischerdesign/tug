@@ -10,8 +10,9 @@ import { attachedState } from '../../dist/status.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
 import { writeHosts, writeProject } from '../helpers/config.js';
+import { canonicalPath } from '../helpers/paths.js';
 
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-cli-'));
+const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-cli-')));
 const cli = path.resolve('bin/tug.js');
 // Keep the CLI's controller defaults inside this test's temp tree; the migration tests cover the
 // real defaults explicitly.

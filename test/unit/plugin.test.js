@@ -8,12 +8,13 @@ import { writeHosts, writeProject } from '../helpers/config.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 import fs from 'node:fs';
 import os from 'node:os';
+import { canonicalPath } from '../helpers/paths.js';
 
-const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-'));
-const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-config-'));
+const workspace = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-')));
+const configDir = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-config-')));
 writeHosts(configDir);
 writeProject(workspace, configDir, { name: 'plugin-tests', excludes: [] });
-const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-state-'));
+const stateDir = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-state-')));
 process.env.TUG_CONFIG_DIR = configDir;
 process.env.TUG_STATE_DIR = stateDir;
 after(() => {
@@ -162,8 +163,8 @@ describe('OpenCode plugin surface', () => {
   });
 
   test('tug_status reports a fake attached agent as ATTACHED without a managed probe', async () => {
-    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-'));
-    const attachedConfig = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-config-'));
+    const project = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-')));
+    const attachedConfig = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-attached-config-')));
     const oldConfigDir = process.env.TUG_CONFIG_DIR;
     fs.writeFileSync(path.join(attachedConfig, 'hosts.json'), JSON.stringify({
       version: 1,

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { compileMatcherDigest } from '../../dist/protocol/operations.js';
+import { canonicalPath } from '../helpers/paths.js';
 import {
   connectProcess,
   downloadFile,
@@ -19,7 +20,7 @@ import {
 
 const binary = process.env.TUG_AGENT_BIN ?? path.resolve('agent/target/debug/tug-agent');
 const available = fs.existsSync(binary);
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-v1-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-v1-')));
 const source = path.join(base, 'source');
 const replica = path.join(base, 'replica');
 const state = path.join(base, 'state');
