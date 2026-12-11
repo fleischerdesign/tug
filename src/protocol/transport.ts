@@ -186,6 +186,7 @@ export function sshArgs(host: SshTarget, agentPath: string): string[] {
     '-o', 'ServerAliveInterval=15',
     '-o', 'ServerAliveCountMax=4',
     '-p', String(host.port),
+    '--',
     host.ssh,
     agentPath,
     'stdio',

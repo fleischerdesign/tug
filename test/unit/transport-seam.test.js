@@ -421,11 +421,20 @@ describe('ssh argv', () => {
         '-o', 'ServerAliveInterval=15',
         '-o', 'ServerAliveCountMax=4',
         '-p', '2222',
+        '--',
         'philipp@10.0.0.5',
         '/opt/tug/bin/tug-agent',
         'stdio',
       ],
     );
+  });
+
+  test('puts -- immediately before the destination and only once', () => {
+    const args = sshArgs({ ssh: 'u@h', port: 22 }, 'tug-agent');
+    const separators = args.filter((value) => value === '--');
+    assert.equal(separators.length, 1);
+    assert.equal(args.indexOf('--'), args.indexOf('u@h') - 1);
+    assert.equal(args.at(-1), 'stdio');
   });
 });
 
