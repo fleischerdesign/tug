@@ -190,6 +190,70 @@ In an attached project `tug_read`, `tug_write`, `tug_download` and `tug_fetch` w
 with `background:true` starts an attached background job and returns its id; fetch the output with
 `tug_job_status`.
 
+### AOSP build tree (example)
+
+The following is an example, not a default. An AOSP checkout keeps its build environment in the
+project `env` map, because a remote shell starts with exactly that environment, and searches skip
+the generated trees with static clause elements.
+
+```json
+{
+  "version": 1,
+  "name": "aosp",
+  "source": { "kind": "attached", "host": "worker", "attachment": "aosp" },
+  "env": {
+    "PATH": "/usr/bin:/bin",
+    "JAVA_HOME": "/usr/lib/jvm/java-21-openjdk-amd64",
+    "USER": "builder",
+    "LC_ALL": "C.UTF-8",
+    "CCACHE_DIR": "/srv/ccache",
+    "CCACHE_BASEDIR": "/srv/aosp",
+    "USE_CCACHE": "1",
+    "OUT_DIR": "out"
+  },
+  "shell": "bash",
+  "search": {
+    "grep": { "argv": ["rg", "--null", "--line-number", "--no-heading", "--color=never",
+                       "--glob", "!out/**", "--glob", "!.repo/**", "-e", "{pattern}"],
+              "include": ["--glob", "{include}"], "path": ["--", "{path}"], "noMatchExit": 1,
+              "literal": ["-F"], "caseInsensitive": ["-i"] },
+    "glob": { "argv": ["rg", "--files", "--null", "--glob", "!out/**", "--glob", "!.repo/**"],
+              "pattern": ["--glob", "{pattern}"], "path": ["--", "{path}"],
+              "hidden": ["--hidden"] },
+    "list": { "argv": ["find", "{path}", "-maxdepth", "1", "-print0"] }
+  }
+}
+```
+
+`out/` and `.repo/` are skipped by these search clauses only; an attached project has no
+`excludes` list, and the wrappers never delete or rewrite the remote tree. A build is one shell
+call: `background:true` returns a job id immediately, `timeout` is the remote command's own budget
+in milliseconds, and `tug_job_status` returns output without waiting for the build to finish. The
+command below is an example for that host; `m` and `soong_ui` read the environment above.
+
+```json
+{
+  "command": "source build/envsetup.sh && lunch aosp_arm64-trunk_staging-userdebug && m -j\"$(nproc)\"",
+  "background": true,
+  "timeout": 14400000
+}
+```
+
+The project's `AGENTS.md` can repeat the operational rules for the model. This snippet is an
+example, not a Tug file:
+
+```markdown
+- This project is attached. `read`, `write`, `edit`, `glob`, `grep` and `shell` address the remote
+  tree; other absolute paths are local to the controller.
+- Read a file before editing it. If a write or edit returns `CONTENT_CHANGED`, read it again and
+  retry from the fresh digest instead of forcing the old content.
+- Start long builds (`m`, `ninja`, `soong_ui`) as one `shell` call with `background:true` and a
+  generous `timeout`; check `tug_job_status` instead of keeping the turn open.
+- The build environment is the project `env` map. Change it in the project file, not inside the
+  build command, so every step sees the same `JAVA_HOME`, `USER`, `LC_ALL`, `CCACHE_*` and
+  `OUT_DIR`.
+```
+
 ## Project configuration
 
 Machines belong to the host registry, not to a project. A project describes what it needs and owns

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, openWorkspaceUnmanaged, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, resetScratchRootWarningsForTest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, DOWNLOAD_IDLE_TIMEOUT_MS, DOWNLOAD_TOTAL_TIMEOUT_MS, downloadFile, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, openWorkspaceUnmanaged, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, resetScratchRootWarningsForTest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
 import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 
@@ -1312,5 +1312,57 @@ describe('remote text bytes', () => {
       }),
       (error) => error.code === 'PATH_UNSAFE' && !/mkdir/.test(error.message),
     );
+  });
+
+  test('downloadFile uses the download watchdogs and still verifies size and digest', async () => {
+    const expected = Buffer.from('download payload\n');
+    const destination = fs.mkdtempSync(path.join(base, 'download-'));
+    const collects = [];
+    const makeClient = (bytes, size = bytes.length, digest = digestOf(bytes)) => ({
+      info: { capabilities: { transfer: 1 } },
+      request: async (method, params) => {
+        if (method === 'workspace.open') {
+          return { generation: 0, manifestDigest: '', recovery: false, root: params.root, state: 'UNMANAGED' };
+        }
+        if (method === 'transfer.get') return { streamId: 4, size, digest };
+        throw new Error(`unexpected ${method}`);
+      },
+      collectToFile: async (streamId, file, options) => {
+        collects.push({ streamId, options });
+        fs.writeFileSync(file, bytes);
+        return Buffer.alloc(0);
+      },
+    });
+    const downloaded = await downloadFile(makeClient(expected), {
+      workspaceId: 'w',
+      root: '/scratch',
+      path: 'a.txt',
+      dest: path.join(destination, 'a.txt'),
+      unmanaged: true,
+    });
+    assert.equal(fs.readFileSync(downloaded.file, 'utf8'), 'download payload\n');
+    assert.equal(downloaded.digest, digestOf(expected));
+    assert.deepEqual(
+      collects.map(({ options }) => [options.timeoutMs, options.idleTimeoutMs]),
+      [[DOWNLOAD_TOTAL_TIMEOUT_MS, DOWNLOAD_IDLE_TIMEOUT_MS]],
+    );
+    assert.ok(DOWNLOAD_IDLE_TIMEOUT_MS < DOWNLOAD_TOTAL_TIMEOUT_MS);
+
+    await assert.rejects(downloadFile(makeClient(expected, expected.length, digestOf(Buffer.from('other'))), {
+      workspaceId: 'w',
+      root: '/scratch',
+      path: 'a.txt',
+      dest: path.join(destination, 'digest.txt'),
+      unmanaged: true,
+    }), (error) => error.code === 'BLOB_CORRUPT');
+    await assert.rejects(downloadFile(makeClient(expected, expected.length + 1), {
+      workspaceId: 'w',
+      root: '/scratch',
+      path: 'a.txt',
+      dest: path.join(destination, 'size.txt'),
+      unmanaged: true,
+    }), (error) => error.code === 'BLOB_CORRUPT');
+    assert.equal(fs.existsSync(path.join(destination, 'digest.txt')), false);
+    assert.equal(fs.existsSync(path.join(destination, 'size.txt')), false);
   });
 });

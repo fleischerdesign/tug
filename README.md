@@ -168,7 +168,11 @@ the controller reports `CONFIG_MISSING`. On first run the panel fills both edito
 registry, reports `configMissing`, and only writes the project file when the form is saved; it
 never invents a workspace. A host's `allow` field can limit it to scratch or transfers. Nothing is written to the repository. It uses only public
 OpenChamber SDK and OpenCode plugin APIs; Nix is an optional packaging path, not a runtime
-requirement.
+requirement. Because those APIs are a live contract, `npm run check:contract` loads the built
+plugin into the latest OpenChamber's bundled OpenCode server and fails naming a missing native
+tool, input field, output shape or plugin API; at runtime a missing native override is reported as
+`routing: degraded` in `tug_status` and as a warning in the status section instead of silently
+staying local.
 
 A chat without a project uses OpenChamber's internal chat-data directory. Tug then falls back to a
 configured **default workspace** (`tug default /path/to/project`); the status section names it and

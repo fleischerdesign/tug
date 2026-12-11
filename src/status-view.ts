@@ -17,6 +17,7 @@ import {
 import type { GuestStatusRow, GuestStatusView } from '@openchamber/sdk';
 
 import type { ReplicaState } from './status.js';
+import type { RoutingStatus } from './plugin/native-contract.js';
 
 /** One host as the status probe found it; `pool` is '' when the host has no pool detail. */
 export type HostProbe =
@@ -43,6 +44,8 @@ export type StatusViewInput =
     readonly probes: readonly HostProbe[];
     /** Allowed hosts left out of this view; 0 when every allowed host is shown. */
     readonly hidden: number;
+    /** The plugin's native-override status; a degraded one gets its own warning row. */
+    readonly routing?: RoutingStatus | null;
   };
 
 /** The longest row id that the schema's `^[a-z][a-z0-9-]{0,39}$` admits. */
@@ -51,7 +54,7 @@ const ROW_ID_MAX = 40;
 const KEY_MAX = ROW_ID_MAX - 'host-'.length;
 
 /** Ids this module emits itself; reserved before any alias key is allocated. */
-const FIXED_IDS = ['config', 'default', 'host-policy', 'limited', 'project'] as const;
+const FIXED_IDS = ['config', 'default', 'host-policy', 'limited', 'project', 'routing'] as const;
 
 /** Cut to the zod limit; zod counts UTF-16 units, like `slice`. */
 const fit = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
@@ -143,6 +146,10 @@ export function statusView(input: StatusViewInput): GuestStatusView {
     rows.push(
       note('limited', `Showing ${probes.length} of ${probes.length + hidden} hosts allowed for workspace operations.`, 'muted'),
     );
+  }
+  if (input.routing?.state === 'degraded') {
+    const missing = input.routing.missing.length === 0 ? 'an override' : input.routing.missing.join(', ');
+    rows.push(note('routing', `Routing degraded: ${missing} missing; attached sessions keep those tools local.`, 'warning'));
   }
   return { rows };
 }

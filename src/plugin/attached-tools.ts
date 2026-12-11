@@ -23,6 +23,7 @@ import {
 import { applyEdit, decodeText, encodeText } from '../remote-text.js';
 import { renderOutput } from '../protocol/output.js';
 import type { PluginContext, StoredJob, ToolContext, ToolResult } from './types.js';
+import { NATIVE_TOOL_CONTRACT, nativeContractProblems, type RoutingStatus } from './native-contract.js';
 import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, rewriteGlobPattern, routePatch, routePath } from './route.js';
 
 const FILE_CONTENT_LIMIT = 64 * 1024;
@@ -35,6 +36,7 @@ type SearchReason = 'cap' | 'timeout';
 interface NativeTool {
   readonly id?: string;
   readonly name?: string;
+  readonly input?: unknown;
   readonly output?: unknown;
   execute: (input: any, context?: any) => Promise<any>;
 }
@@ -56,6 +58,8 @@ export interface AttachedToolRuntime {
   startBackground?: (input: AttachedBackgroundInput) => Promise<StoredJob>;
   /** Test seam: shorten the search wall clock. */
   searchTimeoutMs?: number;
+  /** Report which native overrides and plugins are missing; the plugin exposes this as routing status. */
+  onRouting?: (status: RoutingStatus) => void;
   assertPermission: (
     ctx: PluginContext,
     context: ToolContext | undefined,
@@ -504,6 +508,7 @@ export async function installAttachedTools(
   const clients = new Map<string, AgentClient>();
   const instructions = new Set<string>();
   const knownDigests = new Map<string, { digest: string; mode?: string }>();
+  const missing = new Set<string>();
   const digestKey = (session: AttachedSession, relative: string, context?: ToolContext): string =>
     `${context?.sessionID ?? ''}\0${session.target.workspaceId}\0${relative}`;
 
@@ -551,7 +556,11 @@ export async function installAttachedTools(
   const install = async (name: string, wrapper: (native: NativeTool, input: any, context: any) => Promise<any>): Promise<void> => {
     await ctx.tool.transform((tools: any) => {
       const native: NativeTool | undefined = tools.get?.(name);
-      if (!native || typeof native.execute !== 'function' || typeof tools.update !== 'function') return;
+      if (!native || typeof native.execute !== 'function' || typeof tools.update !== 'function') {
+        missing.add(name);
+        return;
+      }
+      for (const problem of nativeContractProblems(name, native.input, true)) missing.add(problem);
       tools.update(name, (tool: NativeTool) => {
         const original = tool.execute.bind(tool);
         tool.execute = async (input: any, context: any) => wrapper({ ...native, execute: (value: any, inner: any) => original(value, inner) }, input, context);
@@ -605,7 +614,7 @@ export async function installAttachedTools(
             withNativeOutput(
               native,
               { content: names.join('\n'), metadata: { truncated, ...(search.reason === undefined ? {} : { reason: search.reason }) } },
-              { type: 'directory', entries },
+              { type: 'directory', entries, ...(truncated ? { next: names.length + 1 } : {}) },
             ),
             session,
             'attached',
@@ -883,7 +892,7 @@ export async function installAttachedTools(
           jobId: result.jobId,
         });
       }
-      return tagged({ content: body, output: { output: body, exitCode: result.exitCode, wallTimeSeconds: 0 }, metadata: { exitCode: result.exitCode, jobId: result.jobId } }, session, 'attached');
+      return tagged(withNativeOutput(native, { content: body, metadata: { exitCode: result.exitCode, jobId: result.jobId } }, { output: body, exitCode: result.exitCode, wallTimeSeconds: 0 }), session, 'attached');
     }),
     install('patch', async (native, input, context) => {
       const session = await attachedSession(ctx, context);
@@ -908,5 +917,9 @@ export async function installAttachedTools(
     }),
   ]);
 
+  const routing: RoutingStatus = missing.size === 0
+    ? { state: 'ok', missing: [] }
+    : { state: 'degraded', missing: [...missing].sort() };
+  runtime.onRouting?.(routing);
   return closeAll;
 }

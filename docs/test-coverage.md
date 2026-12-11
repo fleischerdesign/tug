@@ -77,6 +77,9 @@ not compatibility.
 | Excluded untracked content survives adopted, created and background execs | EXEC-13 | `test/integration/exec-policy.test.js`, `test/unit/plugin-exec-policy.test.js`, `test/unit/cli.test.js` |
 | A sync-less `OWNERSHIP_REQUIRED` is non-grantable and redirects to a sync | EXEC-14 | `test/integration/exec-policy.test.js`, `test/unit/operations.test.js` |
 | Bun/Node scan conformance over both module roots | RUNTIME-01 | `test/integration/runtime-conformance.test.js` |
+| Download inactivity watchdog and absolute budget, digest/size unchanged | XFR-10 | `test/unit/client.test.js` (`stream watchdogs`), `test/unit/operations.test.js` (`downloadFile uses the download watchdogs and still verifies size and digest`) |
+| Native override routing status, `tug_status.routing` and the status-section warning | CTL-55 | `test/unit/attached-tools-output.test.js` (`attached routing status`), `test/unit/status-view.test.js`, `test/unit/routing-status.test.js`, `test/unit/plugin.test.js` |
+| Latest OpenCode/OpenChamber contract check (daily, dispatch, release) | CTL-56 | `scripts/check-contract.mjs` |
 | Interrupted claim idle accounting | POOL-14 | `agent/src/pool.rs` |
 | Damaged replicas remain selectable and heal; corrupt c0 manifest is STORE_CORRUPT when reached | CTL-43 | `agent/src/pool.rs` tests |
 | Replica list reports recovery only for human causes; live and self-healing journals are `state` | WS-15 | `agent/src/pool.rs` tests, `test/integration/recovery-safety.test.js` |

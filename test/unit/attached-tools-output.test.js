@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { installAttachedTools } from '../../dist/plugin/attached-tools.js';
+import { NATIVE_TOOL_CONTRACT } from '../../dist/plugin/native-contract.js';
 import { configPaths } from '../../dist/config.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 
@@ -369,5 +370,62 @@ describe('attached native wrapper outputs', () => {
       if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
       else process.env.TUG_CONFIG_DIR = oldConfigDir;
     }
+  });
+});
+
+describe('attached routing status', () => {
+  async function routing(editor) {
+    let status = null;
+    const cleanup = await installAttachedTools(
+      { tool: { transform: async (edit) => edit(editor) } },
+      { onRouting: (value) => { status = value; } },
+    );
+    await cleanup();
+    return status;
+  }
+
+  function editor({ omit = null, without = new Map() } = {}) {
+    const tools = new Map();
+    for (const [name, contract] of Object.entries(NATIVE_TOOL_CONTRACT)) {
+      if (name === omit) continue;
+      const fields = (without.get(name) ?? contract.fields);
+      tools.set(name, {
+        name,
+        input: { ast: { propertySignatures: fields.map((field) => ({ name: field })) } },
+        execute: async () => ({ content: '' }),
+      });
+    }
+    return {
+      get: (name) => tools.get(name),
+      update: (name, change) => {
+        const entry = tools.get(name);
+        if (entry !== undefined) change(entry);
+      },
+    };
+  }
+
+  test('every native override and input field reports ok', async () => {
+    assert.deepEqual(await routing(editor()), { state: 'ok', missing: [] });
+  });
+
+  test('a missing override and a missing input field report degraded', async () => {
+    const status = await routing(editor({ omit: 'patch', without: new Map([['read', ['path', 'limit']]]) }));
+    assert.deepEqual(status, { state: 'degraded', missing: ['patch', 'read.offset'] });
+  });
+
+  test('a JSON-schema input reports the same field names', async () => {
+    const tools = new Map();
+    for (const [name, contract] of Object.entries(NATIVE_TOOL_CONTRACT)) {
+      tools.set(name, {
+        name,
+        input: { type: 'object', properties: Object.fromEntries(contract.fields.map((field) => [field, { type: 'string' }])) },
+        execute: async () => ({ content: '' }),
+      });
+    }
+    const status = await routing({
+      get: (name) => tools.get(name),
+      update: (name, change) => { const entry = tools.get(name); if (entry !== undefined) change(entry); },
+    });
+    assert.deepEqual(status, { state: 'ok', missing: [] });
   });
 });

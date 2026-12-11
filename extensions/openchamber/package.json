@@ -60,6 +60,10 @@
                 "value": "{output.workspace}"
               },
               {
+                "label": "Routing",
+                "value": "{output.routing.state}"
+              },
+              {
                 "label": "Next step",
                 "value": "{output.nextStep}"
               }

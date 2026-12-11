@@ -30,6 +30,8 @@ import {
   compileMatcherDigest,
   connectHost,
   downloadFile,
+  DOWNLOAD_IDLE_TIMEOUT_MS,
+  DOWNLOAD_TOTAL_TIMEOUT_MS,
   getRemoteBytes,
   openWorkspaceReadOnly,
   execCommand,
@@ -60,6 +62,8 @@ import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
 import { installAttachedTools } from './attached-tools.js';
 import type { AttachedBackgroundInput } from './attached-tools.js';
+import { ROUTING_OK, type RoutingStatus } from './native-contract.js';
+import { writeRoutingStatus } from './routing-status.js';
 import { attachWorkspace, attachedTarget, connectAttached, execAttached, probeAttached, readAttached, writeAttached } from '../attached.js';
 import { renderOutput } from '../protocol/output.js';
 import type { PermissionInput, PluginContext, SessionInfo, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
@@ -116,7 +120,7 @@ async function receiveAttachedFile(
     const reply = (await client.request('transfer.get', {
       workspaceId: target.workspaceId,
       path: pathValue,
-    }, 30 * 60_000)) as { streamId: number; size: number; digest: string; path: string };
+    }, DOWNLOAD_TOTAL_TIMEOUT_MS)) as { streamId: number; size: number; digest: string; path: string };
     const temporary = path.join(
       path.dirname(destination),
       `.tug-download-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`,
@@ -124,7 +128,8 @@ async function receiveAttachedFile(
     try {
       await client.collectToFile(reply.streamId, temporary, {
         initialCredit: 8 * 1024 * 1024,
-        timeoutMs: 30 * 60_000,
+        timeoutMs: DOWNLOAD_TOTAL_TIMEOUT_MS,
+        idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
         ...(signal === undefined ? {} : { signal }),
       });
       const hasher = createHash('sha256');
@@ -758,6 +763,9 @@ export default {
       };
     };
 
+    /** Filled by installAttachedTools after every native override is registered. */
+    let attachedRouting: RoutingStatus = ROUTING_OK;
+
     await ctx.tool.transform((tools) => {
       tools.add({
         name: 'tug_status',
@@ -792,6 +800,14 @@ export default {
           }, ['replicaId', 'root', 'state', 'generation', 'manifestDigest', 'lastUsedAt', 'entries']) },
           store: { type: ['object', 'null'], additionalProperties: { type: 'number' } },
           kind: { type: 'string', enum: ['managed', 'scratch', 'attached'] },
+          routing: {
+            type: 'object',
+            properties: {
+              state: { type: 'string', enum: ['ok', 'degraded'] },
+              missing: stringArray,
+            },
+            required: ['state', 'missing'],
+          },
           root: string,
           rootIdentity: {
             type: ['object', 'null'],
@@ -822,7 +838,7 @@ export default {
             },
             required: ['available', 'reason', 'scanned', 'truncated', 'unclaimed', 'claimed', 'stale', 'unknown'],
           },
-        }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'processes']),
+        }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'processes', 'routing']),
         async execute(input, context) {
           const selected = targetOf(input) ?? 'workspace';
           const config = await workspaceOfTarget(ctx, context, targetOf(input));
@@ -876,6 +892,7 @@ export default {
               root: probe.root,
               rootIdentity: probe.rootIdentity ?? null,
               identity: probe.identity ?? null,
+              routing: attachedRouting,
               ...(probe.space === undefined ? {} : { space: probe.space }),
             });
           }
@@ -945,6 +962,7 @@ export default {
             replicas: summary.replicas,
             store: summary.store,
             processes,
+            routing: attachedRouting,
             kind: selected === 'scratch' ? 'scratch' : 'managed',
           });
         },
@@ -2468,6 +2486,10 @@ export default {
       assertPermission,
       agentPath: agentPath(),
       startBackground: startAttachedBackground,
+      onRouting: (routing) => {
+        attachedRouting = routing;
+        writeRoutingStatus(routing);
+      },
     });
 
     return async () => {

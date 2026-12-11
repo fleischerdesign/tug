@@ -36,6 +36,7 @@ import {
 } from '../../../src/protocol/operations.js';
 import type { GuestStatusView } from '@openchamber/sdk';
 import { statusView, type HostProbe } from '../../../src/status-view.js';
+import { readRoutingStatus } from '../../../src/plugin/routing-status.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
@@ -253,6 +254,7 @@ async function refresh(directory: string): Promise<GuestStatusView> {
     fallbackLabel: fallback ? workspaceLabel(config) : null,
     probes,
     hidden: allowed.length - shown.length,
+    routing: readRoutingStatus(),
   });
   cache.set(directory, { at: Date.now(), view });
   return view;

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import { describe, test } from 'node:test';
 import { AgentClient } from '../../dist/protocol/client.js';
-import { CONTROL, DATA, FrameDecoder, decodeData, encodeControl } from '../../dist/protocol/frame.js';
+import { CONTROL, DATA, FrameDecoder, decodeData, encodeControl, encodeData } from '../../dist/protocol/frame.js';
 
 function fakeTransport(maxData, minor = 3, capabilities = {
   'workspace.replicas@1': 1,
@@ -34,6 +34,8 @@ function fakeTransport(maxData, minor = 3, capabilities = {
           },
         }));
       } else if (message.method === 'stream.end') {
+        stdout.write(encodeControl({ jsonrpc: '2.0', id: message.id, result: { ok: true } }));
+      } else if (message.method === 'stream.credit') {
         stdout.write(encodeControl({ jsonrpc: '2.0', id: message.id, result: { ok: true } }));
       } else if (message.method === 'test.error') {
         stdout.write(encodeControl({
@@ -161,5 +163,93 @@ describe('transport diagnostics', () => {
       assert.doesNotMatch(error.message, /\u001b|\r/);
       return true;
     });
+  });
+});
+
+describe('stream watchdogs', () => {
+  async function connected() {
+    const transport = fakeTransport(4096);
+    const client = await AgentClient.connect(transport);
+    return { client, transport };
+  }
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  test('a stream with no DATA is TRANSFER_STALLED after the idle window', async () => {
+    const { client } = await connected();
+    try {
+      await assert.rejects(client.collect(7, { timeoutMs: null, idleTimeoutMs: 60 }), (error) => {
+        assert.equal(error.code, 'TRANSFER_STALLED');
+        assert.equal(error.retryable, true);
+        assert.match(error.message, /stream 7 received no data for 60ms/);
+        return true;
+      });
+    } finally {
+      client.close();
+    }
+  });
+
+  test('each DATA chunk resets the idle window and the stream still completes', async () => {
+    const { client, transport } = await connected();
+    try {
+      const received = [];
+      const collected = client.collect(8, {
+        timeoutMs: null,
+        idleTimeoutMs: 150,
+        onData: (chunk) => received.push(chunk.toString('utf8')),
+      });
+      for (let seq = 0; seq < 5; seq += 1) {
+        await sleep(50);
+        transport.stdout.write(encodeData(8, BigInt(seq), Buffer.from(`chunk-${seq};`)));
+      }
+      await sleep(50);
+      transport.stdout.write(encodeControl({ jsonrpc: '2.0', method: 'stream.end', params: { streamId: 8 } }));
+      const bytes = await collected;
+      assert.equal(bytes.toString('utf8'), 'chunk-0;chunk-1;chunk-2;chunk-3;chunk-4;');
+      assert.deepEqual(received, ['chunk-0;', 'chunk-1;', 'chunk-2;', 'chunk-3;', 'chunk-4;']);
+    } finally {
+      client.close();
+    }
+  });
+
+  test('the absolute timeout cuts an active stream that keeps sending DATA', async () => {
+    const { client, transport } = await connected();
+    try {
+      let chunks = 0;
+      const collected = client.collect(9, {
+        timeoutMs: 200,
+        idleTimeoutMs: 5_000,
+        onData: () => { chunks += 1; },
+      });
+      const rejected = assert.rejects(collected, (error) => {
+        assert.equal(error.code, 'OPERATION_UNKNOWN');
+        assert.equal(error.retryable, true);
+        assert.match(error.message, /stream 9 did not end/);
+        return true;
+      });
+      for (let seq = 0; seq < 4; seq += 1) {
+        await sleep(50);
+        transport.stdout.write(encodeData(9, BigInt(seq), Buffer.from('x')));
+      }
+      await rejected;
+      assert.ok(chunks >= 1, 'the stream received data before the absolute cut');
+    } finally {
+      client.close();
+    }
+  });
+
+  test('without idleTimeoutMs only the absolute timeout applies', async () => {
+    const { client, transport } = await connected();
+    try {
+      const collected = client.collect(10, { timeoutMs: 120 });
+      transport.stdout.write(encodeData(10, 0n, Buffer.from('first')));
+      await assert.rejects(collected, (error) => {
+        assert.equal(error.code, 'OPERATION_UNKNOWN');
+        assert.match(error.message, /stream 10 did not end/);
+        return true;
+      });
+    } finally {
+      client.close();
+    }
   });
 });

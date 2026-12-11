@@ -142,7 +142,7 @@ describe('OpenCode plugin surface', () => {
         assert.equal(typeof entry.execute, 'function');
       }
       const statusTool = tool(tools, 'tug_status');
-      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store']) {
+      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'routing']) {
         assert.ok(statusTool.output.properties[key], `tug_status lacks ${key}`);
       }
       const initTool = tool(tools, 'tug_init');
@@ -242,6 +242,8 @@ describe('OpenCode plugin surface', () => {
       assert.equal(result.output.identity, 'same');
       assert.equal(result.output.statusLabel, 'Attached');
       assert.equal(result.output.nextStep, 'No action needed.');
+      assert.equal(result.output.routing.state, 'degraded');
+      assert.ok(result.output.routing.missing.includes('read'));
       assert.equal(result.output.generation, 0);
       assert.equal(result.output.manifestDigest, emptyDigest);
       assert.deepEqual(result.output.replicas, []);

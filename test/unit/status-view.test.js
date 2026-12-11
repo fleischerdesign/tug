@@ -134,3 +134,27 @@ test('an attached probe row passes the SDK schema for every identity', () => {
     assert.equal(view.rows[0].dot, state.tone);
   }
 });
+
+test('a degraded routing status adds one warning note after the host rows', () => {
+  const view = assertContract(statusView({
+    kind: 'hosts',
+    fallbackLabel: null,
+    probes: [ready('worker')],
+    hidden: 0,
+    routing: { state: 'degraded', missing: ['read', 'shell.timeout'] },
+  }));
+  const note = view.rows.find((row) => row.id === 'routing');
+  assert.ok(note);
+  assert.equal(note.kind, 'note');
+  assert.equal(note.tone, 'warning');
+  assert.match(note.text, /Routing degraded: read, shell\.timeout missing/);
+
+  const ok = assertContract(statusView({
+    kind: 'hosts',
+    fallbackLabel: null,
+    probes: [ready('worker')],
+    hidden: 0,
+    routing: { state: 'ok', missing: [] },
+  }));
+  assert.equal(ok.rows.some((row) => row.id === 'routing'), false);
+});

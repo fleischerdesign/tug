@@ -320,6 +320,9 @@ outside the project. One command runs on exactly one host.
   mutating the tree underneath the read. The read has no multi-file snapshot across calls.
   `workspace.remove` probes the claim file exclusively, so an open managed transfer or read makes
   removal `WORKSPACE_BUSY`.
+- A download streams through `collectToFile` only. The stream watchdog is an inactivity timer: no
+  DATA for 120 s is `TRANSFER_STALLED`, every DATA chunk resets the window, and the absolute budget
+  is 24 h. The controller still verifies the received size and SHA-256 before publishing.
 - Replica files are filled with `FICLONE` when the filesystem supports reflink, otherwise a byte
   copy. Both keep the temp-file, fsync, mode, monotonic mtime and rename rules; the replica never
   hardlinks the store blob. Deletes are deepest-first, so an empty managed directory is removed;
@@ -411,6 +414,14 @@ held count, store bytes, `maxReplicas`, `idleMs`, per-replica state and store co
 `poolSupported:false` with empty pool fields. `tug_gc` and `tug gc` default to a dry run and
 accept a duration grace age; the agent skips collection while a sync holds the exclusive store lock.
 Pins, replica manifests, journals and transaction source manifests are references.
+
+`tug_status` also reports `routing`. It is `ok` when every native tool the attached wrappers
+override (`read`, `write`, `edit`, `glob`, `grep`, `shell`, `patch`) and every input field they read
+is present; otherwise it is `degraded` with the missing names, and the extension status section adds
+one warning note read from the plugin's `routing.json` under the state root. The same list is
+checked against the latest OpenChamber bundled OpenCode server by `.github/workflows/contract.yml`
+daily, on dispatch and before a release publishes; a missing tool, field, output shape or plugin API
+fails the job by name.
 
 ## 8. Errors and recovery
 
