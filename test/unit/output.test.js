@@ -39,7 +39,7 @@ describe('bounded capture', () => {
 
   test('a stream between the caps keeps every byte exactly once', () => {
     const value = 'x'.repeat(100 * 1024);
-    const out = capture([value]);
+    const out = capture([value], 32 * 1024, 96 * 1024);
     assert.equal(Buffer.byteLength(out.head), 32 * 1024);
     assert.equal(Buffer.byteLength(out.tail), 100 * 1024 - 32 * 1024);
     assert.equal(out.omittedBytes, 0);
