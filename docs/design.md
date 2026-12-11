@@ -97,6 +97,9 @@ A1–A7 are attached-specific. Managed and scratch roots keep their existing `sa
 A process, not a service: it is spawned over SSH stdio or by the iroh connector, serves one
 connection and exits. The agent has no listener, no credential store, no upgrade daemon.
 
+The agent builds on Linux and macOS. Darwin's `dev_t`/`mode_t` widths and its extra xattr
+arguments are isolated behind cfg-gated helpers; CI builds the agent on `macos-15`.
+
 ### Controller (TypeScript, `src/`)
 
 - `protocol/frame` and `protocol/client`: framing, JSON-RPC, streams, credits, structured error

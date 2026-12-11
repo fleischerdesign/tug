@@ -112,8 +112,8 @@ jobs:
       - name: Run the declared flake gate
         run: nix flake check --max-jobs 1 --print-build-logs
 
-  # Portability is a product requirement: the controller, the plugin bundle and a locally built
-  # agent must run on macOS. The agent suite is informational until it is green there.
+  # Portability is a product requirement: the controller, the plugin bundle and the agent build
+  # must pass on macOS. The agent test suite is informational until it is green there.
   macos:
     runs-on: macos-15
     steps:
