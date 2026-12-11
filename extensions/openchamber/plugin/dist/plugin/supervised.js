@@ -165,6 +165,15 @@ export class SupervisedJobRegistry {
             this.watch(jobId);
         return this.stored(record);
     }
+    async readLog(jobId, sessionID, stream, offset, limit) {
+        const record = this.store.readJob(jobId);
+        if (!record)
+            return null;
+        if (!(await mayAccessSession(this.ctx, sessionID, record.sessionID))) {
+            throw new AgentError('PERMISSION_DENIED', 'job belongs to another session');
+        }
+        return this.store.readLog(jobId, stream, offset, limit);
+    }
     async list(sessionID) {
         let jobs;
         try {
@@ -531,6 +540,8 @@ export class SupervisedJobRegistry {
             stderrBytes: record.stderrBytes,
             stdoutTail: record.stdoutTail,
             stderrTail: record.stderrTail,
+            ...(record.stdoutLog === undefined ? {} : { stdoutLog: record.stdoutLog }),
+            ...(record.stderrLog === undefined ? {} : { stderrLog: record.stderrLog }),
             ...(record.error === undefined ? {} : { error: record.error }),
             notified: false,
         };

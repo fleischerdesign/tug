@@ -53,6 +53,9 @@ export class BackgroundJobs {
             this.warn(`[tug] unpin ${input.pinId} failed for ${input.host.alias}: ${reason}`);
         }
     }
+    async readLog(jobId, sessionID, stream, offset, limit) {
+        return this.supervised.readLog(jobId, sessionID, stream, offset, limit);
+    }
     async status(jobId, sessionID) {
         const detached = await this.supervised.status(jobId, sessionID);
         if (detached)

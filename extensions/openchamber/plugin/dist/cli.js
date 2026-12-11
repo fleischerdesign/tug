@@ -22,6 +22,7 @@ import { PhaseTimings, emitTimings } from './timing.js';
 import { AgentError, exitCodeFor } from './protocol/errors.js';
 import { connectionOptionsFor, endpointIdentity } from './protocol/transport.js';
 import { connectSsh, downloadFile, evictReplica, execCommand, listWorkspaces, openWorkspaceReadOnly, poolStatus, recoverWorkspace, removeWorkspace, status, storeGc, syncWorkspace, uploadFile, } from './protocol/operations.js';
+import { renderOutput } from './protocol/output.js';
 const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'clear', 'scratch', 'yes', 'sizes', 'processes']);
 const REPEATABLE_FLAGS = new Set(['addr']);
 export async function main(argv) {
@@ -921,8 +922,8 @@ async function cmdRun(parsed) {
             }
         }
         else if (result.exec) {
-            process.stdout.write(result.exec.stdout);
-            process.stderr.write(result.exec.stderr);
+            process.stdout.write(renderOutput(result.exec.stdout));
+            process.stderr.write(renderOutput(result.exec.stderr));
             if (result.replicaId !== undefined)
                 process.stderr.write(`replica ${result.replicaId}\n`);
         }
@@ -998,8 +999,8 @@ async function cmdExec(parsed) {
                 owner: processOwner(),
                 ...hostPolicy(host),
             })).exec;
-        process.stdout.write(result.stdout);
-        process.stderr.write(result.stderr);
+        process.stdout.write(renderOutput(result.stdout));
+        process.stderr.write(renderOutput(result.stderr));
         if (result.replicaId !== undefined)
             process.stderr.write(`replica ${result.replicaId}\n`);
         if (flagSet(parsed.flags, 'json')) {

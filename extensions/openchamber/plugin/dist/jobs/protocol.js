@@ -132,6 +132,8 @@ export function isJobRecord(value) {
         && isInteger(value.stderrBytes)
         && typeof value.stdoutTail === 'string'
         && typeof value.stderrTail === 'string'
+        && (value.stdoutLog === undefined || isLogState(value.stdoutLog))
+        && (value.stderrLog === undefined || isLogState(value.stderrLog))
         && isSupervisor(value.supervisor)
         && (value.cwd === undefined || typeof value.cwd === 'string')
         && (value.remoteJobId === undefined || typeof value.remoteJobId === 'string')
@@ -147,6 +149,9 @@ export function isJobRecord(value) {
         && (value.requeueCount === undefined || (isInteger(value.requeueCount) && value.requeueCount >= 0))
         && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt))
         && (value.waiting === undefined || isWaiting(value.waiting));
+}
+function isLogState(value) {
+    return value === 'complete' || value === 'capped' || value === 'error';
 }
 function isWaiting(value) {
     if (!isRecord(value))

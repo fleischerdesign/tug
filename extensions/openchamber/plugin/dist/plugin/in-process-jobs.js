@@ -3,6 +3,7 @@ import path from 'node:path';
 import { jobKey } from '../jobs/protocol.js';
 import { AgentError } from '../protocol/errors.js';
 import { connectSsh, startExecCommand } from '../protocol/operations.js';
+import { outputTailText } from '../protocol/output.js';
 import { STORAGE_PREFIX, isStoredJob, notificationID, notifyJob, storageKey } from './notify.js';
 import { mayAccessSession, sessionAccessCache } from './session-access.js';
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -289,10 +290,10 @@ export class InProcessJobRegistry {
         active.record.exitCode = result.exitCode;
         active.record.signal = result.signal;
         active.record.endedAt = result.endedAt ?? Date.now();
-        active.record.stdoutBytes = result.stdout.length;
-        active.record.stderrBytes = result.stderr.length;
-        active.record.stdoutTail = result.stdout.toString('utf8').slice(-4096);
-        active.record.stderrTail = result.stderr.toString('utf8').slice(-4096);
+        active.record.stdoutBytes = result.stdout.totalBytes;
+        active.record.stderrBytes = result.stderr.totalBytes;
+        active.record.stdoutTail = outputTailText(result.stdout);
+        active.record.stderrTail = outputTailText(result.stderr);
         active.record.notified = false;
         active.handle.close();
         if (await this.persist(active.record))
