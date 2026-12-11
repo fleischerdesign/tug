@@ -3,7 +3,7 @@
 import { JobStore } from '../jobs/store.js';
 import { readHealthySupervisor, readLiveSupervisor } from '../jobs/health.js';
 import { readRuntimePointer, resolveStateRoot } from '../jobs/paths.js';
-import { sshPathOverride, stateDirOverride } from '../migrate.js';
+import { sshPathOverride, stateDirOverride } from '../env.js';
 import {
   DEFAULT_POLL_MS,
   RECONCILE_GRACE_MS,

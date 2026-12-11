@@ -227,16 +227,6 @@ describe('iroh host configuration', () => {
     assert.throws(() => loadHostRegistry(file), /unknown key/);
   });
 
-  test('the legacy tug.json stays SSH-only', () => {
-    const workspace = temp('tug-iroh-legacy-');
-    const configDir = temp('tug-iroh-legacy-config-');
-    writeJson(path.join(workspace, 'tug.json'), {
-      name: 'legacy-iroh',
-      hosts: { peer: { transport: { kind: 'iroh', nodeId: NODE }, root: '/w' } },
-    });
-    assert.throws(() => loadConfig(workspace, { configDir }), /unknown key/);
-  });
-
   test('tug init registers an iroh endpoint and refuses a mixed form', () => {
     const project = temp('tug-iroh-init-');
     const configDir = temp('tug-iroh-init-config-');
@@ -872,7 +862,7 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
   });
 });
 
-describe('supervisor protocol 3 and protocol-2 handover', () => {
+describe('supervisor protocol 4 and protocol-3 handover', () => {
   function harness(store, directory = '/tmp/project') {
     const notifications = [];
     const ctx = {
@@ -892,7 +882,7 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
     return {
       name: 'iroh-supervised',
       dir: '/tmp/project',
-      file: '/tmp/project/tug.json',
+      file: '/tmp/project/project.json',
       hosts: { node: host },
       excludes: [],
       env: {},
@@ -916,7 +906,7 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
   function discovery(store, overrides = {}) {
     store.writeSupervisor({
       protocol: SUPERVISOR_PROTOCOL,
-      version: '0.15.0',
+      version: '0.18.3',
       instance: 'v3',
       pid: process.pid,
       startedAt: 1,
@@ -928,8 +918,8 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
     });
   }
 
-  test('only protocol 3 is admitted for new work; 1 and 2 stay visible', () => {
-    for (const protocol of [1, 2]) {
+  test('only protocol 4 is admitted for new work; protocol 3 stays visible', () => {
+    for (const protocol of [3]) {
       const live = {
         protocol,
         version: 'old',
@@ -954,7 +944,7 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
     }
     const current = {
       protocol: SUPERVISOR_PROTOCOL,
-      version: '0.15.0',
+      version: '0.18.3',
       instance: 'v3',
       pid: process.pid,
       startedAt: 1,
@@ -967,10 +957,10 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
     assert.equal(supervisorHealthy(current), true);
   });
 
-  test('a live protocol-2 supervisor takes no v3 iroh work: drain, in-process, no request file', async () => {
+  test('a live protocol-3 supervisor takes no v4 iroh work: drain, in-process, no request file', async () => {
     const store = new JobStore(temp('tug-iroh-handover-'));
     store.ensure();
-    discovery(store, { protocol: 2, instance: 'v2' });
+    discovery(store, { protocol: 3, instance: 'v2' });
     const { ctx } = harness(store);
     const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20, startupWaitMs: 0 });
     const marker = path.join(temp('tug-iroh-handover-marker-'), 'ssh-marker');
@@ -1009,12 +999,12 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
     }
   });
 
-  test('a protocol-2 SSH job is not grace-interrupted during the v3 handover', async () => {
+  test('a protocol-3 SSH job is not grace-interrupted during the v4 handover', async () => {
     const store = new JobStore(temp('tug-iroh-v2-job-'));
     store.ensure();
-    discovery(store, { protocol: 2, instance: 'v2' });
+    discovery(store, { protocol: 3, instance: 'v2' });
     const jobId = 'job-eeeeeeeeeeeeeeeeeeeeeeee';
-    store.writeJob(record({ jobId, state: 'running', supervisor: { pid: process.pid, instance: 'v2', startedAt: 1, version: '0.14.0' } }));
+    store.writeJob(record({ jobId, state: 'running', supervisor: { pid: process.pid, instance: 'v2', startedAt: 1, version: '0.18.3' } }));
     const { ctx, notifications } = harness(store, '/tmp/iroh');
     const registry = new SupervisedJobRegistry(ctx, { store, pollMs: 10, graceMs: 20 });
     await registry.recover();
@@ -1025,12 +1015,12 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
     registry.cleanup();
   });
 
-  test('a live protocol-2 lock without discovery prevents a second supervisor', () => {
+  test('a live protocol-3 lock without discovery prevents a second supervisor', () => {
     const store = new JobStore(temp('tug-iroh-v2-lock-'));
     store.ensure();
     const v2Lock = {
-      protocol: 2,
-      version: '0.14.0',
+      protocol: 3,
+      version: '0.18.3',
       instance: 'v2-lock',
       pid: process.pid,
       startedAt: 1,
@@ -1047,22 +1037,22 @@ describe('supervisor protocol 3 and protocol-2 handover', () => {
       startedAt: 2,
       bootTime: currentBootTime(),
     }, Date.now()), false);
-    assert.equal(store.readLock().protocol, 2);
+    assert.equal(store.readLock().protocol, 3);
   });
 
-  test('a stale protocol-3 lock is invisible to 0.14 and cleared by 0.15', () => {
+  test('a stale protocol-4 lock is invisible to 0.14 and cleared by the current build', () => {
     const store = new JobStore(temp('tug-iroh-rollback-'));
     store.ensure();
     const stale = {
       protocol: SUPERVISOR_PROTOCOL,
-      version: '0.15.0',
+      version: '0.18.3',
       instance: 'stale',
       pid: 2_147_483_647,
       startedAt: 1,
       bootTime: currentBootTime(),
     };
     assert.equal(store.createLock(stale), true);
-    // 0.15 reads the lock (known set {1,2,3}) and sees that it is dead.
+    // The current build reads the lock (known set {3,4}) and sees that it is dead.
     assert.deepEqual(store.readLock(), stale);
     assert.equal(oldIsSupervisorLock(stale), false);
     assert.equal(lockActive(stale), false);

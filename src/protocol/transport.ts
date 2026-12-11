@@ -6,7 +6,7 @@ import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { TugError } from '../errors.js';
-import { irohBinOverride, sshPathOverride, stateDirOverride } from '../migrate.js';
+import { irohBinOverride, sshPathOverride, stateDirOverride } from '../env.js';
 
 export interface AgentTransport {
   readonly stdin: NodeJS.WritableStream;

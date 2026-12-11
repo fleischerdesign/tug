@@ -4,21 +4,15 @@ import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
 import plugin, { runOutput, scanCacheOptionsFor, storedJobOutput } from '../../dist/plugin/index.js';
 import { configPaths } from '../../dist/config.js';
+import { writeHosts, writeProject } from '../helpers/config.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 import fs from 'node:fs';
 import os from 'node:os';
 
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-'));
-fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
-  name: 'plugin-tests',
-  hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-  excludes: [],
-}));
 const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-config-'));
-fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
-  version: 1,
-  hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-}));
+writeHosts(configDir);
+writeProject(workspace, configDir, { name: 'plugin-tests', excludes: [] });
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-plugin-state-'));
 process.env.TUG_CONFIG_DIR = configDir;
 process.env.TUG_STATE_DIR = stateDir;
@@ -885,15 +879,17 @@ describe('tug.own split through a local agent', { skip: !fs.existsSync(agentBina
     const project = path.join(base, 'project');
     const remote = path.join(base, 'remote');
     const stateDir = path.join(base, 'agent-state');
+    const projectConfig = path.join(base, 'config');
     fs.mkdirSync(project);
     fs.mkdirSync(stateDir);
+    fs.mkdirSync(projectConfig);
     fs.writeFileSync(path.join(project, 'app.txt'), 'app\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
+    writeHosts(projectConfig, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, projectConfig, {
       name: 'own-split',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remote } },
+      roots: { local: remote },
       excludes: [],
-      env: {},
-    }));
+    });
     const wrapper = path.join(base, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
@@ -902,10 +898,12 @@ describe('tug.own split through a local agent', { skip: !fs.existsSync(agentBina
       ssh: process.env.TUG_SSH_PATH,
       agent: process.env.TUG_AGENT_BIN,
       state: process.env.TUG_AGENT_STATE_DIR,
+      config: process.env.TUG_CONFIG_DIR,
     };
     process.env.TUG_SSH_PATH = wrapper;
     process.env.TUG_AGENT_BIN = agentBinary;
     process.env.TUG_AGENT_STATE_DIR = stateDir;
+    process.env.TUG_CONFIG_DIR = projectConfig;
     const { tools, cleanup, ctx } = await register(project);
     try {
       const asserted = [];
@@ -948,6 +946,8 @@ describe('tug.own split through a local agent', { skip: !fs.existsSync(agentBina
       else process.env.TUG_AGENT_BIN = previous.agent;
       if (previous.state === undefined) delete process.env.TUG_AGENT_STATE_DIR;
       else process.env.TUG_AGENT_STATE_DIR = previous.state;
+      if (previous.config === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = previous.config;
       fs.rmSync(base, { recursive: true, force: true });
     }
   });

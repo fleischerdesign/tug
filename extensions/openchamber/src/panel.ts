@@ -41,9 +41,7 @@ interface ConfigDocuments {
   projectFile: string;
   hosts: HostsFile;
   project: ProjectFile;
-  legacy: boolean;
   configMissing?: boolean;
-  configSource?: 'file' | 'legacy';
   revision: string;
 }
 
@@ -279,7 +277,6 @@ function fill(documents: ConfigDocuments, directory: string): void {
     : problems > 0
       ? ` · ${problems} need attention`
       : '';
-  const legacy = documents.legacy ? ' Legacy tug.json detected; saving migrates it to local configuration.' : '';
   const warning = explicit !== undefined && (explicit.length === 0 || problems > 0);
   const missing = panelProjectNotice(documents.configMissing);
   if (missing) {
@@ -287,7 +284,7 @@ function fill(documents: ConfigDocuments, directory: string): void {
     // saving this form creates the project file without dropping hosts used by other projects.
     showNotice(missing.message, missing.tone);
   } else {
-    showNotice(`${count} host(s), ${scope}${requirement}${attention}.${legacy}`, warning ? 'warning' : 'success');
+    showNotice(`${count} host(s), ${scope}${requirement}${attention}.`, warning ? 'warning' : 'success');
   }
 }
 

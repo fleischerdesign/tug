@@ -3,8 +3,8 @@
  *
  * 0.16.2 validated the *current* agent state root on every start and refused any journal it found,
  * so a controller that died during an apply left the whole host unable to start its agent: status,
- * recover and every workspace failed with MIGRATION_BLOCKED. Only a 0.15 journal (legacy root, or a
- * workspace still carrying the `fleet` marker) is a migration refusal.
+ * recover and every workspace failed with MIGRATION_BLOCKED. 0.19 refuses only a pre-0.16 Fleet
+ * state root; a journal in the current root is always recovery state.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

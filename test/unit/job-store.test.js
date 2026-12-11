@@ -88,7 +88,7 @@ describe('detached job store', () => {
     const store = new JobStore(root());
     store.ensure();
     const lock = {
-      protocol: 2,
+      protocol: 3,
       version: 'test',
       instance: 'one',
       pid: process.pid,

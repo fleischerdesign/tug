@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
+import { makeProject, writeJson } from '../helpers/config.js';
 import { selectHost } from '../../dist/hosts.js';
 import {
   compileExcludes,
@@ -27,10 +28,8 @@ import {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-config-'));
 after(() => fs.rmSync(tmp, { recursive: true, force: true }));
 
-function writeConfig(value) {
-  const dir = fs.mkdtempSync(path.join(tmp, 'ws-'));
-  fs.writeFileSync(path.join(dir, 'tug.json'), typeof value === 'string' ? value : JSON.stringify(value));
-  return dir;
+function writeSplit(project = {}, hosts = { a: { ssh: 'u@h' } }) {
+  return makeProject('cfg-', { ...project, hostEntries: hosts });
 }
 
 function projectDraft(overrides = {}) {
@@ -49,59 +48,62 @@ function aliasesOf(workspace, configDir) {
   return Object.keys(loadConfig(workspace, { configDir }).hosts).sort();
 }
 
-describe('tug.json validation (CFG-01…CFG-08)', () => {
+describe('split configuration validation (CFG-01…CFG-08)', () => {
   test('rejects a missing file', () => {
     const configDir = fs.mkdtempSync(path.join(tmp, 'missing-config-'));
     assert.throws(() => loadConfig(tmp, { configDir }), (error) => error.code === 'config-missing');
   });
 
   test('rejects unknown top-level keys', () => {
-    const dir = writeConfig({ name: 'x', hosts: { a: { ssh: 'u@h' } }, exclueds: [] });
-    assert.throws(() => loadConfig(dir), /unknown key/);
+    const { paths } = writeSplit();
+    const value = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));
+    value.exclueds = [];
+    writeJson(paths.projectFile, value);
+    assert.throws(() => loadConfig(paths.workspaceRoot, { configDir: paths.configDir }), /unknown key/);
   });
 
   test('rejects an invalid workspace name', () => {
-    const dir = writeConfig({ name: 'Bad Name', hosts: { a: { ssh: 'u@h' } } });
-    assert.throws(() => loadConfig(dir), /workspace name/);
+    const { directory, configDir } = writeSplit({ name: 'Bad Name' });
+    assert.throws(() => loadConfig(directory, { configDir }), /workspace name/);
   });
 
   test('rejects a host without ssh', () => {
-    const dir = writeConfig({ name: 'x', hosts: { a: {} } });
-    assert.throws(() => loadConfig(dir), /ssh/);
+    const { directory, configDir } = writeSplit({}, { a: {} });
+    assert.throws(() => loadConfig(directory, { configDir }), /ssh/);
   });
 
   test('rejects an invalid ssh target', () => {
-    const dir = writeConfig({ name: 'x', hosts: { a: { ssh: 'no-at-sign' } } });
-    assert.throws(() => loadConfig(dir), /user@host/);
+    const { directory, configDir } = writeSplit({}, { a: { ssh: 'no-at-sign' } });
+    assert.throws(() => loadConfig(directory, { configDir }), /user@host/);
   });
 
   test('rejects a relative root (CFG-05)', () => {
-    const dir = writeConfig({ name: 'x', hosts: { a: { ssh: 'u@h', root: 'relative' } } });
-    assert.throws(() => loadConfig(dir), /absolute/);
+    const { directory, configDir } = writeSplit({ roots: { a: 'relative' } });
+    assert.throws(() => loadConfig(directory, { configDir }), /absolute/);
   });
 
   test('rejects non-string env values (CFG-08)', () => {
-    const dir = writeConfig({ name: 'x', hosts: { a: { ssh: 'u@h' } }, env: { A: 1 } });
-    assert.throws(() => loadConfig(dir), /must be a string/);
+    const { directory, configDir } = writeSplit({ env: { A: 1 } });
+    assert.throws(() => loadConfig(directory, { configDir }), /must be a string/);
   });
 
   test('applies defaults and strips a trailing slash from root', () => {
-    const dir = writeConfig({ name: 'x', hosts: { a: { ssh: 'u@h', root: '/srv/x/' } } });
-    const config = loadConfig(dir);
+    const { directory, configDir } = writeSplit({ roots: { a: '/srv/x/' } });
+    const config = loadConfig(directory, { configDir });
     assert.equal(config.hosts.a.transport.port, 22);
     assert.equal(config.hosts.a.root, '/srv/x');
-    assert.equal(config.shell, "bash");
+    assert.equal(config.shell, 'bash');
   });
 
   test('defaults the replica root from the workspace name', () => {
-    const dir = writeConfig({ name: 'proj', hosts: { a: { ssh: 'u@h' } } });
-    assert.equal(loadConfig(dir).hosts.a.root, '~/.cache/tug/proj');
+    const { directory, configDir } = writeSplit({ name: 'proj' });
+    assert.equal(loadConfig(directory, { configDir }).hosts.a.root, '~/.cache/tug/proj');
   });
 
   test('accepts 1000 excludes', () => {
     const excludes = Array.from({ length: 1000 }, (_, index) => `dir-${index}/`);
-    const dir = writeConfig({ name: 'x', hosts: { a: { ssh: 'u@h' } }, excludes });
-    assert.equal(loadConfig(dir).excludes.length, 1000);
+    const { directory, configDir } = writeSplit({ excludes });
+    assert.equal(loadConfig(directory, { configDir }).excludes.length, 1000);
   });
 });
 
@@ -424,31 +426,35 @@ describe('split host registry and project configuration', () => {
     );
   });
 
-  test('init migrates a legacy tug.json without losing project settings', () => {
-    const workspace = writeConfig({
+  test('init ignores a stray legacy file and creates a split project', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'legacy-init-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'legacy-init-config-'));
+    fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
       name: 'legacy',
-      hosts: { old: { ssh: 'u@old', port: 2222, root: '/srv/old' } },
+      hosts: { old: { ssh: 'u@old', root: '/srv/old' } },
       excludes: ['secret/'],
       env: { TOKEN: 'token' },
       shell: 'zsh',
-    });
-    const configDir = fs.mkdtempSync(path.join(tmp, 'legacy-config-'));
-    const legacy = loadConfig(workspace, { configDir });
-    assert.equal(legacy.source, 'legacy');
-    assert.equal(legacy.name, 'legacy');
+    }));
+
+    assert.throws(
+      () => loadConfig(workspace, { configDir }),
+      (error) => error.code === 'config-legacy'
+        && /tug\.json/.test(error.message)
+        && /tug init --host old/.test(error.details?.hint ?? '')
+        && /--ssh u@old/.test(error.details?.hint ?? '')
+        && /--root \/srv\/old/.test(error.details?.hint ?? ''),
+    );
 
     initProjectConfig(workspace, { alias: 'new', ssh: 'u@new', configDir });
-    const migrated = loadConfig(workspace, { configDir });
-    assert.equal(migrated.source, 'project');
-    assert.equal(migrated.name, 'legacy');
-    assert.deepEqual(Object.keys(migrated.hosts).sort(), ['new', 'old']);
-    assert.equal(migrated.hosts.old.transport.ssh, 'u@old');
-    assert.equal(migrated.hosts.old.transport.port, 2222);
-    assert.equal(migrated.hosts.old.root, '/srv/old');
-    assert.equal(migrated.hosts.new.root, '~/.cache/tug/legacy');
-    assert.deepEqual(migrated.excludes, ['secret/']);
-    assert.deepEqual(migrated.env, { TOKEN: 'token' });
-    assert.equal(migrated.shell, 'zsh');
+    const created = loadConfig(workspace, { configDir });
+    assert.equal(created.source, 'project');
+    assert.equal(created.name, defaultWorkspaceName(workspace));
+    assert.deepEqual(Object.keys(created.hosts), ['new']);
+    assert.deepEqual(created.excludes, []);
+    assert.deepEqual(created.env, {});
+    assert.equal(created.shell, 'bash');
+    assert.equal(fs.existsSync(path.join(workspace, 'tug.json')), true, 'the legacy file is not rewritten');
   });
 
   test('host operation allowances are parsed, enforced and round-tripped', () => {
@@ -508,16 +514,19 @@ describe('split host registry and project configuration', () => {
     );
   });
 
-  test('legacy host tags survive migration', () => {
-    const workspace = writeConfig({
+  test('fleet.json is refused with the same actionable hint', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'legacy-fleet-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'legacy-fleet-config-'));
+    fs.writeFileSync(path.join(workspace, 'fleet.json'), JSON.stringify({
       name: 'legacy-tags',
       hosts: { old: { ssh: 'u@h', tags: ['legacy'] } },
-    });
-    const configDir = fs.mkdtempSync(path.join(tmp, 'legacy-tags-config-'));
-    initProjectConfig(workspace, { alias: 'new', ssh: 'u@h', configDir });
-    const config = loadConfig(workspace, { configDir });
-    assert.deepEqual(config.hosts.old.tags, ['legacy']);
-    assert.deepEqual(config.hosts.new.tags, []);
+    }));
+    assert.throws(
+      () => loadConfig(workspace, { configDir }),
+      (error) => error.code === 'config-legacy'
+        && /fleet\.json/.test(error.message)
+        && /tug init --host old/.test(error.details?.hint ?? ''),
+    );
   });
 
   test('init selects an existing host without rebinding it', () => {
@@ -639,18 +648,14 @@ describe('split host registry and project configuration', () => {
     assert.equal(saved.project.excludes[0], 'target/');
   });
 
-  test('a legacy revision covers the legacy file itself', () => {
-    const workspace = writeConfig({ name: 'legacy', hosts: { old: { ssh: 'u@h' } } });
-    const configDir = fs.mkdtempSync(path.join(tmp, 'legacy-revision-config-'));
-    const documents = loadConfigDocuments(workspace, { configDir });
-    assert.equal(documents.legacy, true);
-
-    fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
-      name: 'changed',
-      hosts: { old: { ssh: 'u@other' } },
-    }));
+  test('a split revision covers the project file', () => {
+    const { directory, configDir, paths } = writeSplit({ name: 'revision' });
+    const documents = loadConfigDocuments(directory, { configDir });
+    const changed = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));
+    changed.excludes = ['changed/'];
+    writeJson(paths.projectFile, changed);
     assert.throws(
-      () => saveConfigDocuments(workspace, documents.hosts, documents.project, {
+      () => saveConfigDocuments(directory, documents.hosts, documents.project, {
         configDir,
         expectedRevision: documents.revision,
       }),
@@ -771,14 +776,19 @@ describe('split host registry and project configuration', () => {
     assert.deepEqual(editable.hosts.hosts, {});
   });
 
-  test('a split project is not reported as legacy while tug.json remains', () => {
-    const workspace = writeConfig({ name: 'legacy', hosts: { old: { ssh: 'u@h' } } });
+  test('a stray legacy file is ignored once a split project exists', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'editor-legacy-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'editor-legacy-config-'));
-    initProjectConfig(workspace, { alias: 'new', ssh: 'u@h', configDir });
+    initProjectConfig(workspace, { alias: 'new', ssh: 'u@h', name: 'kept', configDir });
+    fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
+      name: 'legacy',
+      hosts: { old: { ssh: 'u@h' } },
+    }));
 
     const documents = loadConfigDocuments(workspace, { configDir });
-    assert.equal(documents.legacy, false);
-    assert.deepEqual(documents.project.hosts.sort(), ['new', 'old']);
+    assert.equal(documents.project.name, 'kept');
+    assert.deepEqual(Object.keys(documents.hosts.hosts), ['new']);
+    assert.equal(loadConfig(workspace, { configDir }).name, 'kept');
   });
 
   test('documents default cleanly and round-trip through save', () => {
@@ -966,14 +976,11 @@ describe('host policy and checkout identity', () => {
     assert.equal(loaded.hosts.node.root, `/srv/tug/${loaded.name}`);
   });
 
-  test('legacy aliases still follow the shared allowlist', () => {
-    const workspace = writeConfig({ name: 'legacy', hosts: { node: { ssh: 'u@h' } } });
-    const configDir = fs.mkdtempSync(path.join(tmp, 'legacy-allow-config-'));
-    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
-      version: 1,
-      hosts: { node: { ssh: 'u@h', allow: ['scratch'] } },
-    }));
-    const config = loadConfig(workspace, { configDir });
+  test('a split project follows the shared allowlist', () => {
+    const { directory, configDir } = writeSplit({ name: 'allow', hosts: ['node'] }, {
+      node: { ssh: 'u@h', allow: ['scratch'] },
+    });
+    const config = loadConfig(directory, { configDir });
     assert.deepEqual(config.hosts.node.allow, ['scratch']);
     assert.throws(() => selectHost(config, { host: 'node', operation: 'workspace' }), /not allowed/);
     assert.equal(selectHost(config, { host: 'node', operation: 'scratch' }).alias, 'node');
@@ -995,62 +1002,40 @@ describe('host policy and checkout identity', () => {
 });
 
 describe('host replica pool policy (HOST-12)', () => {
-  test('legacy and registry hosts default to 4 replicas and 168 idle hours', () => {
-    const workspace = writeConfig({ name: 'pool-defaults', hosts: { node: { ssh: 'u@h' } } });
-    const legacy = loadConfig(workspace);
-    assert.equal(legacy.hosts.node.maxReplicas, 4);
-    assert.equal(legacy.hosts.node.replicaIdleHours, 168);
-
+  test('registry hosts default to 4 replicas and 168 idle hours', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'pool-defaults-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'pool-defaults-config-'));
-    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
+    writeJson(path.join(configDir, 'hosts.json'), {
       version: 1,
       hosts: { node: { ssh: 'u@h' } },
-    }));
+    });
     const registry = loadHostsOnlyConfig(workspace, { configDir });
     assert.equal(registry.hosts.node.maxReplicas, 4);
     assert.equal(registry.hosts.node.replicaIdleHours, 168);
   });
 
   test('accepts the cap values for both keys', () => {
-    const workspace = writeConfig({
-      name: 'pool-caps',
-      hosts: { node: { ssh: 'u@h', maxReplicas: 16, replicaIdleHours: 8760 } },
+    const { directory, configDir } = writeSplit({ name: 'pool-caps' }, {
+      node: { ssh: 'u@h', maxReplicas: 16, replicaIdleHours: 8760 },
     });
-    const config = loadConfig(workspace);
+    const config = loadConfig(directory, { configDir });
     assert.equal(config.hosts.node.maxReplicas, 16);
     assert.equal(config.hosts.node.replicaIdleHours, 8760);
   });
 
   test('rejects out-of-range, zero, float and string values', () => {
     for (const value of [17, 0, -1, 4.5, '4']) {
-      const workspace = writeConfig({ name: 'pool-bad', hosts: { node: { ssh: 'u@h', maxReplicas: value } } });
-      assert.throws(() => loadConfig(workspace), /maxReplicas must be an integer between 1 and 16/);
+      const { directory, configDir } = writeSplit({ name: 'pool-bad' }, {
+        node: { ssh: 'u@h', maxReplicas: value },
+      });
+      assert.throws(() => loadConfig(directory, { configDir }), /maxReplicas must be an integer between 1 and 16/);
     }
     for (const value of [8761, 0, -1, 1.5, '168']) {
-      const workspace = writeConfig({ name: 'pool-bad-idle', hosts: { node: { ssh: 'u@h', replicaIdleHours: value } } });
-      assert.throws(() => loadConfig(workspace), /replicaIdleHours must be an integer between 1 and 8760/);
+      const { directory, configDir } = writeSplit({ name: 'pool-bad-idle' }, {
+        node: { ssh: 'u@h', replicaIdleHours: value },
+      });
+      assert.throws(() => loadConfig(directory, { configDir }), /replicaIdleHours must be an integer between 1 and 8760/);
     }
-  });
-
-  test('a legacy value overrides the registry default; a legacy default keeps the registry policy', () => {
-    const configDir = fs.mkdtempSync(path.join(tmp, 'pool-legacy-config-'));
-    fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
-      version: 1,
-      hosts: { node: { ssh: 'u@h', maxReplicas: 8, replicaIdleHours: 24 } },
-    }));
-    const inherited = loadConfig(
-      writeConfig({ name: 'pool-legacy', hosts: { node: { ssh: 'u@h' } } }),
-      { configDir },
-    );
-    assert.equal(inherited.hosts.node.maxReplicas, 8);
-    assert.equal(inherited.hosts.node.replicaIdleHours, 24);
-
-    const explicit = loadConfig(
-      writeConfig({ name: 'pool-legacy-explicit', hosts: { node: { ssh: 'u@h', maxReplicas: 2, replicaIdleHours: 48 } } }),
-      { configDir },
-    );
-    assert.equal(explicit.hosts.node.maxReplicas, 2);
-    assert.equal(explicit.hosts.node.replicaIdleHours, 48);
   });
 
   test('a saved registry keeps a non-default policy', () => {
@@ -1246,7 +1231,7 @@ describe('project self-init (tug_init, PROJ-05…PROJ-14)', () => {
     assert.deepEqual(second.project.excludes, ['build/']);
   });
 
-  test('a legacy tug.json is refused and points to the CLI', async () => {
+  test('a legacy tug.json does not block tug_init; loading refuses until the project exists', async () => {
     const configDir = fs.mkdtempSync(path.join(tmp, 'init-legacy-config-'));
     registryFor(configDir);
     const workspace = fs.mkdtempSync(path.join(tmp, 'init-legacy-'));
@@ -1255,10 +1240,14 @@ describe('project self-init (tug_init, PROJ-05…PROJ-14)', () => {
       hosts: { node: { ssh: 'u@h' } },
     }));
     await assert.rejects(
-      createProjectFromRegistry(workspace, { configDir, excludes: [] }),
-      (error) => error.code === 'config-invalid' && /legacy/.test(error.message) && /tug init/.test(error.details?.hint ?? ''),
+      () => Promise.resolve().then(() => loadConfig(workspace, { configDir })),
+      (error) => error.code === 'config-legacy' && /tug init/.test(error.details?.hint ?? ''),
     );
-    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), false);
+    const created = await createProjectFromRegistry(workspace, { configDir, excludes: [] });
+    assert.equal(created.created, true);
+    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), true);
+    assert.equal(loadConfig(workspace, { configDir }).source, 'project');
+    assert.equal(fs.existsSync(path.join(workspace, 'tug.json')), true);
   });
 
   test('an OpenChamber internal chat directory is refused and points to scratch', async () => {

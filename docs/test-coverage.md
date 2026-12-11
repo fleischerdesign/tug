@@ -38,7 +38,7 @@ not compatibility.
 | Exhaustion backoff, 10-minute window, cancel during backoff, no retry for other errors | CTL-15 | `test/unit/supervisor.test.js` |
 | GC references, pins, journals, shared lock | CTL-16 | `agent/src/store.rs` tests, `test/integration/pool.test.js` |
 | Scratch upload/download through the unmanaged open | CTL-17 | `test/integration/pool.test.js` |
-| Host pool policy defaults, caps, rejection and legacy inheritance | HOST-12 | `test/unit/config.test.js` |
+| Host pool policy defaults, caps and rejection | HOST-12 | `test/unit/config.test.js` |
 | Host pool policy reaches `replica.claim` and the supervisor request | HOST-12 | `test/unit/operations.test.js`, `test/unit/supervisor.test.js` |
 | Reflink-or-copy: bytes, mode, distinct inode, blob integrity, monotonic mtime | SYNC-24 | `agent/src/sync.rs` tests |
 | Transport stderr in an initialize failure | PROTO-08 | `test/unit/client.test.js` |
@@ -48,13 +48,13 @@ not compatibility.
 | Baseline recovery, store completion, adopt and old state-data load | CTL-22 | `test/integration/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
 | Fresh-connection store ops and real unpin on cancel/shutdown/deadline | CTL-23 | `test/integration/pin-lifecycle.test.js`, `agent/src/session.rs` |
 | Scratch state migration and CLI scratch fetch | CTL-24 | `test/integration/legacy-state.test.js`, `agent/src/session.rs`, `test/unit/cli.test.js` |
-| Supervisor protocol-1/2 lock/discovery coexistence with protocol 3 | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
+| Supervisor protocol-3 lock/discovery coexistence with protocol 4 | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
 | Cancel during start attempt | CTL-26 | `test/unit/supervisor.test.js` |
 | Materialization policy | CTL-27 | `test/unit/operations.test.js`, `test/unit/background.test.js` |
 | Release retry, stable CLI owner, claim-probe race | CTL-28 | `test/unit/operations.test.js`, `test/integration/pool.test.js` |
 | Never snapshot materialization and ghost deletion | CTL-29 | `test/integration/pin-lifecycle.test.js` |
 | Stale-baseline content hashing | CTL-30 | `test/integration/legacy-state.test.js`, `agent/src/stat.rs` |
-| Protocol-1/2 drain handover while protocol 3 runs new work | CTL-31 | `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
+| Protocol-3 drain handover while protocol 4 runs new work | CTL-31 | `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
 | iroh host configuration, endpoint identity and helper argv | CTL-50 | `test/unit/iroh-transport.test.js` |
 | iroh durable records, StartRequest shape and stub E2E | CTL-51 | `test/unit/iroh-transport.test.js` |
 | Running job actual replica and output schemas | CTL-32 | `test/integration/pool.test.js`, `test/unit/plugin.test.js` |
@@ -107,7 +107,7 @@ not compatibility.
 | CLI mutation flags are fail-closed | CLI-01 | `test/unit/cli.test.js` |
 | Draining supervisor is not available for new jobs | HOST-09 | `test/unit/supervised.test.js` |
 | Read-only open never provisions | WS-12 | `test/integration/protocol.test.js` |
-| Empty host allowlist, policy preservation, legacy policy | HOST-04…HOST-06 | `test/unit/config.test.js` |
+| Empty host allowlist and policy preservation | HOST-04…HOST-06 | `test/unit/config.test.js` |
 | Upload/download permission paths | XFR-06, XFR-07 | `test/unit/plugin.test.js` |
 | Supervisor drain refuses new claims | HOST-07 | `test/unit/supervisor.test.js` |
 | Scratch and single-file transfer | CTX-06, XFR-01…XFR-05 | `test/unit/scratch.test.js`, `test/integration/protocol.test.js`, `test/unit/jobs.test.js`, `test/unit/supervised.test.js` |
@@ -199,7 +199,7 @@ not compatibility.
 | `runWorkspace` with the cache end to end | SCAN-15 | `test/integration/scan-cache.test.js` |
 | Supervisor admission per host/workspace key and first-attempt retry window | CTL-46 | `test/unit/supervisor.test.js` |
 | Policy save read-modify-write | CTL-47 | `pool::tests::a_policy_save_does_not_erase_a_concurrent_replica0_release` |
-| Current-root journals never block startup; legacy and `fleet`-marked journals still refuse | MIG-05 | `agent/src/migrate.rs` tests, `test/integration/journal-startup.test.js` |
+| Current-root journals never block startup; a Fleet state root refuses | MIG-05 | `agent/src/migrate.rs` tests, `test/integration/journal-startup.test.js` |
 | Stat cache schema and survival across agent starts | MIG-06 | `agent/src/stat.rs`, `agent/src/migrate.rs` tests, `test/integration/stat-cache-startup.test.js` |
 | One local scan per run (prepared scan, scan counters, phase timings) | CTL-52 | `test/unit/prepared-scan.test.js`, `test/unit/timing.test.js`, `test/unit/cli.test.js` |
 | Claimed job process-group cleanup before the claim is free; scratch unchanged; setsid escape | EXEC-15 | `agent/src/exec.rs` tests, `test/integration/process-group.test.js` |

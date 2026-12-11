@@ -6,18 +6,6 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const extension = path.join(root, 'extensions/openchamber');
 
-// The state migration is the only module that may name the pre-0.16 product. Keep it as the
-// shared plugin/dist/migrate.js instead of inlining its strings into every extension bundle.
-const externalMigration = {
-  name: 'external-migration',
-  setup(build) {
-    build.onResolve({ filter: /(^|\/)migrate\.js$/ }, (args) => {
-      if (!args.importer.includes(`${path.sep}src${path.sep}`)) return undefined;
-      return { path: '../plugin/dist/migrate.js', external: true };
-    });
-  },
-};
-
 await fs.rm(path.join(extension, 'plugin/dist'), { recursive: true, force: true });
 await fs.rm(path.join(extension, 'panel/main.js'), { force: true });
 await fs.rm(path.join(extension, 'service/main.js'), { force: true });
@@ -36,7 +24,6 @@ await build({
 
 await build({
   entryPoints: [path.join(extension, 'src/service.ts')],
-  plugins: [externalMigration],
   outfile: path.join(extension, 'service/main.js'),
   bundle: true,
   format: 'esm',
@@ -49,7 +36,6 @@ await build({
 await fs.mkdir(path.join(extension, 'supervisor'), { recursive: true });
 await build({
   entryPoints: [path.join(extension, 'src/supervisor.ts')],
-  plugins: [externalMigration],
   outfile: path.join(extension, 'supervisor/main.js'),
   bundle: true,
   format: 'esm',

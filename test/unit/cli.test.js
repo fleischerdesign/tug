@@ -9,6 +9,7 @@ import { defaultWorkspaceName } from '../../dist/config.js';
 import { attachedState } from '../../dist/status.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
+import { writeHosts, writeProject } from '../helpers/config.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-cli-'));
 const cli = path.resolve('bin/tug.js');
@@ -181,18 +182,36 @@ describe('fail-closed command flags', () => {
 });
 
 describe('tug init', () => {
-  test('--workspace-file writes at the repository root, not the current subdirectory', () => {
-    const { root, sub } = repository();
-    execFileSync(process.execPath, [cli, 'init', '--host', 'mob', '--ssh', 'u@h', '--workspace-file'], {
-      cwd: sub,
-      stdio: 'pipe',
+  test('--workspace-file was removed and fails loudly', () => {
+    const { root } = repository();
+    const result = spawnSync(process.execPath, [cli, 'init', '--host', 'mob', '--ssh', 'u@h', '--workspace-file'], {
+      cwd: root,
+      encoding: 'utf8',
     });
+    assert.equal(result.status, 3, result.stderr);
+    assert.match(result.stderr, /config-legacy: --workspace-file was removed in 0\.19/);
+    assert.equal(fs.existsSync(path.join(root, 'tug.json')), false);
+  });
 
-    assert.equal(fs.existsSync(path.join(root, 'tug.json')), true);
-    assert.equal(fs.existsSync(path.join(sub, 'tug.json')), false);
-    const legacy = JSON.parse(fs.readFileSync(path.join(root, 'tug.json'), 'utf8'));
-    assert.equal(legacy.name, defaultWorkspaceName(root));
-    assert.equal(legacy.hosts.mob.ssh, 'u@h');
+  test('--config, TUG_CONFIG and FLEET_* fail fast', () => {
+    const { root } = repository();
+    const config = spawnSync(process.execPath, [cli, 'hosts', '--config', 'tug.json'], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(config.status, 3, config.stderr);
+    assert.match(config.stderr, /config-legacy: --config was removed in 0\.19/);
+
+    for (const [name, value] of [['TUG_CONFIG', 'tug.json'], ['FLEET_CONFIG_DIR', '/tmp/old']]) {
+      const result = spawnSync(process.execPath, [cli, 'hosts'], {
+        cwd: root,
+        encoding: 'utf8',
+        env: { ...process.env, [name]: value },
+      });
+      assert.equal(result.status, 3, `${name}: ${result.stderr}`);
+      assert.match(result.stderr, new RegExp(`config-legacy: ${name} was removed in 0\\.19`));
+      assert.match(result.stderr, /unset/);
+    }
   });
 
   test('--clear=false does not clear the default', () => {
@@ -469,12 +488,8 @@ describe('CLI exec through a local transport', { skip: !fs.existsSync(agentBinar
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
-      name: 'exec-cli',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
-      excludes: ['cache/'],
-      env: {},
-    }, null, 2));
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, configDir, { name: 'exec-cli', roots: { local: remoteRoot }, excludes: ['cache/'] });
     const wrapper = path.join(root, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
@@ -547,12 +562,8 @@ describe('CLI status processes through a local transport', { skip: !fs.existsSyn
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'processes through the CLI\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
-      name: 'processes-cli',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
-      excludes: [],
-      env: {},
-    }, null, 2));
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, configDir, { name: 'processes-cli', roots: { local: remoteRoot }, excludes: [] });
     const wrapper = path.join(root, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
@@ -616,12 +627,8 @@ describe('CLI workspaces own through a local transport', { skip: !fs.existsSync(
     for (const dir of [home, configDir, stateDir, remoteRoot, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
     fs.writeFileSync(path.join(remoteRoot, 'existing.txt'), 'existing\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
-      name: 'own-cli',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
-      excludes: [],
-      env: {},
-    }, null, 2));
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, configDir, { name: 'own-cli', roots: { local: remoteRoot }, excludes: [] });
     const wrapper = path.join(root, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
@@ -676,12 +683,8 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'app through the CLI\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
-      name: 'recover-cli',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
-      excludes: [],
-      env: {},
-    }, null, 2));
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, configDir, { name: 'recover-cli', roots: { local: remoteRoot }, excludes: [] });
     const wrapper = path.join(root, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
@@ -760,12 +763,8 @@ describe('CLI recover through a local transport', { skip: !fs.existsSync(agentBi
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'consent through the CLI\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
-      name: 'recover-consent',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
-      excludes: [],
-      env: {},
-    }, null, 2));
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, configDir, { name: 'recover-consent', roots: { local: remoteRoot }, excludes: [] });
     const wrapper = path.join(root, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
@@ -833,12 +832,8 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'admin through the CLI\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
-      name: 'admin-cli',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
-      excludes: [],
-      env: {},
-    }, null, 2));
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, configDir, { name: 'admin-cli', roots: { local: remoteRoot }, excludes: [] });
     const wrapper = path.join(root, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);
@@ -910,12 +905,8 @@ describe('CLI workspaces list/remove through a local transport', { skip: !fs.exi
     const project = path.join(root, 'project');
     for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(project, 'app.txt'), 'evict through the CLI\n');
-    fs.writeFileSync(path.join(project, 'tug.json'), JSON.stringify({
-      name: 'evict-cli',
-      hosts: { local: { ssh: 'u@local', port: 22, root: remoteRoot } },
-      excludes: [],
-      env: {},
-    }, null, 2));
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(project, configDir, { name: 'evict-cli', roots: { local: remoteRoot }, excludes: [] });
     const wrapper = path.join(root, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
     fs.chmodSync(wrapper, 0o755);

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { hostAllows, createProjectFromRegistry, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
 import type { HostConfig, HostOperation, WorkspaceConfig } from '../config.js';
 import { parseDurationMs } from '../duration.js';
-import { agentPathOverride, migrateControllerState } from '../migrate.js';
+import { agentPathOverride, assertNoRemovedEnvironment } from '../env.js';
 import { TugError, friendlyErrorMessage } from '../errors.js';
 import { hostViews, selectHost } from '../hosts.js';
 import { assertRelativePath } from '../paths.js';
@@ -594,7 +594,7 @@ export function storedJobOutput(record: StoredJob): Record<string, unknown> {
 export default {
   id: 'tug',
   async setup(ctx: PluginContext, options: PluginSetupOptions = {}): Promise<() => Promise<void>> {
-    migrateControllerState();
+    assertNoRemovedEnvironment();
     const scanOptions = scanCacheOptionsFor();
     const connect = options.connect ?? connectHost;
     const connectAttachment = options.connectAttached ?? connectAttached;

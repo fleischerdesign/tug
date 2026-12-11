@@ -86,35 +86,31 @@ tug upload ./report.md --host workstation --to report.md
 tug download report.json --host workstation --dest ./report.json --scratch
 ```
 
-## Migrating from Fleet
+## Legacy input removed in 0.19
 
-0.16.0 renames the product from Fleet to Tug. The first start migrates existing state in place;
-there is no export/import step and no loss of replicas or identity.
+0.16 renamed the product from Fleet to Tug. 0.19 removes the one-time loader and migration code, so
+every removed input fails loudly instead of falling back:
 
+- **Workspace files.** `tug.json` and `fleet.json` are never read. Without a split project file the
+  controller reports `config-legacy`, names the file, and prints an actionable `tug init` hint.
+  `--workspace-file` is removed. After `tug init` writes the split project, the old file is ignored;
+  delete it.
 - **Controller directories.** `$XDG_CONFIG_HOME/openchamber-fleet` and
-  `~/.local/state/openchamber-fleet` are renamed to their `tug` counterparts. The job
-  spool, `supervisor.json` and `iroh.key` move with them, so the controller identity is unchanged.
-  If both names exist, Tug refuses to start with `MIGRATION_CONFLICT` and names both paths.
-- **Node state.** `~/.local/state/fleet-agent` becomes `~/.local/state/tug-agent`, and each
-  workspace's `<root>.fleet` becomes `<root>.tug`. Derived replica `state.json` roots are rewritten
-  atomically and `stat.json` caches are dropped. An open journal in the legacy `fleet-agent` root,
-  or in a workspace that still carries the `fleet` marker, refuses the migration
-  (`MIGRATION_BLOCKED`); finish or abort it with the 0.15 agent first. A journal written by Tug
-  itself is recovery state and never blocks startup.
-- **Connector key.** The NixOS module copies `/var/lib/openchamber-fleet-connector/iroh.key` to
-  `/var/lib/tug-connector/iroh.key` before the first start (root, mode 0600) and leaves
-  the old file in place, so node identity and controller pins survive.
-- **Environment variables.** Use `TUG_*`. `FLEET_CONFIG_DIR`, `FLEET_STATE_DIR`, `FLEET_AGENT_PATH`,
-  `FLEET_SSH_PATH` and `FLEET_IROH_BIN` are read for one release with a warning; test hooks are not
-  aliased.
-- **Workspace file.** `fleet.json` is still accepted as a legacy input. New files written by
-  `tug init --workspace-file` are named `tug.json`.
-- **Existing workspace roots** under `~/.cache/openchamber-fleet/...` keep their path; it is recorded
-  in the migrated host/project configuration. Only the default for new workspaces becomes
-  `~/.cache/tug/...`. Moving an existing root would orphan the agent state that records it.
+  `~/.local/state/openchamber-fleet` are not moved or read. Create the split configuration with
+  `tug init`; the old directories can be deleted once no 0.18 install needs them.
+- **Environment.** `TUG_CONFIG`, `--config` and every `FLEET_*` variable fail at startup. Unset the
+  old name; `TUG_CONFIG_DIR` and the split host/project files replace `TUG_CONFIG`.
+- **Node state.** `~/.local/state/fleet-agent` is not migrated. An agent started with that directory
+  present refuses with `MIGRATION_BLOCKED` and asks you to migrate with `tug-agent` 0.18 first. A
+  `<root>.fleet` marker is ignored; Tug uses `<root>.tug`.
+- **Existing workspace roots** under `~/.cache/openchamber-fleet/...` keep their path when a project
+  records `rootBase`; only the default for new workspaces is `~/.cache/tug/...`. Moving an existing
+  root would orphan the agent state that records it.
 - **Ephemeral records.** Detached `fleet-job:` records and `fleet-plan-v2:` tokens are not migrated.
-  Jobs end with their session and plan tokens are short-lived, so finish or discard any open work
-  before upgrading.
+  Finish or discard open work before upgrading.
+
+The NixOS connector module still copies a 0.16-era `openchamber-fleet-connector` key directory once
+during activation; that is module-owned state, not controller configuration.
 
 `tug run` synchronizes first (default `--sync auto`), then executes. `tug exec` is `tug run --sync
 never`: its claim carries the project's excludes and it never touches an excluded path. `--scratch`
@@ -178,7 +174,7 @@ A chat without a project uses OpenChamber's internal chat-data directory. Tug th
 configured **default workspace** (`tug default /path/to/project`); the status section names it and
 the tools operate on that project. A real project without Tug configuration is `CONFIG_MISSING`
 until `tug init` or `tug_init`; it never silently borrows another project. A legacy workspace file
-is never required.
+is refused with `config-legacy`.
 
 Without OpenChamber, install the npm package and add `@fleischerdesign/tug/plugin` to OpenCode's plugin
 list. That path provides the sixteen tools and the CLI, but not the OpenChamber panel or status section.
@@ -220,8 +216,8 @@ plugin find the service's state root even if `HOME` differs. `TUG_STATE_DIR` ove
 tests and advanced setups, and `TUG_SUPERVISOR=off` keeps jobs runtime-bound. The supervisor stays
 resident while the extension service is alive; it exits after the service heartbeat has been gone
 for 90 seconds and no job is active. If a crash is followed by a downgrade to 0.14, remove
-`supervisor.lock` from the state root by hand: 0.14 cannot read a protocol-3 lock and cannot clear
-it itself.
+`supervisor.lock` from the state root by hand: 0.14 cannot read a protocol-3 or protocol-4 lock and
+cannot clear it itself.
 
 Permissions follow OpenCode rules. The policy-driven tool actions are `tug.init`, `tug.sync`,
 `tug.own`, `tug.run`, `tug.read`, `tug.write`, `tug.recover`, `tug.job.cancel`, `tug.gc`,

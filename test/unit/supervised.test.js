@@ -83,7 +83,7 @@ function config(name = 'supervised') {
   return {
     name,
     dir: '/tmp/project',
-    file: '/tmp/project/tug.json',
+    file: '/tmp/project/project.json',
     hosts: { node: host },
     excludes: [],
     env: {},
@@ -363,10 +363,10 @@ describe('supervised Tug jobs', () => {
 });
 
 describe('supervisor protocol coexistence', () => {
-  test('a live protocol-1 supervisor sends new work to the in-process path without leaking a pin', async () => {
+  test('a live protocol-3 supervisor sends new work to the in-process path without leaking a pin', async () => {
     const store = new JobStore(root());
     store.ensure();
-    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    discovery(store, { protocol: 3, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
     const { ctx } = harness(store);
     const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20 });
     let drains = 0;
@@ -398,17 +398,17 @@ describe('supervisor protocol coexistence', () => {
       },
       connect: async () => client,
     });
-    const record = await background.start({ ...startInput(config()), pinId: 'pin-protocol-one' });
+    const record = await background.start({ ...startInput(config()), pinId: 'pin-protocol-three' });
     assert.equal(record.jobId, 'job-in-process');
     assert.deepEqual(calls.map(([method]) => method), ['store.unpin', 'inProcess']);
-    assert.equal(calls[0][1].pinId, 'pin-protocol-one');
+    assert.equal(calls[0][1].pinId, 'pin-protocol-three');
     supervised.cleanup();
   });
 
   test('a failed drain request is retried on the next observation', async () => {
     const store = new JobStore(root());
     store.ensure();
-    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    discovery(store, { protocol: 3, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
     const { ctx } = harness(store);
     const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20 });
     let attempts = 0;
@@ -426,10 +426,10 @@ describe('supervisor protocol coexistence', () => {
     supervised.cleanup();
   });
 
-  test('a live protocol-1 supervisor does not have its jobs marked interrupted', async () => {
+  test('a live protocol-3 supervisor does not have its jobs marked interrupted', async () => {
     const store = new JobStore(root());
     store.ensure();
-    discovery(store, { protocol: 1, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
+    discovery(store, { protocol: 3, pid: process.pid, bootTime: currentBootTime(), updatedAt: Date.now() });
     const jobId = 'job-ffffffffffffffffffffffff';
     store.writeJob(record(jobId));
     const { ctx, notifications } = harness(store);

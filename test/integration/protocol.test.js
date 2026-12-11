@@ -27,7 +27,6 @@ const state = path.join(base, 'state');
 process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(source, { recursive: true });
 fs.mkdirSync(state, { recursive: true });
-fs.writeFileSync(path.join(source, 'tug.json'), JSON.stringify({ name: 'v1-test' }));
 fs.mkdirSync(path.join(source, 'src'), { recursive: true });
 fs.writeFileSync(path.join(source, 'src/app.txt'), 'hello v1\n');
 fs.mkdirSync(path.join(source, 'target'), { recursive: true });

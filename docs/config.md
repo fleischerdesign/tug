@@ -49,7 +49,7 @@ explicit empty array denies every operation.
 
 The registry must define at least one host. Unknown keys are an error. File mode is `0600`.
 `maxReplicas` and `replicaIdleHours` are the defaults every controller claim carries to
-`replica.claim`; a legacy `tug.json` may set them on a host entry too. `maxReplicas` is a hard
+`replica.claim`. `maxReplicas` is a hard
 bound: values above 16 are rejected, never silently reduced. `replicaIdleHours` is the default
 eviction age; a caller may override it per claim (`idleMs`). Eviction is opportunistic at claim
 time, never a background timer: idle counts from the last recorded claim or release, held replicas
@@ -58,8 +58,7 @@ the agent is killed before it records a release, the claim time remains the last
 replica can become eligible sooner than a full idle period after the job ended; a dropped transport
 connection ends in EOF and records the release normally. Replicas above a lowered cap are evicted
 by the same claim-time sweep. Leftover trash from an interrupted sweep is reclaimed by a later
-sweep. Reusing an existing registry
-alias in a legacy file keeps the registry's policy unless the legacy entry names its own value.
+sweep.
 
 ### iroh endpoints
 
@@ -103,8 +102,8 @@ must not also carry `ssh` or `port`; a mixed entry is a configuration error.
 
 `nodeId` is the endpoint identity: plan tokens, supervisor admission and endpoint-bound approvals
 use `iroh:<nodeId>`. `relay` and `addrs` are routing hints only; changing them never invalidates a
-plan token or an admission key. The legacy `tug.json` remains SSH-only and rejects a `transport`
-entry. A host that changes between SSH and iroh is a different target and needs `tug init --force`.
+plan token or an admission key. A host that changes between SSH and iroh is a different target and
+needs `tug init --force`.
 
 The controller runs a per-session `tug-iroh` helper that bridges one QUIC stream to the agent's
 stdio. Resolve it from `TUG_IROH_BIN` (a relative value is resolved against the working
@@ -117,8 +116,8 @@ tug init --host edge --node 0123…cdef --tag linux --root /srv/tug
 ```
 
 The host-registration form of `tug init` accepts either `--ssh`/`--port` or
-`--node`/`--relay`/`--addr`, never both. `--addr` may be repeated; `--workspace-file` remains the
-legacy SSH-only form. The self-init form (`--host <existing alias>` without a target, or
+`--node`/`--relay`/`--addr`, never both. `--addr` may be repeated. The self-init form (`--host
+<existing alias>` without a target, or
 `--requires`/`--from`/`--excludes`) is described under project identity below.
 
 ## Attached sources
@@ -196,7 +195,7 @@ a default project form with the existing host registry so the first save can cre
 file without dropping hosts other projects use.
 
 `tug init` and `tug_init` write `workspaces/<project-id>.json` and never the repository. A fresh
-project with no legacy configuration and no existing host registry keeps the plain `name` scope. A
+project with no existing host registry keeps the plain `name` scope. A
 project initialized over an existing host registry, or with
 `--scope checkout`, stores `scope: "checkout"`: the settings file is shared by clones, but each
 checkout computes its own workspace id and root. That id is
@@ -250,8 +249,8 @@ host that survives the selection. `requires` is the preferred restriction: it sa
 needs, so a machine added later with the same tags becomes eligible without editing the project.
 
 `tug init` registers the machine globally and writes no `hosts` allowlist for a new project, so
-the project follows the registry. Migrating a legacy `tug.json` preserves its explicit host list,
-and `tug init` in a project that already has an allowlist adds the named machine to it.
+the project follows the registry. `tug init` in a project that already has an allowlist adds the
+named machine to it.
 
 Adding a host to the registry extends every project without an allowlist; a project with one is
 unchanged. Removing a host is refused while another project names it in `hosts` or `roots`;
@@ -299,9 +298,9 @@ registry. An unknown alias or tag is an error. The create is exclusive: mode `06
 file linked into place, and concurrent calls produce one `created: true` and one `created: false`.
 
 The tool asks for the dedicated `tug.init` permission before writing; a denial leaves no file. An
-existing project file is returned unchanged and asks for no permission. A legacy `tug.json` is
-refused and points to the CLI migration; an OpenChamber internal chat directory is refused and
-points to scratch.
+existing project file is returned unchanged and asks for no permission. `tug_init` creates the
+project beside a stray legacy file; loading configuration refuses that file until the project
+exists. An OpenChamber internal chat directory is refused and points to scratch.
 
 Use `--scope name` when a team intentionally wants one identity across checkouts. That remains a
 human-only CLI decision, as do host registration, retargeting, `allow`/pool limits, `--adopt`,
@@ -329,9 +328,6 @@ The default is a real project directory; Tug loads that project's normal split c
 It is consulted **only** for OpenChamber internal chat directories. A real project without Tug
 configuration is `CONFIG_MISSING` until `tug init` or `tug_init`; it never borrows another project.
 `tug_hosts` and `tug_jobs` also work in a projectless chat without a default.
-
-`tug.json` is not part of this. It remains a legacy fallback for old checkouts and is never
-written by `tug init`.
 
 ## Scratch and ad-hoc transfers
 
@@ -378,36 +374,23 @@ replica.
 
 ## Resolution order
 
-1. `--config <file>` (legacy full configuration)
-2. `TUG_CONFIG` (legacy full configuration)
-3. the split project configuration above
-4. `tug.json` in the workspace (legacy full configuration, until a split project config exists)
-5. for an OpenChamber internal chat directory only: the default project from `defaults.json`
+1. the split project configuration above, keyed by the project id
+2. for an OpenChamber internal chat directory only: the default project from `defaults.json`
 
-The legacy shape is accepted for migration:
+`--config` and `TUG_CONFIG` were removed in 0.19 and fail at startup. So does every `FLEET_*`
+environment variable; unset it and use the `TUG_*` spelling.
 
-```json
-{
-  "name": "my-project",
-  "hosts": {
-    "workstation": {
-      "ssh": "philipp@10.10.100.20",
-      "port": 22,
-      "root": "/home/philipp/replicas/my-project"
-    }
-  },
-  "excludes": ["target/"]
-}
-```
+## Legacy workspace files
 
-`tug init` writes the split format. When a legacy `tug.json` exists and no split project
-configuration does, it migrates instead of replacing: the name, hosts, replica roots, excludes,
-environment and shell are preserved. Selecting an alias that already exists in the shared registry
-only adds it to the project; `--force` replaces its SSH target but preserves an existing
-`allow` list. A legacy alias also inherits the shared allowlist when one exists; if the legacy file
-names a different SSH target than the shared registry, loading refuses until `tug init --force`
-migrates the conflict. `tug init --workspace-file` is the
-explicit opt-in for the legacy file and writes it at the workspace root.
+`tug.json` and `fleet.json` are no longer read. When no split project file exists and either file is
+present in the project root, loading reports `config-legacy` and names the file. The hint is built
+from the legacy file's first host but the file is never loaded: run `tug init --host <alias>` when
+the host is already in the registry, or `tug init --host <alias> --ssh <user@host>` (plus `--root`
+when the legacy file records one), then delete the file. `tug init` itself creates the split project
+beside the legacy file; after that the legacy file is ignored, so deleting it is only cleanup.
+
+No settings migrate automatically. A set `TUG_CONFIG`, `--config` or any `FLEET_*` variable is a
+startup error, not a fallback.
 
 The OpenChamber panel saves the split format locally and never writes to the repository. It loads
 both documents independently, so a new project keeps the existing host registry and a project with a

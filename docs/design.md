@@ -164,9 +164,9 @@ in-memory preview for `mode=plan`.
   path uses ino/size/mtime/ctime. A missing path is recorded as missing; a missing or stale baseline
   is re-verified by content hash against the manifest, repaired, and only then recaptured. A
   corrupt stat cache is derived-data corruption and rebuilds the same way; corrupt state, manifest
-  or journal files are `STORE_CORRUPT`. A valid cache survives agent restarts: only a legacy
-  `fleet` migration (or a cache whose `schema` is missing or not the current one) discards it, so a
-  warm no-op verifies by lstat alone instead of hashing the managed tree again on every start.
+  or journal files are `STORE_CORRUPT`. A valid cache survives agent restarts: only a cache whose
+  `schema` is missing or not the current one is discarded, so a warm no-op verifies by lstat alone
+  instead of hashing the managed tree again on every start.
 - The controller's local scan has its own advisory digest cache (0.16.4, on by default since
   0.16.5, `TUG_SCAN_CACHE`). It is keyed by the scan root's real path and by each file's
   `dev/ino/mode/size/mtimeMs/ctimeMs`; only `digest` can come from it, and every other manifest
@@ -373,17 +373,17 @@ expected manifest to `startExecCommand`, which acquires a claim (preferring the 
 materializes the expected manifest with `ensureReplica` when needed, and releases the claim after
 the job is terminal. The supervisor unpins on the same connection once `exec.start` has resolved;
 start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
-the job outcome. A protocol-1 or protocol-2 supervisor is structurally recognised but gets no new
+the job outcome. A protocol-3 supervisor is structurally recognised but gets no new
 work: the plugin requests a cooperative drain once, runs in-process and releases the pin until the
 old supervisor exits, and never grace-interrupts its jobs. A dead recognised lock is cleared and
-replaced by the current protocol. Supervisor protocol 3 is the current one; the known set is
-`{1, 2, 3}`. Only protocol 3 is admitted for new work.
+replaced by the current protocol. Supervisor protocol 4 is the current one; the known set is
+`{3, 4}`. Only protocol 4 is admitted for new work.
 
-Rollback note: a 0.14 build cannot read a protocol-3 lock, so its `readLock` returns null and its
+Rollback note: a 0.14 build cannot read a protocol-3 or protocol-4 lock, so its `readLock` returns null and its
 acquire path cannot clear a stale one. After a crash followed by a downgrade, an operator must
 remove `supervisor.lock` from the state root (`$TUG_STATE_DIR`, default
 `~/.local/state/tug`) by hand before 0.14 can start a supervisor. A 0.14 plugin
-beside a live protocol-3 supervisor is not supported: it cannot see the protocol-3 discovery, so it
+beside a live protocol-4 supervisor is not supported: it cannot see the protocol-4 discovery, so it
 would treat that supervisor's running records as orphaned. Do not share one state root between a
 0.15 and a 0.14 install.
 

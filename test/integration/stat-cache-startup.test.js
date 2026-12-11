@@ -3,7 +3,7 @@
  *
  * The agent is a new process per stdio session, and migration used to delete `stat.json` on every
  * start. Every warm no-op then re-hashed the whole managed tree on the agent, on top of the
- * controller's own scan. Only a legacy `fleet` migration or an unknown cache schema may discard it.
+ * controller's own scan. Only an unknown cache schema may discard it.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

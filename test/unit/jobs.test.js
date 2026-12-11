@@ -5,13 +5,17 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { loadConfig } from '../../dist/config.js';
 import { InProcessJobRegistry } from '../../dist/plugin/in-process-jobs.js';
+import { writeHosts, writeProject } from '../helpers/config.js';
 
 const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-jobs-'));
-fs.writeFileSync(path.join(workspace, 'tug.json'), JSON.stringify({
-  name: 'job-tests',
-  hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-}));
-after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-jobs-config-'));
+process.env.TUG_CONFIG_DIR = configDir;
+writeHosts(configDir);
+writeProject(workspace, configDir, { name: 'job-tests' });
+after(() => {
+  fs.rmSync(workspace, { recursive: true, force: true });
+  fs.rmSync(configDir, { recursive: true, force: true });
+});
 
 function harness(location = workspace, sharedStorage) {
   const notifications = [];
@@ -307,10 +311,7 @@ describe('background Tug jobs', () => {
 
   test('job ownership uses the plugin location when the session directory differs', async () => {
     const sessionDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-session-job-'));
-    fs.writeFileSync(path.join(sessionDirectory, 'tug.json'), JSON.stringify({
-      name: 'job-tests',
-      hosts: { node: { ssh: 'test@127.0.0.1', port: 1 } },
-    }));
+    writeProject(sessionDirectory, configDir, { name: 'job-tests' });
     const { ctx } = harness(workspace);
     const pending = deferred();
     const { executor } = fakeExecutor('job-location', pending);

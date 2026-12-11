@@ -26,9 +26,9 @@ would need a separate identity and a broker; v1 does not pretend to have one.
   allowlists controller endpoint IDs, the default is deny, and there is no shared secret or
   trust-on-first-use.
 - No PTY; protocol bytes on stdout, logs on stderr.
-- The remote command is a fixed argv: `ssh … host <agent-path> stdio` for SSH, and `tug-agent
+- The remote command is a fixed argv: `ssh … -- host <agent-path> stdio` for SSH, and `tug-agent
   stdio` for the connector. The SSH agent path is validated against a safe character set before it
-  becomes part of the command.
+  becomes part of the command, and a target whose user or host starts with `-` is refused.
 - The handshake reports protocol, agent version, installation id and capabilities; a required
   capability the agent lacks aborts the session. A capability is advertised only after its handler
   exists. Read-only planning negotiates `workspace.preview`; protocol 1.3 is required, so any
@@ -183,8 +183,8 @@ by default since 0.16.5); `verify` hashes every file on every scan and reports a
   workspace root it was given; "uploads only into scratch" follows from the controller choosing the
   scratch root, not from a second agent-side identity. Every upload and text write publishes at
   mode 0600, and the agent refuses a symlink or a missing parent with `PATH_UNSAFE`; a read maps a
-  missing path to `NOT_FOUND`. A legacy project file cannot silently bind an existing registry
-  alias to another SSH target; normal loading refuses the conflict.
+  missing path to `NOT_FOUND`. `tug init` refuses to rebind an existing registry alias to another
+  SSH target without `--force`.
 - Scratch is host access, not isolation. A scratch command runs as the agent's user and can read and
   write any replica, including managed ones. Claims coordinate Tug operations; they do not confine
   commands. A process started in a replica root outside a claim is outside the model and may be

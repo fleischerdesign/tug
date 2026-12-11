@@ -333,7 +333,7 @@ pub fn spawn(request: SpawnRequest) -> Result<Job, String> {
             // mutating the replica after the controller releases the claim, and it can hold the
             // stdout pipe open so collection never ends. This runs before the terminal state is
             // readable, so a terminal `exec.status` already means the group is gone. A process that
-            // calls setsid again leaves this group and is not reached until cgroups land.
+            // calls setsid again leaves this group and is not reached by process-group cleanup.
             terminate_group(pid, 2000);
         }
         let ended_at = now_ms();
@@ -620,7 +620,7 @@ mod tests {
     #[test]
     fn a_detached_grandchild_escapes_the_group_cleanup() {
         // A process that calls setsid again leaves the job's session and group. Process-group
-        // cleanup cannot reach it; this is the documented limitation until cgroups land.
+        // cleanup cannot reach it; this is the documented limitation (Tug has no cgroup cleanup).
         let has_setsid = std::process::Command::new("sh")
             .args(["-c", "command -v setsid"])
             .output()

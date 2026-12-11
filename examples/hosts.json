@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "hosts": {
+    "workstation": {
+      "ssh": "philipp@10.10.100.20",
+      "port": 22,
+      "tags": ["linux", "large"]
+    }
+  }
+}

@@ -39,9 +39,9 @@ test('a missing supervisor starts one', () => {
   assert.equal(supervisorVersionDecision(null, '0.9.1'), 'start');
 });
 
-test('protocol 1 is structurally valid but is not admitted for new work', () => {
+test('protocol 3 is structurally valid but is not admitted for new work', () => {
   const live = record({
-    protocol: 1,
+    protocol: 3,
     pid: process.pid,
     bootTime: currentBootTime(),
     updatedAt: Date.now(),
@@ -51,7 +51,7 @@ test('protocol 1 is structurally valid but is not admitted for new work', () => 
   assert.equal(supervisorVersionDecision(live, '0.9.1'), 'defer');
 
   const dead = record({
-    protocol: 1,
+    protocol: 3,
     pid: 2_147_483_647,
     bootTime: currentBootTime(),
     updatedAt: Date.now(),
@@ -60,7 +60,7 @@ test('protocol 1 is structurally valid but is not admitted for new work', () => 
   assert.equal(lockActive(dead), false);
 
   const lock = {
-    protocol: 1,
+    protocol: 3,
     version: 'old',
     instance: 'old',
     pid: process.pid,
