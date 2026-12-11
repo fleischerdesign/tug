@@ -9,7 +9,6 @@ import { configPaths, loadSessionConfig } from '../config.js';
 import { attachedTarget, attachWorkspace, connectAttached, execAttached, startAttachedExec, readAttached, writeAttached, } from '../attached.js';
 import { applyEdit, decodeText, encodeText } from '../remote-text.js';
 import { renderOutput } from '../protocol/output.js';
-import { startAttachedJob } from './attached-jobs.js';
 import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, rewriteGlobPattern, routePatch, routePath } from './route.js';
 const FILE_CONTENT_LIMIT = 64 * 1024;
 const SEARCH_CAP = 100;
@@ -746,16 +745,12 @@ export async function installAttachedTools(ctx, runtime) {
                 if (typeof sessionID !== 'string' || sessionID.length === 0) {
                     throw new AgentError('INVALID_REQUEST', 'an attached background shell requires a session id');
                 }
-                const connect = runtime.connect ?? connectAttached;
-                const client = await connect(session.target, runtime.agentPath === undefined ? {} : { agentPath: runtime.agentPath });
-                await attachWorkspace(client, session.target, { register: false });
-                const record = await startAttachedJob({
-                    client,
-                    workspaceId: session.target.workspaceId,
-                    workspace: session.config.name,
-                    directory: session.directory,
-                    host: session.host.alias,
-                    sessionID,
+                if (runtime.startBackground === undefined) {
+                    throw new AgentError('SUPERVISOR_UNAVAILABLE', 'the attached background job path is not configured; retry after the plugin reloads', true);
+                }
+                const record = await runtime.startBackground({
+                    session,
+                    context,
                     argv: [session.config.shell, '-c', command],
                     ...(cwd === undefined ? {} : { cwd }),
                     env: session.config.env,

@@ -952,12 +952,23 @@ export async function startExecCommand(client, options) {
         phase: 'starting', stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
     });
     const suppliedClaim = options.claim !== undefined;
+    const attached = options.attached !== undefined;
     let claim = options.claim;
     let ownClaim = false;
     let unmanaged = false;
     let materialized;
     try {
-        if (claim === undefined) {
+        if (attached) {
+            if (client.info.capabilities['workspace.attach@1'] !== 1) {
+                throw new AgentError('UNSUPPORTED_CAPABILITY', 'agent does not provide workspace.attach@1; upgrade tug-agent');
+            }
+            await client.request('workspace.attach', {
+                workspaceId: options.workspaceId,
+                root: options.attached.root,
+                register: false,
+            });
+        }
+        else if (claim === undefined) {
             if (options.unmanaged === true) {
                 await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
                 unmanaged = true;
@@ -1006,7 +1017,7 @@ export async function startExecCommand(client, options) {
             }
             materialized = await ensureReplica(client, activeClaim, desiredDigest, options.syncPolicy);
         }
-        if (options.assertOwnership !== undefined && !options.assertOwnership()) {
+        if (!attached && options.assertOwnership !== undefined && !options.assertOwnership()) {
             throw new AgentError('CANCELLED', 'the owner lost its lock before the remote start');
         }
         throwIfAborted(options.signal);
@@ -1028,10 +1039,11 @@ export async function startExecCommand(client, options) {
                 ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
                 : materialized?.generation ?? activeClaim.generation;
         }
-        else if (!unmanaged && options.expectedGeneration !== undefined) {
+        else if (!attached && !unmanaged && options.expectedGeneration !== undefined) {
             startParams.expectedGeneration = options.expectedGeneration;
         }
         const start = (await timed(options.timings, 'execStartRtt', () => client.request('exec.start', startParams)));
+        options.onStart?.(start.jobId);
         if (options.signal?.aborted) {
             try {
                 await client.request('exec.cancel', { jobId: start.jobId, graceMs: 2000 });

@@ -122,7 +122,10 @@ export function isJobRecord(value) {
         && isNonEmptyString(value.sessionID)
         && isNonEmptyString(value.workspace)
         && isNonEmptyString(value.directory)
-        && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch')
+        && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
+        && (value.attachment === undefined || isNonEmptyString(value.attachment))
+        && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+        && (value.target !== 'attached' || (isNonEmptyString(value.attachment) && isNonEmptyString(value.attachedRoot)))
         && isHost(value.host)
         && isStringArray(value.argv)
         && typeof value.state === 'string'
@@ -150,6 +153,19 @@ export function isJobRecord(value) {
         && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt))
         && (value.waiting === undefined || isWaiting(value.waiting));
 }
+function isAttachedRequest(value) {
+    return isNonEmptyString(value.attachment)
+        && isNonEmptyString(value.attachedRoot)
+        && value.pinId === undefined
+        && value.pinExpiresAt === undefined
+        && value.expectedGeneration === undefined
+        && value.expectedManifestDigest === undefined
+        && value.preferReplica === undefined
+        && value.maxReplicas === undefined
+        && value.idleMs === undefined
+        && value.syncPolicy === undefined
+        && value.owner === undefined;
+}
 function isLogState(value) {
     return value === 'complete' || value === 'capped' || value === 'error';
 }
@@ -167,7 +183,10 @@ export function isStartRequest(value) {
         && isNonEmptyString(value.sessionID)
         && isNonEmptyString(value.workspace)
         && isNonEmptyString(value.directory)
-        && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch')
+        && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
+        && (value.attachment === undefined || isNonEmptyString(value.attachment))
+        && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+        && (value.target !== 'attached' || isAttachedRequest(value))
         && isHost(value.host)
         && isStringArray(value.argv)
         && (value.cwd === undefined || typeof value.cwd === 'string')

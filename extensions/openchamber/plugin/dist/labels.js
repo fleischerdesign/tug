@@ -11,6 +11,13 @@ export const STATE_LABELS = {
     unknown: 'Unknown',
     'sync-required': 'Sync required',
 };
+export function targetLabelOf(target) {
+    if (target === 'attached')
+        return 'Attached';
+    if (target === 'scratch')
+        return 'Remote-only';
+    return 'Workspace';
+}
 export function stateLabelOf(state) {
     return STATE_LABELS[state] ?? state;
 }

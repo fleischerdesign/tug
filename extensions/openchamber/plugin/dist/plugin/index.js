@@ -12,7 +12,7 @@ import { inspectProcesses, unavailableProcessReport } from '../processes.js';
 import { configuredStateRoot } from '../jobs/paths.js';
 import { createFileScanCacheStore } from '../protocol/scan-cache.js';
 import { emptyScanStats } from '../protocol/workspace.js';
-import { commandLabelOf, exitLabelOf, stateLabelOf } from '../labels.js';
+import { commandLabelOf, exitLabelOf, stateLabelOf, targetLabelOf } from '../labels.js';
 import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import { MODEL_TEXT_MAX_CHARS } from '../remote-text.js';
 import { scratchConfig } from '../scratch.js';
@@ -25,7 +25,6 @@ import { countTextLines, decodeText, encodeText, applyEdit, assertEditableText, 
 import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
 import { installAttachedTools } from './attached-tools.js';
-import { attachedJobList, attachedJobStatus, cancelAttachedJob, cleanupAttachedJobs, startAttachedJob } from './attached-jobs.js';
 import { attachWorkspace, attachedTarget, connectAttached, execAttached, probeAttached, readAttached, writeAttached } from '../attached.js';
 import { renderOutput } from '../protocol/output.js';
 const string = { type: 'string' };
@@ -416,6 +415,7 @@ export function runOutput(config, host, argv, background, state, sync, exec, job
         workspaceId: config.name,
         workspaceSource: config.source ?? 'file',
         target,
+        targetLabel: targetLabelOf(target),
         host: host.alias,
         argv,
         commandLabel: commandLabelOf(argv),
@@ -431,7 +431,7 @@ export function runOutput(config, host, argv, background, state, sync, exec, job
         replicaId: background
             ? replicaId ?? exec?.replicaId ?? null
             : exec?.replicaId ?? sync?.replicaId ?? null,
-        syncLabel: target === 'scratch' ? 'Remote-only' : syncLabelOf(sync),
+        syncLabel: target === 'scratch' || target === 'attached' ? 'Remote-only' : syncLabelOf(sync),
         syncChanges: sync?.changes ?? 0,
         syncGeneration: sync?.generation ?? null,
         syncPlanDigest: sync?.planDigest ?? null,
@@ -447,6 +447,7 @@ export function storedJobOutput(record) {
     return {
         workspace: record.workspace,
         target: record.target ?? 'workspace',
+        targetLabel: targetLabelOf(record.target ?? 'workspace'),
         host: record.host,
         jobId: record.jobId,
         argv: record.argv,
@@ -1052,6 +1053,7 @@ export default {
                     workspaceId: string,
                     workspaceSource: string,
                     target: string,
+                    targetLabel: string,
                     host: string,
                     argv: stringArray,
                     commandLabel: string,
@@ -1125,33 +1127,30 @@ export default {
                             }
                             await assertShellPermission(ctx, context, exec, { target: selected, background, sync: syncMode, excludes });
                             if (background) {
-                                const client = await connectAttached(attached.target, { agentPath: agentPath() });
-                                try {
-                                    await attachWorkspace(client, attached.target, { register: false });
-                                    const record = await startAttachedJob({
-                                        client,
-                                        workspaceId: attached.target.workspaceId,
-                                        workspace: config.name,
-                                        directory: config.dir,
-                                        host: attached.host.alias,
-                                        sessionID: sessionIDOf(context),
-                                        argv: exec.argv,
-                                        ...(exec.cwd === undefined ? {} : { cwd: exec.cwd }),
-                                        env: exec.env,
-                                        ...(exec.timeoutMs === undefined ? {} : { timeoutMs: exec.timeoutMs }),
-                                    });
-                                    return jsonResult(runOutput(config, attached.host, exec.argv, true, record.state, null, null, record.jobId, false, 'workspace'), {
-                                        host: attached.host.alias,
-                                        target: 'workspace',
-                                        jobId: record.jobId,
-                                        background: true,
-                                        attached: true,
-                                    });
+                                const record = await registry.start({
+                                    config,
+                                    host: attached.host,
+                                    target: 'attached',
+                                    attachment: attached.target.attachment,
+                                    attachedRoot: attached.target.root,
+                                    workspaceId: attached.target.workspaceId,
+                                    sessionID: sessionIDOf(context),
+                                    ...connectionOptionsFor(attached.host.transport, agentPath()),
+                                    argv: exec.argv,
+                                    ...(exec.cwd === undefined ? {} : { cwd: exec.cwd }),
+                                    env: exec.env,
+                                    ...(exec.timeoutMs === undefined ? {} : { timeoutMs: exec.timeoutMs }),
+                                });
+                                if (record === null) {
+                                    throw new AgentError('SUPERVISOR_UNAVAILABLE', 'the detached supervisor is unavailable or draining; retry the attached background job when it is running', true);
                                 }
-                                catch (error) {
-                                    client.close();
-                                    throw error;
-                                }
+                                return jsonResult(runOutput(config, attached.host, exec.argv, true, record.state, null, null, record.jobId, true, 'attached'), {
+                                    host: attached.host.alias,
+                                    target: 'attached',
+                                    jobId: record.jobId,
+                                    background: true,
+                                    attached: true,
+                                });
                             }
                             const result = await withAttachedClient(attached.target, (client) => execAttached(client, attached.target, {
                                 argv: exec.argv,
@@ -1160,9 +1159,9 @@ export default {
                                 ...(exec.timeoutMs === undefined ? {} : { timeoutMs: exec.timeoutMs }),
                                 signal: context?.signal,
                             }));
-                            return jsonResult(runOutput(config, attached.host, exec.argv, false, result.state, null, result, result.jobId, false, 'workspace'), {
+                            return jsonResult(runOutput(config, attached.host, exec.argv, false, result.state, null, result, result.jobId, false, 'attached'), {
                                 host: attached.host.alias,
-                                target: 'workspace',
+                                target: 'attached',
                                 state: result.state,
                                 attached: true,
                             });
@@ -1239,6 +1238,7 @@ export default {
                             jobId: string,
                             owner: string,
                             target: string,
+                            targetLabel: string,
                             host: string,
                             commandLabel: string,
                             replicaId: { type: ['number', 'null'] },
@@ -1251,6 +1251,7 @@ export default {
                             jobId: string,
                             owner: string,
                             target: string,
+                            targetLabel: string,
                             host: string,
                             commandLabel: string,
                             replicaId: { type: ['number', 'null'] },
@@ -1262,13 +1263,14 @@ export default {
                 }, ['jobs', 'items']),
                 async execute(_input, context) {
                     const sessionID = sessionIDOf(context);
-                    const jobs = [...(await registry.list(sessionID)), ...attachedJobList(sessionID)]
+                    const jobs = (await registry.list(sessionID))
                         .sort((left, right) => right.startedAt - left.startedAt)
                         .slice(0, 50);
                     const rows = jobs.map((record) => ({
                         jobId: record.jobId,
                         owner: record.sessionID,
                         target: record.target ?? 'workspace',
+                        targetLabel: targetLabelOf(record.target ?? 'workspace'),
                         host: record.host,
                         commandLabel: commandLabelOf(record.argv),
                         replicaId: record.replicaId ?? null,
@@ -2026,7 +2028,7 @@ export default {
                     limit: { type: 'number', minimum: 1, maximum: 64 * 1024 },
                 }, ['jobId']),
                 output: output({
-                    workspace: string, target: string, host: string, jobId: string,
+                    workspace: string, target: string, targetLabel: string, host: string, jobId: string,
                     argv: stringArray, commandLabel: string,
                     replicaId: { type: ['number', 'null'] }, generation: { type: ['number', 'null'] }, manifestDigest: { type: ['string', 'null'] },
                     state: string, stateLabel: string,
@@ -2043,15 +2045,14 @@ export default {
                     if (typeof input.jobId !== 'string')
                         throw new AgentError('INVALID_REQUEST', 'jobId is required');
                     const sessionID = sessionIDOf(context);
-                    const attached = attachedJobStatus(input.jobId, sessionID);
-                    const job = attached ?? await registry.status(input.jobId, sessionID);
+                    const job = await registry.status(input.jobId, sessionID);
                     if (!job)
                         throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
                     if (input.stream !== undefined || input.offset !== undefined || input.limit !== undefined) {
                         if (input.stream !== 'stdout' && input.stream !== 'stderr') {
                             throw new AgentError('INVALID_REQUEST', 'stream must be stdout or stderr');
                         }
-                        if (attached !== null || job.supervised !== true) {
+                        if (job.supervised !== true) {
                             throw new AgentError('INVALID_REQUEST', 'this job has no controller-side log');
                         }
                         const offset = input.offset === undefined ? 0 : Number(input.offset);
@@ -2080,7 +2081,7 @@ export default {
                     limit: { type: 'number', minimum: 1, maximum: 64 * 1024 },
                 }, ['jobId']),
                 output: output({
-                    workspace: string, target: string, host: string, jobId: string,
+                    workspace: string, target: string, targetLabel: string, host: string, jobId: string,
                     argv: stringArray, commandLabel: string,
                     replicaId: { type: ['number', 'null'] }, generation: { type: ['number', 'null'] }, manifestDigest: { type: ['string', 'null'] },
                     state: string, stateLabel: string,
@@ -2095,7 +2096,7 @@ export default {
                     if (typeof input.jobId !== 'string')
                         throw new AgentError('INVALID_REQUEST', 'jobId is required');
                     const sessionID = sessionIDOf(context);
-                    const job = attachedJobStatus(input.jobId, sessionID) ?? await registry.status(input.jobId, sessionID);
+                    const job = await registry.status(input.jobId, sessionID);
                     if (!job)
                         throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
                     await assertPermission(ctx, context, 'tug.job.cancel', [`${job.workspace}@${job.host}:${input.jobId}`], {
@@ -2103,9 +2104,7 @@ export default {
                         host: job.host,
                         jobId: input.jobId,
                     });
-                    const cancelled = await (attachedJobStatus(input.jobId, sessionID) !== null
-                        ? cancelAttachedJob(input.jobId, sessionID)
-                        : registry.cancel(input.jobId, sessionID));
+                    const cancelled = await registry.cancel(input.jobId, sessionID);
                     if (!cancelled)
                         throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
                     return jsonResult(storedJobOutput(cancelled));
@@ -2249,10 +2248,33 @@ export default {
                 },
             });
         });
-        const restoreAttached = await installAttachedTools(ctx, { assertPermission, agentPath: agentPath() });
+        const startAttachedBackground = async (background) => {
+            const record = await registry.start({
+                config: background.session.config,
+                host: background.session.host,
+                target: 'attached',
+                attachment: background.session.target.attachment,
+                attachedRoot: background.session.target.root,
+                workspaceId: background.session.target.workspaceId,
+                sessionID: sessionIDOf(background.context),
+                ...connectionOptionsFor(background.session.host.transport, agentPath()),
+                argv: [...background.argv],
+                ...(background.cwd === undefined ? {} : { cwd: background.cwd }),
+                env: { ...background.env },
+                ...(background.timeoutMs === undefined ? {} : { timeoutMs: background.timeoutMs }),
+            });
+            if (record === null) {
+                throw new AgentError('SUPERVISOR_UNAVAILABLE', 'the detached supervisor is unavailable or draining; retry the attached background job when it is running', true);
+            }
+            return record;
+        };
+        const restoreAttached = await installAttachedTools(ctx, {
+            assertPermission,
+            agentPath: agentPath(),
+            startBackground: startAttachedBackground,
+        });
         return async () => {
             await restoreAttached();
-            cleanupAttachedJobs();
             await registry.cleanup();
         };
     },
