@@ -113,7 +113,7 @@ jobs:
         run: nix flake check --max-jobs 1 --print-build-logs
 
   # Portability is a product requirement: the controller, the plugin bundle and the agent build
-  # must pass on macOS. The agent test suite is informational until it is green there.
+  # and test suite must pass on macOS.
   macos:
     runs-on: macos-15
     steps:
@@ -124,8 +124,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the agent
         run: cargo build --locked --manifest-path agent/Cargo.toml
-      - name: Agent tests (informational)
-        continue-on-error: true
+      - name: Agent tests
         run: cargo test --locked --manifest-path agent/Cargo.toml
       - uses: oven-sh/setup-bun@v2
         with:

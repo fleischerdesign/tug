@@ -282,9 +282,8 @@ no coherence guarantee with an edit.
 - The agent is a Rust binary; the release publishes Linux x86_64/aarch64 builds. On macOS, build it
   from source with `cargo install --path agent` (or `cargo install --git
   https://github.com/fleischerdesign/tug tug-agent`).
-- Linux is covered by the flake gate. CI also builds the agent on `macos-15` and runs the
-  controller suite there; the macOS agent test suite is informational until it is green. Release
-  binaries are published for Linux. Windows is unsupported.
+- Linux is covered by the flake gate. CI also builds the agent and runs the agent and controller
+  suites on `macos-15`. Release binaries are published for Linux. Windows is unsupported.
 - SSH key authentication, host keys verified (`StrictHostKeyChecking=yes`). For iroh, both sides
   pin endpoint IDs; TLS 1.3 with a deny-by-default allowlist and no shared secret.
 
