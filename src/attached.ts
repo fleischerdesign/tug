@@ -4,7 +4,15 @@ import crypto from 'node:crypto';
 import type { AgentClient } from './protocol/client.js';
 import { AgentError } from './protocol/errors.js';
 import { connectHost, type ConnectOptions } from './protocol/operations.js';
-import type { HostConfig } from './config.js';
+import type { HostConfig, WorkspaceConfig } from './config.js';
+
+/** Which status path a project takes: attached or the managed/scratch status. */
+export function statusKind(config: Pick<WorkspaceConfig, 'attached'>, scratch: boolean): 'attached' | 'managed' {
+  return config.attached !== undefined && !scratch ? 'attached' : 'managed';
+}
+
+/** The agent's digest for an empty manifest; a probe that cannot reach `workspace.status` reports it. */
+export const EMPTY_MANIFEST_DIGEST = 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 /** The deterministic agent workspace id for one host attachment. */
 export function attachedWorkspaceId(host: string, attachment: string): string {
@@ -165,6 +173,8 @@ export interface AttachedStatus {
   readonly root: string;
   readonly kind: 'attached';
   readonly state: string;
+  readonly generation?: number;
+  readonly manifestDigest?: string;
   readonly identity?: string;
   readonly rootIdentity?: unknown;
   readonly recovery?: boolean;
@@ -172,6 +182,74 @@ export interface AttachedStatus {
 
 export async function attachedStatus(client: AgentClient, target: AttachedTarget): Promise<AttachedStatus> {
   return (await client.request('workspace.status', { workspaceId: target.workspaceId })) as AttachedStatus;
+}
+
+export interface AttachedProbe {
+  readonly workspaceId: string;
+  readonly root: string;
+  readonly kind: 'attached';
+  readonly state: 'ATTACHED';
+  readonly generation: number;
+  readonly manifestDigest: string;
+  readonly rootIdentity?: unknown;
+  readonly identity?: string;
+  readonly recovery: boolean;
+  readonly space?: { readonly freeBytes: number; readonly totalBytes: number };
+}
+
+/** The identity labels `RootIdentity::compare` reports, plus a missing root. */
+function mismatchIdentity(details: Record<string, unknown>): string {
+  const reason = details.reason;
+  if (reason === 'missing' || reason === 'replaced' || reason === 'unverifiable') return reason;
+  return 'unverifiable';
+}
+
+function mismatchRoot(details: Record<string, unknown>, fallback: string): string {
+  if (typeof details.registered === 'string') return details.registered;
+  if (typeof details.root === 'string') return details.root;
+  return fallback;
+}
+
+/**
+ * Open the attachment and read its identity, the one probe the CLI, the tool and the sidebar share.
+ *
+ * `workspace.attach` refuses a replaced, missing or unverifiable root before registering it, and
+ * `workspace.status` only knows registered workspaces. The catch therefore reports the identity
+ * from the error's data and uses `workspace.status` when the agent still answers it.
+ */
+export async function probeAttached(client: AgentClient, target: AttachedTarget): Promise<AttachedProbe> {
+  let attached: AttachResult | undefined;
+  try {
+    attached = await attachWorkspace(client, target, { register: false });
+  } catch (error) {
+    if (!(error instanceof AgentError) || error.code !== 'ROOT_MISMATCH') throw error;
+    const details = error.details;
+    const identity = mismatchIdentity(details);
+    const status = await attachedStatus(client, target).catch(() => undefined);
+    const rootIdentity = status?.rootIdentity ?? details.expected ?? null;
+    return {
+      workspaceId: target.workspaceId,
+      root: mismatchRoot(details, target.root),
+      kind: 'attached',
+      state: 'ATTACHED',
+      generation: typeof status?.generation === 'number' ? status.generation : 0,
+      manifestDigest: typeof status?.manifestDigest === 'string' ? status.manifestDigest : EMPTY_MANIFEST_DIGEST,
+      ...(rootIdentity === null ? {} : { rootIdentity }),
+      identity: typeof status?.identity === 'string' ? status.identity : identity,
+      recovery: status?.recovery === true,
+    };
+  }
+  const status = await attachedStatus(client, target);
+  return {
+    ...attached,
+    ...status,
+    kind: 'attached',
+    state: 'ATTACHED',
+    generation: typeof status.generation === 'number' ? status.generation : 0,
+    manifestDigest: typeof status.manifestDigest === 'string' ? status.manifestDigest : EMPTY_MANIFEST_DIGEST,
+    recovery: status.recovery === true,
+    ...(attached.space === undefined ? {} : { space: attached.space }),
+  };
 }
 
 export async function attachRemove(client: AgentClient, target: AttachedTarget): Promise<unknown> {

@@ -6,6 +6,7 @@ import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { scanCacheOptionsFor, statusKind } from '../../dist/cli.js';
 import { defaultWorkspaceName } from '../../dist/config.js';
+import { attachedState } from '../../dist/status.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
 
@@ -344,7 +345,7 @@ describe('CLI attached status through a local transport', { skip: !fs.existsSync
     for (const dir of [home, configDir, stateDir, project, remoteRoot]) fs.mkdirSync(dir);
     fs.writeFileSync(path.join(configDir, 'hosts.json'), JSON.stringify({
       version: 1,
-      hosts: { local: { ssh: 'u@local', port: 22 } },
+      hosts: { local: { ssh: 'u@local', port: 22, allow: ['attach'] } },
     }));
     const wrapper = path.join(root, 'ssh-local');
     fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
@@ -392,6 +393,31 @@ describe('CLI attached status through a local transport', { skip: !fs.existsSync
     const human = run(['status', '--host', 'local', '--processes', '--config-dir', configDir]);
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, /processes: unavailable \(attached projects have no replica pool\)/);
+
+    // A replaced root keeps reporting the attachment with an identity label instead of crashing.
+    fs.rmSync(remoteRoot, { recursive: true, force: true });
+    fs.mkdirSync(remoteRoot);
+    const replaced = run(['status', '--host', 'local', '--json', '--config-dir', configDir]);
+    assert.equal(replaced.status, 0, replaced.stderr);
+    const replacedValue = JSON.parse(replaced.stdout);
+    assert.notEqual(replacedValue.identity, 'same');
+    assert.ok(['replaced', 'unverifiable'].includes(replacedValue.identity), replacedValue.identity);
+    assert.equal(replacedValue.state, 'ATTACHED');
+    assert.equal('space' in replacedValue, false, 'a failed attach has no space');
+    const replacedHuman = run(['status', '--host', 'local', '--config-dir', configDir]);
+    assert.equal(replacedHuman.status, 0, replacedHuman.stderr);
+    assert.match(replacedHuman.stdout, new RegExp(`status: ${attachedState(replacedValue.identity).label}`));
+
+    // A missing root reports the identity error with its own next step.
+    fs.rmSync(remoteRoot, { recursive: true, force: true });
+    const missing = run(['status', '--host', 'local', '--json', '--config-dir', configDir]);
+    assert.equal(missing.status, 0, missing.stderr);
+    const missingValue = JSON.parse(missing.stdout);
+    assert.equal(missingValue.identity, 'missing');
+    assert.equal(missingValue.root, remoteRoot);
+    const missingHuman = run(['status', '--host', 'local', '--config-dir', configDir]);
+    assert.equal(missingHuman.status, 0, missingHuman.stderr);
+    assert.match(missingHuman.stdout, /status: Root missing/);
   });
 });
 

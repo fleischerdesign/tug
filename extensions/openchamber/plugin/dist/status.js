@@ -76,4 +76,24 @@ export function replicaState(input) {
         tooltip: 'Workspace replica is ready. Local changes may still need a sync.',
     };
 }
+/**
+ * The label, tone and next step for the identity an attached probe reports. A `renumbered` root
+ * (same inode and birth time after a reboot) and an `unverifiable` one (not enough evidence) stay
+ * attached with a warning; a replaced or missing root is an error.
+ */
+export function attachedState(identity) {
+    switch (identity) {
+        case undefined:
+        case 'same':
+            return { label: 'Attached', tone: 'success', nextStep: 'No action needed.' };
+        case 'replaced':
+            return { label: 'Root replaced', tone: 'error', nextStep: 'tug attach accept with the digest' };
+        case 'missing':
+            return { label: 'Root missing', tone: 'error', nextStep: 'check the root on the host' };
+        case 'renumbered':
+        case 'unverifiable':
+        default:
+            return { label: 'Attached', tone: 'warning', nextStep: 'tug attach accept if intended' };
+    }
+}
 //# sourceMappingURL=status.js.map

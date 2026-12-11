@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { guestStatusViewSchema } from '@openchamber/sdk/schemas';
 import { statusView } from '../../dist/status-view.js';
+import { attachedState } from '../../dist/status.js';
 
 /** The one contract check: OpenChamber parses the section with this schema and drops it on failure. */
 function assertContract(view) {
@@ -109,4 +110,27 @@ test('a policy with no allowed host and a view without a directory stay valid', 
   assert.deepEqual(policy.rows.map((row) => row.id), ['host-policy']);
   const noDirectory = assertContract(statusView({ kind: 'no-directory' }));
   assert.deepEqual(noDirectory.rows.map((row) => row.id), ['project']);
+});
+
+test('an attached probe row passes the SDK schema for every identity', () => {
+  for (const [identity, label] of [
+    ['same', 'Attached'],
+    ['renumbered', 'Attached'],
+    ['unverifiable', 'Attached'],
+    ['replaced', 'Root replaced'],
+    ['missing', 'Root missing'],
+  ]) {
+    const state = attachedState(identity);
+    const view = assertContract(statusView({
+      kind: 'hosts',
+      fallbackLabel: null,
+      probes: [{ alias: 'worker', ok: true, state: { ...state, tooltip: state.nextStep }, pool: '' }],
+      hidden: 0,
+    }));
+    assert.equal(view.rows.length, 1);
+    assert.equal(view.rows[0].kind, 'line');
+    assert.equal(view.rows[0].id, 'host-worker');
+    assert.equal(view.rows[0].value, label);
+    assert.equal(view.rows[0].dot, state.tone);
+  }
 });

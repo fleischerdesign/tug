@@ -20,7 +20,7 @@ import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
 import type { RunSyncMode } from '../run.js';
 import { MODEL_TEXT_MAX_CHARS } from '../remote-text.js';
 import { scratchConfig } from '../scratch.js';
-import { poolSummary, replicaState } from '../status.js';
+import { attachedState, poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../protocol/errors.js';
 import { PhaseTimings } from '../timing.js';
 import type { RunTimings } from '../timing.js';
@@ -60,7 +60,7 @@ import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
 import { installAttachedTools } from './attached-tools.js';
 import { attachedJobList, attachedJobStatus, cancelAttachedJob, cleanupAttachedJobs, startAttachedJob } from './attached-jobs.js';
-import { attachWorkspace, attachedTarget, connectAttached, execAttached, readAttached, writeAttached } from '../attached.js';
+import { attachWorkspace, attachedTarget, connectAttached, execAttached, probeAttached, readAttached, writeAttached } from '../attached.js';
 import type { PermissionInput, PluginContext, SessionInfo, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
 
 const string = { type: 'string' } as const;
@@ -364,6 +364,8 @@ type ConnectHost = typeof connectHost;
 export interface PluginSetupOptions {
   /** Test seam: replace the agent connection factory. The OpenCode runtime passes no options. */
   readonly connect?: ConnectHost;
+  /** Test seam: replace the attached connection factory. The OpenCode runtime passes no options. */
+  readonly connectAttached?: typeof connectAttached;
 }
 
 async function withClientBase<T>(
@@ -595,6 +597,7 @@ export default {
     migrateControllerState();
     const scanOptions = scanCacheOptionsFor();
     const connect = options.connect ?? connectHost;
+    const connectAttachment = options.connectAttached ?? connectAttached;
     const withClient = <T>(
       host: HostConfig,
       context: ToolContext | undefined,
@@ -783,6 +786,23 @@ export default {
             entries: { type: 'number' },
           }, ['replicaId', 'root', 'state', 'generation', 'manifestDigest', 'lastUsedAt', 'entries']) },
           store: { type: ['object', 'null'], additionalProperties: { type: 'number' } },
+          kind: { type: 'string', enum: ['managed', 'scratch', 'attached'] },
+          root: string,
+          rootIdentity: {
+            type: ['object', 'null'],
+            properties: {
+              dev: { type: 'number' },
+              ino: { type: 'number' },
+              birthNs: { type: ['number', 'null'] },
+            },
+            required: ['dev', 'ino'],
+          },
+          identity: { type: ['string', 'null'], enum: ['same', 'renumbered', 'unverifiable', 'replaced', 'missing', null] },
+          space: {
+            type: ['object', 'null'],
+            properties: { freeBytes: { type: 'number' }, totalBytes: { type: 'number' } },
+            required: ['freeBytes', 'totalBytes'],
+          },
           processes: {
             type: ['object', 'null'],
             properties: {
@@ -801,10 +821,58 @@ export default {
         async execute(input, context) {
           const selected = targetOf(input) ?? 'workspace';
           const config = await workspaceOfTarget(ctx, context, targetOf(input));
-          const host = hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace');
+          const attachment = config.attached !== undefined && selected !== 'scratch' ? attachedOf(config) : null;
+          const host = attachment !== null
+            ? attachment.host
+            : hostOf(config, input, selected === 'scratch' ? 'scratch' : 'workspace');
           const wantProcesses = input.processes === true;
           if (input.processes !== undefined && typeof input.processes !== 'boolean') {
             throw new AgentError('INVALID_REQUEST', 'processes must be a boolean');
+          }
+          if (attachment !== null) {
+            if (typeof input.host === 'string' && input.host !== config.attached!.host) {
+              throw new AgentError(
+                'INVALID_REQUEST',
+                `the attachment ${config.attached!.attachment} belongs to host ${config.attached!.host}; tug_status reports that host`,
+              );
+            }
+            const attached = attachment.target;
+            const client = await connectAttachment(
+              attached,
+              { agentPath: agentPath() },
+            );
+            let probe: Awaited<ReturnType<typeof probeAttached>>;
+            try {
+              probe = await probeAttached(client, attached);
+            } finally {
+              client.close();
+            }
+            const state = attachedState(probe.identity);
+            return jsonResult({
+              workspace: workspaceLabel(config),
+              workspaceId: probe.workspaceId,
+              workspaceSource: config.source ?? 'file',
+              target: 'workspace',
+              host: host.alias,
+              generation: probe.generation,
+              manifestDigest: probe.manifestDigest,
+              recovery: probe.recovery === true,
+              statusLabel: state.label,
+              nextStep: state.nextStep,
+              poolSupported: false,
+              maxReplicas: null,
+              idleMs: null,
+              replicas: [],
+              store: null,
+              processes: wantProcesses
+                ? unavailableProcessReport('attached projects have no replica pool')
+                : null,
+              kind: 'attached',
+              root: probe.root,
+              rootIdentity: probe.rootIdentity ?? null,
+              identity: probe.identity ?? null,
+              ...(probe.space === undefined ? {} : { space: probe.space }),
+            });
           }
           if (wantProcesses) {
             await assertPermission(ctx, context, 'tug.processes', [`${host.alias}@${endpointIdentity(host.transport)}:${host.root}:processes`], {
@@ -872,6 +940,7 @@ export default {
             replicas: summary.replicas,
             store: summary.store,
             processes,
+            kind: selected === 'scratch' ? 'scratch' : 'managed',
           });
         },
       });
