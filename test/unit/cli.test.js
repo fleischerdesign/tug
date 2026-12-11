@@ -552,7 +552,11 @@ describe('CLI exec through a local transport', { skip: !fs.existsSync(agentBinar
   });
 });
 
-describe('CLI status processes through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+describe('CLI status processes through a local transport', {
+  skip: !fs.existsSync(agentBinary)
+    ? `agent binary not built at ${agentBinary}`
+    : process.platform !== 'linux' ? 'the /proc process scan is Linux-only' : false,
+}, () => {
   test('reports a process in a free replica as unclaimed', { timeout: 90_000 }, async () => {
     const root = fs.mkdtempSync(path.join(tmp, 'processes-cli-'));
     const home = path.join(root, 'home');
