@@ -175,6 +175,8 @@ export class AgentClient {
                 clearIdle();
                 idleTimer = setTimeout(() => {
                     idleTimer = undefined;
+                    if (timer !== undefined)
+                        clearTimeout(timer);
                     this.streams.delete(streamId);
                     signal?.removeEventListener('abort', onAbort);
                     reject(new AgentError('TRANSFER_STALLED', `stream ${streamId} received no data for ${idle}ms`, true));
