@@ -260,7 +260,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | PROJ-09 | A name-scoped source is refused on the tool path; the CLI `--force` path may copy it | `test/unit/config.test.js`, `test/unit/cli.test.js` |
 | PROJ-10 | An unknown `from` source is an error | `test/unit/config.test.js` |
 | PROJ-11 | An existing project is returned byte-identically and asks for no permission | `test/unit/config.test.js`, `test/unit/plugin.test.js` |
-| PROJ-12 | A legacy `tug.json`/`fleet.json` is refused with `config-legacy`, and an OpenChamber internal chat directory is refused | `test/unit/config.test.js`, `test/unit/env.test.js` |
+| PROJ-12 | A legacy `tug.json`/`fleet.json` is refused with `config-legacy`, and an OpenChamber internal chat directory is refused | `test/unit/config.test.js` |
 | PROJ-13 | Invalid excludes and a denied `tug.init` leave no file; `hosts.json` is byte-identical; mode is 0600 | `test/unit/config.test.js`, `test/unit/plugin.test.js` |
 | PROJ-14 | Parallel creates have one winner; a worktree shares the project file with another workspace id; an origin rename recovers from the previous URL | `test/unit/config.test.js` |
 
