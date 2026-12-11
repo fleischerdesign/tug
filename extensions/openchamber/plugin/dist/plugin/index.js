@@ -19,12 +19,14 @@ import { scratchConfig } from '../scratch.js';
 import { attachedState, poolSummary, replicaState } from '../status.js';
 import { AgentError } from '../protocol/errors.js';
 import { PhaseTimings } from '../timing.js';
-import { transferSourceIdentity, transferTargetIdentity, compileMatcherDigest, connectHost, downloadFile, getRemoteBytes, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, putRemoteBytes, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
+import { transferSourceIdentity, transferTargetIdentity, compileMatcherDigest, connectHost, downloadFile, DOWNLOAD_IDLE_TIMEOUT_MS, DOWNLOAD_TOTAL_TIMEOUT_MS, getRemoteBytes, openWorkspaceReadOnly, execCommand, recoverWorkspace, poolStatus, putRemoteBytes, status, storeGc, syncWorkspace, uploadFile, } from '../protocol/operations.js';
 import { endpointFields, endpointIdentity, connectionOptionsFor } from '../protocol/transport.js';
 import { countTextLines, decodeText, encodeText, applyEdit, assertEditableText, editSnippet, EDIT_PREVIEW_CHARS, lineWindow, PERMISSION_PREVIEW_CHARS, REMOTE_READ_DEFAULT_LINES, REMOTE_TEXT_MAX_FILE_BYTES, } from '../remote-text.js';
 import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
 import { installAttachedTools } from './attached-tools.js';
+import { ROUTING_OK } from './native-contract.js';
+import { writeRoutingStatus } from './routing-status.js';
 import { attachWorkspace, attachedTarget, connectAttached, execAttached, probeAttached, readAttached, writeAttached } from '../attached.js';
 import { renderOutput } from '../protocol/output.js';
 const string = { type: 'string' };
@@ -66,12 +68,13 @@ async function receiveAttachedFile(client, target, relative, destination, overwr
         const reply = (await client.request('transfer.get', {
             workspaceId: target.workspaceId,
             path: pathValue,
-        }, 30 * 60_000));
+        }, DOWNLOAD_TOTAL_TIMEOUT_MS));
         const temporary = path.join(path.dirname(destination), `.tug-download-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
         try {
             await client.collectToFile(reply.streamId, temporary, {
                 initialCredit: 8 * 1024 * 1024,
-                timeoutMs: 30 * 60_000,
+                timeoutMs: DOWNLOAD_TOTAL_TIMEOUT_MS,
+                idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
                 ...(signal === undefined ? {} : { signal }),
             });
             const hasher = createHash('sha256');
@@ -590,6 +593,8 @@ export default {
                 }),
             };
         };
+        /** Filled by installAttachedTools after every native override is registered. */
+        let attachedRouting = ROUTING_OK;
         await ctx.tool.transform((tools) => {
             tools.add({
                 name: 'tug_status',
@@ -624,6 +629,14 @@ export default {
                         }, ['replicaId', 'root', 'state', 'generation', 'manifestDigest', 'lastUsedAt', 'entries']) },
                     store: { type: ['object', 'null'], additionalProperties: { type: 'number' } },
                     kind: { type: 'string', enum: ['managed', 'scratch', 'attached'] },
+                    routing: {
+                        type: 'object',
+                        properties: {
+                            state: { type: 'string', enum: ['ok', 'degraded'] },
+                            missing: stringArray,
+                        },
+                        required: ['state', 'missing'],
+                    },
                     root: string,
                     rootIdentity: {
                         type: ['object', 'null'],
@@ -654,7 +667,7 @@ export default {
                         },
                         required: ['available', 'reason', 'scanned', 'truncated', 'unclaimed', 'claimed', 'stale', 'unknown'],
                     },
-                }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'processes']),
+                }, ['workspace', 'target', 'host', 'generation', 'manifestDigest', 'recovery', 'statusLabel', 'nextStep', 'poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'processes', 'routing']),
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
                     const config = await workspaceOfTarget(ctx, context, targetOf(input));
@@ -703,6 +716,7 @@ export default {
                             root: probe.root,
                             rootIdentity: probe.rootIdentity ?? null,
                             identity: probe.identity ?? null,
+                            routing: attachedRouting,
                             ...(probe.space === undefined ? {} : { space: probe.space }),
                         });
                     }
@@ -776,6 +790,7 @@ export default {
                         replicas: summary.replicas,
                         store: summary.store,
                         processes,
+                        routing: attachedRouting,
                         kind: selected === 'scratch' ? 'scratch' : 'managed',
                     });
                 },
@@ -2272,6 +2287,10 @@ export default {
             assertPermission,
             agentPath: agentPath(),
             startBackground: startAttachedBackground,
+            onRouting: (routing) => {
+                attachedRouting = routing;
+                writeRoutingStatus(routing);
+            },
         });
         return async () => {
             await restoreAttached();

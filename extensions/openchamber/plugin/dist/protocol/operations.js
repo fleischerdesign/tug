@@ -15,6 +15,10 @@ const CHANGE_PAGE = 50;
 const MAX_ENTRY_BYTES = 700 * 1024;
 /** Admin calls measure and delete trees synchronously; keep their request timeout above the default. */
 const ADMIN_REQUEST_TIMEOUT_MS = 1_800_000;
+/** A download may idle this long between DATA chunks. */
+export const DOWNLOAD_IDLE_TIMEOUT_MS = 120_000;
+/** A download has this absolute total budget. */
+export const DOWNLOAD_TOTAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
 /** Protocol 1.3: one connection, one managed-sync contract, no probe or fallback. */
 const REQUIRED_CAPABILITIES = [
@@ -1550,7 +1554,8 @@ export async function downloadFile(client, options) {
     try {
         await client.collectToFile(opened.streamId, temporary, {
             initialCredit: 8 * 1024 * 1024,
-            timeoutMs: 1_800_000,
+            timeoutMs: DOWNLOAD_TOTAL_TIMEOUT_MS,
+            idleTimeoutMs: DOWNLOAD_IDLE_TIMEOUT_MS,
             ...(options.signal === undefined ? {} : { signal: options.signal }),
         });
         throwIfAborted(options.signal);

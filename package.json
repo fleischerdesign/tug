@@ -1,6 +1,6 @@
 {
   "name": "@fleischerdesign/tug",
-  "version": "0.18.3",
+  "version": "0.19.0",
   "description": "Replicate a workspace to a remote machine and run one command there \u2014 for OpenCode and OpenChamber agents.",
   "license": "MIT",
   "type": "module",
@@ -37,7 +37,8 @@
     "test": "npm run build && npm run check:ledger && node --test \"test/**/*.test.js\"",
     "check:extension": "bun node_modules/@openchamber/sdk/scripts/check-guest.ts extensions/openchamber",
     "prepare": "npm run build",
-    "check:ledger": "node scripts/check-ledger.mjs"
+    "check:ledger": "node scripts/check-ledger.mjs",
+    "check:contract": "node scripts/check-contract.mjs"
   },
   "repository": {
     "type": "git",

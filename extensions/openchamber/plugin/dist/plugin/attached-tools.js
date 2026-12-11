@@ -9,6 +9,7 @@ import { configPaths, loadSessionConfig } from '../config.js';
 import { attachedTarget, attachWorkspace, connectAttached, execAttached, startAttachedExec, readAttached, writeAttached, } from '../attached.js';
 import { applyEdit, decodeText, encodeText } from '../remote-text.js';
 import { renderOutput } from '../protocol/output.js';
+import { NATIVE_TOOL_CONTRACT, nativeContractProblems } from './native-contract.js';
 import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, rewriteGlobPattern, routePatch, routePath } from './route.js';
 const FILE_CONTENT_LIMIT = 64 * 1024;
 const SEARCH_CAP = 100;
@@ -409,6 +410,7 @@ export async function installAttachedTools(ctx, runtime) {
     const clients = new Map();
     const instructions = new Set();
     const knownDigests = new Map();
+    const missing = new Set();
     const digestKey = (session, relative, context) => `${context?.sessionID ?? ''}\0${session.target.workspaceId}\0${relative}`;
     const clientFor = async (session, context) => {
         const key = `${session.host.alias}\0${session.target.attachment}\0${context?.sessionID ?? ''}`;
@@ -462,8 +464,12 @@ export async function installAttachedTools(ctx, runtime) {
     const install = async (name, wrapper) => {
         await ctx.tool.transform((tools) => {
             const native = tools.get?.(name);
-            if (!native || typeof native.execute !== 'function' || typeof tools.update !== 'function')
+            if (!native || typeof native.execute !== 'function' || typeof tools.update !== 'function') {
+                missing.add(name);
                 return;
+            }
+            for (const problem of nativeContractProblems(name, native.input, true))
+                missing.add(problem);
             tools.update(name, (tool) => {
                 const original = tool.execute.bind(tool);
                 tool.execute = async (input, context) => wrapper({ ...native, execute: (value, inner) => original(value, inner) }, input, context);
@@ -518,7 +524,7 @@ export async function installAttachedTools(ctx, runtime) {
                     const names = search.records.slice(0, LIST_CAP);
                     const entries = nativeDirectoryEntries(names, route.relative);
                     const truncated = search.truncated || search.records.length > names.length;
-                    return tagged(withNativeOutput(native, { content: names.join('\n'), metadata: { truncated, ...(search.reason === undefined ? {} : { reason: search.reason }) } }, { type: 'directory', entries }), session, 'attached');
+                    return tagged(withNativeOutput(native, { content: names.join('\n'), metadata: { truncated, ...(search.reason === undefined ? {} : { reason: search.reason }) } }, { type: 'directory', entries, ...(truncated ? { next: names.length + 1 } : {}) }), session, 'attached');
                 }
                 throw error;
             }
@@ -776,7 +782,7 @@ export async function installAttachedTools(ctx, runtime) {
                     jobId: result.jobId,
                 });
             }
-            return tagged({ content: body, output: { output: body, exitCode: result.exitCode, wallTimeSeconds: 0 }, metadata: { exitCode: result.exitCode, jobId: result.jobId } }, session, 'attached');
+            return tagged(withNativeOutput(native, { content: body, metadata: { exitCode: result.exitCode, jobId: result.jobId } }, { output: body, exitCode: result.exitCode, wallTimeSeconds: 0 }), session, 'attached');
         }),
         install('patch', async (native, input, context) => {
             const session = await attachedSession(ctx, context);
@@ -807,6 +813,10 @@ export async function installAttachedTools(ctx, runtime) {
             throw new AgentError('ROUTE_UNSUPPORTED', 'attached patches are not supported');
         }),
     ]);
+    const routing = missing.size === 0
+        ? { state: 'ok', missing: [] }
+        : { state: 'degraded', missing: [...missing].sort() };
+    runtime.onRouting?.(routing);
     return closeAll;
 }
 //# sourceMappingURL=attached-tools.js.map
