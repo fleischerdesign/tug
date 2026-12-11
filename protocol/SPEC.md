@@ -1242,7 +1242,7 @@ pay twice.
 ## 8. Execution
 
 `exec.start {workspaceId, claimId, expectedManifestDigest?, expectedGeneration?, argv,
-cwd?, env?, timeoutMs?, output?}` → `{jobId, state, stdoutStream, stderrStream, replicaId,
+cwd?, env?, timeoutMs?}` → `{jobId, state, stdoutStream, stderrStream, replicaId,
 repaired, sweepSkipped?}`.
 
 - `repaired` is the number of distinct drifted managed paths restored by the verify/establish pass
@@ -1276,21 +1276,23 @@ repaired, sweepSkipped?}`.
 - One claim cannot run two jobs concurrently (`WORKSPACE_BUSY`); another replica runs in parallel.
 - `env` replaces the base environment except `HOME`, `PATH`, `LANG=C.UTF-8`, `TZ=UTC`. `PATH` is the
   agent process PATH (node-local); declared entries may override any of them.
-- The agent starts the process in a new session (`setsid`) and, on Linux, inside a cgroup when the
-  cgroup v2 delegation is available; otherwise process-group cleanup is the documented fallback.
+- The agent starts the process in a new session (`setsid`) and terminates its process group on
+  timeout, cancellation and claimed-job leader exit. It does not create a cgroup and has no
+  per-job CPU or memory limit; process-group cleanup is the whole guarantee.
 - A job started under a claim (a managed replica) is owned until it ends: after its leader exits,
   the agent sends `SIGTERM` to the job's process group, waits up to 2 s for the group to disappear
   and sends `SIGKILL` if it is still there. This happens before the terminal state becomes readable through
   `exec.status` and therefore before the controller can release the claim, so a terminal claimed
   job has no process left in its group and any stdout pipe an orphan held is closed. A claim-less
   scratch job keeps the previous behaviour and does not kill on leader exit. A process that calls
-  `setsid` again leaves the job's group and is not reached; cgroups close that gap when available.
+  `setsid` again leaves the job's group and is not reached; this is the documented limitation of
+  process-group cleanup, not a gap a cgroup closes in this protocol.
 - stdout and stderr become streams. Each stream obeys credits:
 
   `stream.credit {streamId, bytes}` increases the allowance. The agent sends data only within the
   allowance, buffering up to `maxSpoolBytes` (default 8 MiB per stream) on disk. When the spool is
-  full and no credit arrives, the job **blocks** (default) or truncates with a durable marker if
-  `output: "truncate"`.
+  full and no credit arrives, the job **blocks** until the reader grants credit; there is no
+  truncation mode in protocol 1.3.
 - End of stream is a CONTROL `stream.end {streamId, seq, bytes}` followed by DATA with the final
   sequence number.
 - `exec.status {jobId}` → `{state, exitCode?, signal?, startedAt, endedAt?, unknown?:true}`.
@@ -1400,7 +1402,7 @@ without folding. All of these are non-retryable.
 | classify entries | 10 000 | `INVALID_REQUEST` |
 | classify path bytes | 4096 | `INVALID_REQUEST` |
 | streams per session | 32 | reject |
-| spool per stream | 8 MiB | block or truncate per job policy |
+| spool per stream | 8 MiB | block until the reader grants credit |
 | lease/claim TTL | 300 000 ms | advisory; the claim lives with its connection |
 | replicas per workspace | 4 default, 16 cap | `maxReplicas`, oldest idle derived replicas evicted |
 | derived replica idle age | 168 h | eviction policy in `pool.json` |

@@ -236,20 +236,3 @@ export function routePatch(patch: string, input: Omit<RouteInput, 'path'>): Rout
 }
 
 
-export interface RefusedRoute {
-  readonly target: 'refused';
-  readonly code: 'ROUTE_MIXED' | 'ROUTE_PATCH_MIXED' | 'ROUTE_UNSUPPORTED';
-  readonly message: string;
-  readonly path?: string;
-}
-
-/** Extract the file paths from a `*** Begin Patch` update. */
-
-/** All-local patches stay native; anything touching the attached tree is refused. */
-
-
-
-export type PatchRoute =
-  | RouteResult
-  | { readonly target: 'refused'; readonly code: 'ROUTE_PATCH_MIXED' | 'ROUTE_UNSUPPORTED'; readonly message: string; readonly path?: string };
-

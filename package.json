@@ -34,9 +34,10 @@
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.extension.json && node scripts/build-extension.mjs",
     "build:extension": "node scripts/build-extension.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.extension.json",
-    "test": "npm run build && node --test \"test/**/*.test.js\"",
+    "test": "npm run build && npm run check:ledger && node --test \"test/**/*.test.js\"",
     "check:extension": "bun node_modules/@openchamber/sdk/scripts/check-guest.ts extensions/openchamber",
-    "prepare": "npm run build"
+    "prepare": "npm run build",
+    "check:ledger": "node scripts/check-ledger.mjs"
   },
   "repository": {
     "type": "git",

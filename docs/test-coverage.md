@@ -173,7 +173,7 @@ not compatibility.
 | Drift detection and repair, stat cache | SYNC-20, SYNC-21 | `agent/src/pool.rs`, `agent/src/stat.rs` tests |
 | Monotonic apply mtimes | SYNC-22 | `agent/src/pool.rs` test |
 | Replica-targeted read-only preview | SYNC-23 | `agent/src/session.rs` test |
-| Unmanaged scratch registration and claim-less exec | WS-15 | `agent/src/session.rs` test |
+| Unmanaged scratch registration and claim-less exec | WS-31 | `agent/src/session.rs` test |
 | Claim-covered exec and manifest precondition | EXEC-10 | `agent/src/session.rs` test |
 | `exec.start` reports `repaired` as distinct paths (including a recreated empty directory and a transient engine+verify rewrite) and passes `sweepSkipped` through; later execs repair only | EXEC-12 | `session::tests::exec_start_reports_repair_and_sweep_skips`, `session::tests::exec_start_counts_a_restored_empty_directory`, `session::tests::exec_start_counts_a_restored_transition_once` |
 | Artifact read from a derived replica | XFR-08 | `agent/src/session.rs` test |
@@ -216,13 +216,40 @@ not compatibility.
 | ART-03, CTL-03 | Artifact refusals, SSH argv unit test |
 | FAIL-04, FAIL-05 | Large-workspace gate, traversal attacks (partial: path validation) |
 
-## Current counts
+## Additional references
 
-- `cd agent && nix develop .. -c cargo test`: 295 passed.
-- `NODE_ENV=development npm test`: 545 tests, 542 passed, 3 skipped (the migration suite without a
-  v0.12 binary).
-- The clean-break migration suite runs when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; without it,
-  those three tests skip.
+These rows complete the ID ledger. They are not hand-counted; `npm run check:ledger` validates that
+every edge-case ID appears here and that every referenced test path or Rust test function exists.
+
+| Area | IDs | Test |
+|---|---|---|
+| Client-side sequence gap (server check covered) | PROTO-02 | `agent/src/session.rs` sequence validation; client gap case planned |
+| Handshake fixtures for required capabilities | PROTO-05 | `protocol/fixtures/handshake.json` |
+| Root guard | WS-01 | `agent/src/workspace.rs` |
+| Unmanaged root refusal without adopt | WS-02 | `agent/src/session.rs` test |
+| Stale and held journals do not block derived replicas | WS-05 | `test/integration/failure.test.js`, `agent/src/pool.rs` test |
+| Permission modes are documented and checked by inspection | WS-06 | planned |
+| Excluded directories are never entered during the sweep | SYNC-03 | `agent/src/sync.rs` test |
+| Plan/commit under two controllers | SYNC-09 | planned |
+| Environment isolation | EXEC-05 | planned |
+| Crash leaves `unknown` | EXEC-08 | planned |
+| Artifact refusals | ART-03 | planned |
+| Fixed SSH argv validation | CTL-03 | `test/unit/transport-seam.test.js` |
+| Excluded local paths are a documented policy | CTL-18 | `docs/config.md` |
+| Pre-0.16 scratch root adoption | CTL-54 | `test/unit/operations.test.js`, `test/integration/scratch-root-adoption.test.js` |
+| Reserved `.managed-legacy` workspace id | WS-26 | `agent/src/admin.rs` test, `test/unit/config.test.js` |
+| Background job survives an OpenCode runtime restart | JOB-01 | live gate + `test/unit/supervised.test.js` |
+| Old running record is interrupted, never resumed | JOB-02 | `test/unit/supervisor.test.js` |
+| A new plugin instance can cancel an old job | JOB-03 | `test/unit/supervised.test.js` |
+| Terminal job produces one resuming notification | JOB-04 | `test/unit/supervised.test.js` |
+| Closing the session kills the remote process group | JOB-05 | `test/integration/protocol.test.js` |
+| Runtime-bound fallback without the service | JOB-06 | `test/unit/supervised.test.js` |
+| Spool mode and no environment in job records | JOB-07 | `test/unit/job-store.test.js` |
+| A claim covers sync plus exec and rejects a second job | POOL-09 | `agent/src/session.rs` test, `test/integration/protocol.test.js` |
+| Recover consent names the sync form when no journal exists | INV-25 | `test/unit/operations.test.js`, `test/unit/cli.test.js` |
+| Unresumable journal wins over root consent | INV-26 | `agent/src/pool.rs` tests |
+| Output flood stays bounded | FAIL-03 | planned |
+| Symlink traversal is refused | FAIL-05 | partial: path validation |
 
 ## Rule
 
