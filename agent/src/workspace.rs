@@ -94,6 +94,9 @@ pub struct OwnershipGrant {
 #[serde(rename_all = "camelCase")]
 pub struct AppliedPolicy {
     pub excludes: Vec<String>,
+    /// The include prefixes that produced the current manifest. Empty means no restriction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
     pub matcher_digest: String,
 }
 

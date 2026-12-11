@@ -65,6 +65,13 @@ describe('attached project configuration', () => {
     assert.throws(() => loadConfig(project, { configDir }), /refuses excludes/);
   });
 
+  test('refuses a non-empty only on an attached project and accepts an empty one', () => {
+    const refused = setup({ only: ['/src'] });
+    assert.throws(() => loadConfig(refused.project, { configDir: refused.configDir }), /refuses only/);
+    const empty = setup({ only: [] });
+    assert.deepEqual(loadConfig(empty.project, { configDir: empty.configDir }).only, []);
+  });
+
   test('refuses an unknown attachment', () => {
     const { configDir, project, paths } = setup();
     const value = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));

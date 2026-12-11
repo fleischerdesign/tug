@@ -321,20 +321,21 @@ journal and exclusive claim:
   files only; excluded canonical paths are not copied.
 
 `replica.claim {workspaceId, operationId, owner?, prefer?, desiredManifestDigest?, maxReplicas?,
-idleMs?, verify?, createDerived?, matcherDigest, excludes}` → `{claimId, replicaId, root,
+idleMs?, verify?, createDerived?, matcherDigest, excludes, only?}` → `{claimId, replicaId, root,
 generation, manifestDigest, created, verified, matcherDigest}`. `createDerived` defaults to `true`.
 
-Protocol 1.4 has one claim contract. `matcherDigest` and the raw `excludes` behind it are required;
-the agent compiles them, refuses a different digest as `POLICY_MISMATCH`, and stores the policy with
-the claim. The stored policy is what an `exec.start` sweep uses, because a digest alone cannot
-reconstruct the excluded subtrees. `sync.begin` must repeat the same `matcherDigest` and excludes
-and refuses `preserve` or `deleteManaged` (`INVALID_REQUEST`). There is no `contract` parameter and
-no `callback`/fallback claim. The removed fields `leaseId`, `preserve`, `deleteManaged`,
-`policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST` on `replica.claim`,
-`sync.begin`, `exec.start` and `sync.previewBegin`; only `sync.recover`/`sync.abort` still accept
-`leaseId` as the recovery-lock handle. The typed `policy` object has exactly one key, `excludes`;
-any other key, including an unknown name, is `INVALID_REQUEST` on those four methods, never
-silently ignored.
+Protocol 1.4 has one claim contract. `matcherDigest` and the raw `excludes` and optional `only`
+behind it are required; missing `only` means the empty include set. The agent compiles them,
+refuses a different digest as `POLICY_MISMATCH`, and stores the policy with the claim. The stored
+policy is what an `exec.start` sweep uses, because a digest alone cannot reconstruct the excluded
+subtrees or the include prefixes. `sync.begin` must repeat the same `matcherDigest`, excludes and
+`only`, and refuses `preserve` or `deleteManaged` (`INVALID_REQUEST`). There is no `contract`
+parameter and no `callback`/fallback claim. The removed fields `leaseId`, `preserve`,
+`deleteManaged`, `policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST` on
+`replica.claim`, `sync.begin`, `exec.start` and `sync.previewBegin`; only
+`sync.recover`/`sync.abort` still accept `leaseId` as the recovery-lock handle. The typed `policy`
+object has exactly two keys, `excludes` and optional `only`; any other key, including an unknown
+name, is `INVALID_REQUEST` on those four methods, never silently ignored.
 
 Every claim classifies and sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only
 while no invariant has yet been established under that claim. Once a commit, no-op or exec-start
@@ -698,16 +699,20 @@ desired-only and there is no exact disk entry, the scan emits an `overwrite` wit
 so an adopted replica needs a grant; a foreign `foo` with the source adding `Foo` on a folding
 filesystem is that overwrite, never a silent alias.
 
-Policy per transaction (protocol 1.4, excludes only):
+Policy per transaction (protocol 1.4):
 
 ```json
-{"excludes":["target/","node_modules/"]}
+{"excludes":["target/","node_modules/"],"only":["/src","/docs"]}
 ```
 
 - `excludes` are applied to the incoming manifest before planning, `needed`, changes, residual
   repair and publication. An excluded desired entry is never written; a local file at that path is
   left untouched and is never repaired or captured at a point of use. The sweep never enters an
   excluded directory.
+- `only` is the include set, classified by the same managed predicate as §7.3.1. A path outside
+  every prefix is treated exactly like an excluded path: it is never written, deleted, repaired,
+  entered or captured, and it is not reported as foreign. An empty or missing `only` serializes
+  away and leaves the pre-1.4 policy bytes unchanged.
 - `preserve` and `deleteManaged` were removed with the clean break. A request that carries them, or
   the removed `leaseId`/`contract` on a method that used to take it, is `INVALID_REQUEST`; a
   pre-0.13 state file that still contains them is ignored when it loads.
@@ -720,7 +725,7 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
 ```json
 {"origin":"created|adopted",
  "ownership":{"matcherDigest":"sha256:…","foreignDigest":"sha256:…","grantedAt":1764000000000},
- "policy":{"excludes":["target/"],"matcherDigest":"sha256:…"},
+ "policy":{"excludes":["target/"],"only":["/src","/docs"],"matcherDigest":"sha256:…"},
  "rootIdentity":{"dev":2049,"ino":123456,"birthNs":1764000000000000000}}
 ```
 
@@ -730,8 +735,9 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
 - `ownership` is a durable consent, valid only while its `matcherDigest` matches the current
   compiled matcher and `rootIdentity` compares `Same` or `Renumbered`. It is written in the same
   `state.json` write as the generation. Missing or stale state is `null`.
-- `policy` is the excludes policy that produced the current manifest; it detects an exclusion that
-  was removed and now exposes an existing path to an overwrite.
+- `policy` is the excludes/include policy that produced the current manifest; it detects an
+  exclusion or include prefix that was removed and now exposes an existing path to an overwrite.
+  An empty `only` is omitted from the file, so a pre-1.4 policy state stays byte-identical.
 - State compatibility is data-only: a state file without `origin`, `ownership`, `policy` or
   `rootIdentity` loads as `adopted` with no grant and no policy. The next commit records the root
   identity. No journal migration is performed.
@@ -827,16 +833,33 @@ that should stay. An exact filesystem applies no fold.
 
 #### 7.3.1 Compiled matcher
 
-The agent is the single compiler of exclude patterns. A controller that advertises
-`workspace.policy@2` MUST compile through `policy.compile`, evaluate the returned AST, and send the
-digest with every transaction. The controller's portable evaluator is a direct port of
-`matches_with_ancestors`/`match_segments`/`glob_match`; it never parses patterns and never uses a
-regular expression.
+The agent is the single compiler of exclude patterns and include prefixes. A controller that
+advertises `workspace.policy@2` MUST compile through `policy.compile`, evaluate the returned AST,
+and send the digest with every transaction. The controller's portable evaluator is a direct port of
+`is_managed`/`matches_with_ancestors`/`match_segments`/`glob_match`; it never parses patterns and
+never uses a regular expression. Its scanner predicate is `matches = !is_managed`: a path outside
+the managed set is not entered, not added to the manifest and not deleted.
 
-`policy.compile {excludes: string[]}` → `{ast, matcherDigest}`. It is agent-level: it needs no
-workspace and no handshake beyond the session.
+`policy.compile {excludes: string[], only?: string[]}` → `{ast, matcherDigest}`. `only` is omitted
+or empty for an unrestricted tree. It is agent-level: it needs no workspace and no handshake beyond
+the session.
 
-The AST is a versioned envelope. `MATCHER_VERSION` is 1.
+**Managed classification.** A path is managed when no exclude matches and, with a non-empty
+`only`, the path is one of the prefixes, a descendant of one, or an ancestor of one. The root is
+the ancestor of every prefix, so it is managed. The exclude matcher always wins: a path inside an
+include prefix that also matches an exclude is not managed. An exclude and an include therefore
+need no precedence rule beyond "exclude wins", and a path outside every prefix behaves exactly
+like an excluded path: it is never written, deleted, repaired or entered.
+
+**Include prefix syntax.** Each entry is a byte-exact UTF-8 path prefix that starts with `/`. A
+trailing `/` is stripped. The prefix is literal: `*`, `?`, `[`, `]` and `\` are refused, and so are
+NUL, an empty segment (`//`), `.`, `..`, and `/` alone (the whole tree is expressed by an empty
+`only`, not by `/`). Duplicates are removed and entries are sorted by UTF-8 byte order before the
+AST and digest are formed. At most 4096 prefixes are accepted; each is limited to 64 segments and
+4096 UTF-8 bytes, matching the pattern bounds.
+
+The AST is a versioned envelope. `MATCHER_VERSION` is 1. An empty `only` emits v1 exactly as 0.19
+did; a non-empty `only` emits v2 and appends the field after `patterns`:
 
 ```json
 {"version":1,
@@ -845,35 +868,51 @@ The AST is a versioned envelope. `MATCHER_VERSION` is 1.
     "segments":[{"kind":"glob","glob":"build"},{"kind":"any-depth"}]}]}
 ```
 
+```json
+{"version":2,
+ "patterns":[
+   {"anchored":false,"dirOnly":false,"hasSlash":true,
+    "segments":[{"kind":"glob","glob":"build"},{"kind":"any-depth"}]}],
+ "only":["/docs/public","/services/api"]}
+```
+
+Both parsers accept `{1,2}`. A v1 envelope that carries `only` at all is invalid, and a v2 envelope
+without a non-empty `only` is invalid. An empty `only` MUST stay v1 byte-for-byte, including its
+canonical JSON, digest, journal policy and state policy; this is what keeps an excludes-only
+workspace unchanged.
+
 `matcherDigest` is `sha256:` followed by SHA-256 over the canonical JSON of that envelope, encoded
-by Serde with fields in declaration order: `version`, `patterns`; then `anchored`, `dirOnly`,
-`hasSlash`, `segments`; a segment is `{"kind":"any-depth"}` or
+by Serde with fields in declaration order: `version`, `patterns`, and (v2 only) `only`; then
+`anchored`, `dirOnly`, `hasSlash`, `segments`; a segment is `{"kind":"any-depth"}` or
 `{"kind":"glob","glob":"…"}`. Key order on the JSON-RPC wire is not semantic; only the declared
 order is hashed. The order and the segment form are part of version 1: changing either starts a new
-matcher version.
+matcher version. The digest covers both excludes and `only`, so any policy change retires a grant
+and breaks a plan approval.
 
 Bounds, enforced with `INVALID_REQUEST`: at most 4096 patterns, 64 segments per pattern, and 4096
 UTF-8 bytes per pattern. An empty pattern, a NUL, or a `..` segment is invalid.
 
-`policy.classify {excludes, matcherDigest, entries:[{path,isDir}]}` → `{excluded: boolean[]}`. The
-agent recompiles `excludes`, compares `matcherDigest`, and classifies each path with the same
-evaluator. It is the differential oracle for tests and `doctor`. A valid but different digest is
-`POLICY_MISMATCH`; at most 10 000 entries and 4096 UTF-8 bytes per path, otherwise
-`INVALID_REQUEST`. An empty path classifies as not excluded.
+`policy.classify {excludes, only?, matcherDigest, entries:[{path,isDir}]}` → `{excluded:
+boolean[]}`. The agent recompiles `excludes` and `only`, compares `matcherDigest`, and classifies
+each path with the same managed predicate. It is the differential oracle for tests and `doctor`. A
+valid but different digest is `POLICY_MISMATCH`; at most 10 000 entries and 4096 UTF-8 bytes per
+path, otherwise `INVALID_REQUEST`. An empty path classifies as not excluded.
 
 A transaction whose `sync.begin`/`sync.previewBegin` carries `matcherDigest` has committed to that
-AST. The agent recompiles the raw `policy.excludes` before creating a journal and refuses a
-different digest as `POLICY_MISMATCH`. Entries streamed through `sync.entries` (or
-`sync.previewEntries`) and store-seeded `known` entries are held to the same matcher: an excluded
-entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side matcher path.
+AST. The agent recompiles the raw `policy.excludes` and `policy.only` before creating a journal and
+refuses a different digest as `POLICY_MISMATCH`. Entries streamed through `sync.entries` (or
+`sync.previewEntries`) and store-seeded `known` entries are held to the same managed predicate: an
+entry outside it is `INVALID_REQUEST`, never a silent filter. There is no controller-side matcher
+path.
 
 ### 7.4 Transaction
 
 1. `sync.begin {workspaceId?, claimId, baseGeneration, policy, matcherDigest,
    desiredManifestDigest?, baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. `claimId` is
    required and `leaseId` is `INVALID_REQUEST`; a recovery lock cannot begin a transaction. The
-   agent recompiles `policy.excludes`, requires `matcherDigest` to equal both the compiled digest
-   and the claim's matcher, and refuses a mismatch as `POLICY_MISMATCH` before writing a journal.
+   agent recompiles `policy.excludes` and `policy.only`, requires `matcherDigest` to equal both the
+   compiled digest and the claim's matcher, and refuses a mismatch as `POLICY_MISMATCH` before
+   writing a journal.
    `baseGeneration` must equal the replica's current generation, else `GENERATION_MISMATCH`. The
    journal records schema 3, the root identity, the owning claim and replica, the matcher and the policy; every
    transaction operation refuses another claim. `workspaceId` may be omitted when `claimId`
@@ -882,11 +921,12 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    Modes:
    - `noop`: the desired digest equals the replica manifest, the policy digest equals the last
      applied policy, every referenced store blob exists, the current manifest contains no entry
-     excluded by this policy, the ownership set is empty, and verification is clean. A missing
-     store blob or an excluded entry skips this shortcut so the transaction can upload/repair the
-     store or filter the managed set. The policy digest hashes the compiled excludes matcher
-     identity, never the raw pattern strings. No journal and no transaction are created; `txnId`
-     is absent. The result carries `generation` and `manifestDigest`.
+     outside this policy's managed set, the ownership set is empty, and verification is clean. A
+     missing store blob or an unmanaged entry skips this shortcut so the transaction can
+     upload/repair the store or filter the managed set. The policy digest hashes the compiled
+     matcher identity, which covers excludes and `only`, never the raw pattern or prefix strings.
+     No journal and no transaction are created; `txnId` is absent. The result carries `generation`
+     and `manifestDigest`.
    - `verifyOnly:true` is for a no-source materialization caller. When the desired digest equals
      the replica manifest and the manifest is clean under the policy, it may take `noop` even if
      the store is incomplete: the tree already is the desired content. A legacy state without a
@@ -937,8 +977,10 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    `topPrefixes` has at most 10 entries grouped by the first path segment (a top-level file is its
    own prefix) over the desired manifest, sorted by `bytes` descending then `prefix` byte order;
    the set is fixed and has no parameters. `exposed` counts desired entries whose path the
-   committed `state.policy.excludes` excluded and the transaction policy does not, evaluated with
-   the same compiled matcher; disk presence is irrelevant. It is `null` when the replica has no
+   committed `state.policy` did not manage and the transaction policy does, evaluated with the same
+   compiled predicate; disk presence is irrelevant. Narrowing `only` therefore drops paths from the
+   manifest without exposing them; widening it exposes the existing disk paths and routes them
+   through the same ownership grant as a lifted exclusion. It is `null` when the replica has no
    committed policy. The exposed list itself is kept out of the journal and paged through
    `kind:"exposed"` as `{path,type}` sorted by path bytes; `sync.previewPage` keeps its
    `{items,total,offset}` shape. `metrics` and the exposed list are not in `planDigest`, the plan
@@ -985,7 +1027,8 @@ running job; transactions on other replicas proceed in parallel.
 
 `sync.previewBegin {workspaceId, root, replicaId?, policy, matcherDigest?, adopt?}` →
 `{txnId, generation, state, root, manifestDigest, replicaId}` loads the selected replica's current
-manifest without opening or creating it. `replicaId` defaults to 0. `adopt:true` scans an unmanaged
+manifest without opening or creating it. `policy` is `{excludes, only?}` and is classified with the
+same managed predicate as a transaction. `replicaId` defaults to 0. `adopt:true` scans an unmanaged
 root read-only and returns its full M0 manifest with `state:"UNMANAGED"`, so the plan shows
 M0 minus M_new; the apply still requires `adopt=true` and a plan token for an unmanaged root stays
 refused. `sync.previewEntries`, `sync.previewPlan` and `sync.previewPage` all compute against that
@@ -993,7 +1036,11 @@ replica. `sync.previewPlan` returns the same `foreign`, `ownershipRequired`, `fo
 `metrics` fields, and `sync.previewPage` pages `kind:"foreign"` and `kind:"exposed"`. A preview that
 carries the compiled
 matcher digest reports the ownership set and checks name pairs; a preview without one keeps the
-additive fields empty. `sync.previewEnd` discards the preview. No journal, blob, root, state
+additive fields empty. A plan token binds the approved desired state: it is `tug-plan-v3:` followed
+by SHA-256 over canonical JSON `{workspaceId, hostIdentity, root, excludes: sorted-unique, only:
+sorted-unique, matcherDigest, foreignDigest, desiredManifestDigest}`. A token with any other version
+prefix, including `tug-plan-v2:`, is `PLAN_STALE`; tokens are not persisted across connections.
+`sync.previewEnd` discards the preview. No journal, blob, root, state
 directory or generation is written, and the name probe never writes in a preview: it uses a cached
 result when this process has one, otherwise it treats names as exact. A preview collision is
 therefore a hint; the probe under the claim is authoritative and refuses before `applying`.
@@ -1270,9 +1317,9 @@ repaired, sweepSkipped?}`.
   `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching
   `expectedGeneration` when given (`GENERATION_MISMATCH`), and a clean drift verification (unless a
   sync committed under that claim already). A missing claim on a managed workspace is refused.
-- `leaseId` is `INVALID_REQUEST`: a recovery lock cannot start a job. An exec under a claim applies
-  the claim's excludes to the committed manifest before verify/repair and capture, so an excluded
-  host edit is never repaired. Every start checks the replica root identity, including under a
+- `leaseId` is `INVALID_REQUEST`: a recovery lock cannot start a job. An exec under a claim
+  applies the claim's policy (`excludes` and `only`) to the committed manifest before verify/repair
+  and capture, so an excluded or non-included host edit is never repaired. Every start checks the replica root identity, including under a
   claim whose sync already established the invariant; a replaced root, a missing root and a file
   at the root path are `ROOT_MISMATCH` and leave the path untouched. A `verify:true` claim checks
   the same identity before repairing and reports `ROOT_MISMATCH`, never `INTERNAL`.
@@ -1409,6 +1456,7 @@ without folding. All of these are non-retryable.
 | matcher patterns | 4096 | `INVALID_REQUEST` from `policy.compile` |
 | matcher segments/pattern | 64 | `INVALID_REQUEST` from `policy.compile` |
 | matcher pattern bytes | 4096 | `INVALID_REQUEST` from `policy.compile` |
+| include prefixes | 4096 entries; 64 segments and 4096 bytes each | `INVALID_REQUEST` from `policy.compile` |
 | classify entries | 10 000 | `INVALID_REQUEST` |
 | classify path bytes | 4096 | `INVALID_REQUEST` |
 | streams per session | 32 | reject |

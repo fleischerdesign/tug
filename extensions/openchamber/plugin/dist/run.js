@@ -54,6 +54,10 @@ function summaryOf(mode, result) {
 function excludesOf(config, extra) {
     return [...new Set([...config.excludes, ...(extra ?? [])])];
 }
+/** The include set is project-owned; `only` is never widened by a per-call flag. */
+function onlyOf(config) {
+    return [...(config.only ?? [])];
+}
 /**
  * Synchronize before a run. `auto` and `apply` apply changes; `plan` reports whether a run would
  * need a sync and leaves the replica untouched; `never` skips the scan entirely.
@@ -73,6 +77,7 @@ export async function syncForRun(client, config, host, options, operations = def
                 root: host.root,
                 hostIdentity: endpointIdentity(host.transport),
                 excludes,
+                only: onlyOf(config),
                 mode,
                 ...(claim === undefined ? {} : { claim }),
                 ...(options.owner === undefined ? {} : { owner: options.owner }),
@@ -124,7 +129,8 @@ export function backgroundPinTtlMs(timeoutMs) {
  */
 async function prepareScan(client, config, options, matcher) {
     const excludes = excludesOf(config, options.excludes);
-    const available = matcher ?? await compileAgentMatcher(client, excludes);
+    const only = onlyOf(config);
+    const available = matcher ?? await compileAgentMatcher(client, excludes, only);
     const scanOptions = {
         ...(options.scanCache === undefined ? {} : { cache: options.scanCache }),
         ...(options.scanVerify === true ? { verify: true } : {}),
@@ -133,6 +139,7 @@ async function prepareScan(client, config, options, matcher) {
     return {
         source: config.dir,
         excludes,
+        only,
         matcherDigest: available.matcherDigest,
         ast: available.ast,
         scanned,
@@ -190,6 +197,7 @@ async function pinCurrentSnapshot(client, config, host, options) {
         // invariant sweep may remove untracked non-excluded files.
         syncPolicy: {
             excludes: excludesOf(config, options.excludes),
+            only: onlyOf(config),
         },
         scan: emptyScanStats(),
     };
@@ -209,9 +217,10 @@ export async function prepareBackgroundRun(client, config, host, options, operat
         return { sync, required, pin: null, syncPolicy: null, scan: mergeScanStats(sync?.scanStats) };
     }
     const excludes = excludesOf(config, options.excludes);
+    const only = onlyOf(config);
     const timings = options.timings;
     const measured = (phase, work) => timings === undefined ? work() : timings.measure(phase, work);
-    const agentMatcher = await measured('matcherCompile', () => compileAgentMatcher(client, excludes));
+    const agentMatcher = await measured('matcherCompile', () => compileAgentMatcher(client, excludes, only));
     const prepared = await prepareScan(client, config, options, agentMatcher);
     const matcherDigest = prepared.matcherDigest;
     const desiredManifestDigest = prepared.scanned.digest;
@@ -227,6 +236,7 @@ export async function prepareBackgroundRun(client, config, host, options, operat
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             matcherDigest,
             excludes,
+            only,
             signal: options.signal,
         }));
         const { sync, required } = await syncForRun(client, config, host, options, operations, claim, prepared);
@@ -243,7 +253,7 @@ export async function prepareBackgroundRun(client, config, host, options, operat
             sync,
             required,
             pin,
-            syncPolicy: { excludes },
+            syncPolicy: { excludes, only },
             scan: mergeScanStats(prepared.scanned.stats, sync?.scanStats),
         };
     }
@@ -299,15 +309,16 @@ export async function runWorkspace(client, config, host, options, operations = d
     // computed from the same single scan the sync then reuses, so manifest matching and the commit
     // describe one snapshot of the tree.
     const excludes = excludesOf(config, options.excludes);
+    const only = onlyOf(config);
     const agentMatcher = requested === 'never'
         ? undefined
-        : await timings.measure('matcherCompile', () => compileAgentMatcher(client, excludes));
+        : await timings.measure('matcherCompile', () => compileAgentMatcher(client, excludes, only));
     const prepared = agentMatcher === undefined
         ? undefined
         : await prepareScan(client, config, options, agentMatcher);
     const desiredManifestDigest = prepared?.scanned.digest;
     const matcherDigest = prepared?.matcherDigest
-        ?? await timings.measure('matcherCompile', () => compileMatcherDigest(client, excludes));
+        ?? await timings.measure('matcherCompile', () => compileMatcherDigest(client, excludes, only));
     await openWorkspace(client, config.name, host.root, false, options.signal);
     let claim;
     try {
@@ -321,6 +332,7 @@ export async function runWorkspace(client, config, host, options, operations = d
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             matcherDigest,
             excludes,
+            only,
             signal: options.signal,
         }));
         let sync = null;
@@ -341,7 +353,7 @@ export async function runWorkspace(client, config, host, options, operations = d
             ...(sync?.generation === null || sync?.generation === undefined ? {} : { expectedGeneration: sync.generation }),
             ...(sync?.manifestDigest === null || sync?.manifestDigest === undefined ? {} : { expectedManifestDigest: sync.manifestDigest }),
             ...(requested === 'never'
-                ? { syncPolicy: { excludes: excludesOf(config, options.excludes) } }
+                ? { syncPolicy: { excludes: excludesOf(config, options.excludes), only } }
                 : {}),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             ...(options.onExecProgress === undefined ? {} : { onProgress: options.onExecProgress }),

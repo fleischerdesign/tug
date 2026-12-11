@@ -17,7 +17,7 @@ import { endpointFields, endpointIdentity, normalizeIrohAddr, normalizeIrohNodeI
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
 const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours', 'attachments']);
 const IROH_KEYS = new Set(['kind', 'nodeId', 'relay', 'addrs']);
-const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'env', 'shell', 'source', 'search']);
+const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'only', 'env', 'shell', 'source', 'search']);
 const DEFAULTS_KEYS = new Set(['version', 'directory']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh']);
 const CONFIG_VERSION = 1;
@@ -182,6 +182,7 @@ export function loadHostsOnlyConfig(directory = process.cwd(), options = {}) {
         file: paths.hostsFile,
         hosts,
         excludes: [],
+        only: [],
         env: {},
         shell: 'bash',
         projectId: paths.projectId,
@@ -423,6 +424,7 @@ export function saveConfigDocuments(cwd, hosts, project, options = {}) {
         : parsedProject;
     validateProjectSelection(projectConfig, registry, paths);
     compileExcludes(projectConfig.excludes);
+    normalizeOnly(projectConfig.only ?? [], 'project.only');
     assertNoCrossProjectRemoval(paths, registry);
     writeJson(paths.hostsFile, registry);
     writeJson(paths.projectFile, projectConfig);
@@ -612,11 +614,13 @@ export function initProjectConfig(cwd, options) {
         ...(explicit === null ? {} : { hosts: [...explicit] }),
         roots,
         excludes: [...project.excludes],
+        ...(project.only === undefined ? {} : { only: [...project.only] }),
         env: { ...project.env },
         shell: project.shell,
     };
     validateProjectSelection(projectConfig, hosts, paths);
     compileExcludes(projectConfig.excludes);
+    normalizeOnly(projectConfig.only ?? [], 'project.only');
     writeJson(paths.hostsFile, hosts);
     writeJson(paths.projectFile, projectConfig);
     return {
@@ -691,8 +695,13 @@ export async function createProjectFromRegistry(cwd = process.cwd(), options = {
     if (excludes === undefined) {
         throw new TugError('config-invalid', 'tug_init needs an explicit excludes list for a new project', { hint: 'pass excludes (an empty array is allowed); Tug never invents a default exclude set' });
     }
-    // Refuse an invalid pattern before the permission question and before any file exists.
+    const only = options.only === undefined
+        ? [...(sourceProject?.only ?? [])]
+        : [...options.only];
+    // Refuse an invalid pattern or include prefix before the permission question and before any
+    // file exists.
     compileExcludes(excludes);
+    const normalizedOnly = normalizeOnly(only, 'only');
     const draft = {
         version: CONFIG_VERSION,
         name,
@@ -700,6 +709,7 @@ export async function createProjectFromRegistry(cwd = process.cwd(), options = {
         ...(hosts === undefined ? {} : { hosts }),
         ...(requires.length === 0 ? {} : { requires }),
         excludes,
+        ...(normalizedOnly.length === 0 ? {} : { only: normalizedOnly }),
         env: { ...(sourceProject?.env ?? {}) },
         shell: sourceProject?.shell ?? 'bash',
     };
@@ -727,6 +737,7 @@ export async function createProjectFromRegistry(cwd = process.cwd(), options = {
         hosts: hostDetails,
         requires: [...(project.requires ?? [])],
         excludes: [...project.excludes],
+        only: [...(project.only ?? [])],
         envKeys: Object.keys(project.env).sort(),
         rootBase: null,
     };
@@ -906,6 +917,7 @@ function loadSplitConfig(paths) {
             file: paths.projectFile,
             hosts: { [source.host]: host },
             excludes: [],
+            only: [],
             env: project.env,
             shell: project.shell,
             projectId: paths.projectId,
@@ -938,6 +950,7 @@ function loadSplitConfig(paths) {
         file: paths.projectFile,
         hosts,
         excludes: project.excludes,
+        only: project.only ?? [],
         env: project.env,
         shell: project.shell,
         projectId: paths.projectId,
@@ -1117,6 +1130,12 @@ function parseProjectConfig(value, file, nameFallback) {
         if (Array.isArray(top.excludes) && top.excludes.length > 0) {
             throw new TugError('config-invalid', 'an attached project refuses excludes');
         }
+        if (top.only !== undefined) {
+            const attachedOnly = normalizeOnly(top.only, 'project.only');
+            if (attachedOnly.length > 0) {
+                throw new TugError('config-invalid', 'an attached project refuses only');
+            }
+        }
         if (top.roots !== undefined && typeof top.roots === 'object' && top.roots !== null && Object.keys(top.roots).length > 0) {
             throw new TugError('config-invalid', 'an attached project refuses roots');
         }
@@ -1131,6 +1150,7 @@ function parseProjectConfig(value, file, nameFallback) {
         ...(rootBase === undefined ? {} : { rootBase }),
         roots,
         excludes: readExcludes(top),
+        ...(top.only === undefined ? {} : { only: normalizeOnly(top.only, 'project.only') }),
         env: readEnv(top),
         shell: readShell(top),
         ...(source === undefined ? {} : { source }),
@@ -1212,6 +1232,7 @@ function defaultProjectConfig(name) {
         name,
         roots: {},
         excludes: [],
+        only: [],
         env: {},
         shell: 'bash',
     };
@@ -1268,6 +1289,57 @@ function writeJson(file, value) {
 }
 function readExcludes(top) {
     return top.excludes === undefined ? [] : requireStringArray(top.excludes, 'excludes');
+}
+const MAX_ONLY_PREFIXES = 4096;
+const MAX_ONLY_SEGMENTS = 64;
+const MAX_ONLY_PREFIX_BYTES = 4096;
+/**
+ * Validate and normalize `only`: anchored literal prefixes, byte-exact, trailing slashes removed,
+ * sorted and deduplicated. The agent enforces the same rules in `model::normalize_only`.
+ */
+export function normalizeOnly(value, where = 'only') {
+    if (value === undefined)
+        return [];
+    if (!Array.isArray(value)) {
+        throw new TugError('config-invalid', `${where} must be an array of strings`);
+    }
+    if (value.length > MAX_ONLY_PREFIXES) {
+        throw new TugError('config-invalid', `${where} has ${value.length} entries; the limit is ${MAX_ONLY_PREFIXES}`);
+    }
+    const prefixes = new Set();
+    for (const [index, raw] of value.entries()) {
+        if (typeof raw !== 'string' || raw.length === 0) {
+            throw new TugError('config-invalid', `${where}[${index}] must be a non-empty string`);
+        }
+        if (Buffer.byteLength(raw, 'utf8') > MAX_ONLY_PREFIX_BYTES) {
+            throw new TugError('config-invalid', `${where}[${index}] is longer than ${MAX_ONLY_PREFIX_BYTES} bytes`);
+        }
+        if (!raw.startsWith('/')) {
+            throw new TugError('config-invalid', `${where}[${index}] must start with /`);
+        }
+        if (raw === '/') {
+            throw new TugError('config-invalid', `${where}[${index}] must not be /`);
+        }
+        if (raw.includes('\0')) {
+            throw new TugError('config-invalid', `${where}[${index}] must not contain NUL`);
+        }
+        if ([...raw].some((character) => '*?[]\\'.includes(character))) {
+            throw new TugError('config-invalid', `${where}[${index}] must be literal; glob characters are not allowed`);
+        }
+        const trimmed = raw.replace(/\/+$/, '');
+        if (trimmed === '/') {
+            throw new TugError('config-invalid', `${where}[${index}] must not be /`);
+        }
+        const segments = trimmed.slice(1).split('/');
+        if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+            throw new TugError('config-invalid', `${where}[${index}] must not contain empty, . or .. segments`);
+        }
+        if (segments.length > MAX_ONLY_SEGMENTS) {
+            throw new TugError('config-invalid', `${where}[${index}] has more than ${MAX_ONLY_SEGMENTS} segments`);
+        }
+        prefixes.add(trimmed);
+    }
+    return [...prefixes].sort((left, right) => Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8')));
 }
 function readAttachments(value, where) {
     if (value === undefined)

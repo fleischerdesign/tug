@@ -59,7 +59,7 @@ scope itself is stored in the project file.
 | S6 | Bounded eviction | opportunistic at claim time; Tug-created, free, idle replicas `k>=1` only; release refreshes idleness; replica 0 never evicted |
 | S7 | State from liveness | journal+free = STALE, journal+held = SYNCING; a journal alone is not RECOVERY |
 | S8 | Apply-time mtimes | the agent never copies controller mtimes; mtimes only increase per replica |
-| I4 | Excluded paths are never deleted or repaired | compiled policy at plan, commit and point of use; the sweep never enters an excluded directory |
+| I4 | Excluded or non-included paths are never deleted or repaired | compiled policy at plan, commit and point of use; the sweep never enters an excluded or outside-only directory |
 | I5 | Foreign files are deleted only with consent | created-root ownership, adopted M0 consent, or a durable per-matcher grant |
 | I6 | A crash leaves the previous generation or a journaled apply | journal written before apply |
 | I7 | Commands do not inherit the caller's environment | `env_clear` + fixed base + declared vars |
@@ -133,10 +133,10 @@ Both are excellent at what they do, and both create a second contract:
 
 - a bash wrapper cannot stream with backpressure, cannot report structured progress, and needs
   quoted-script tricks for cancellation;
-- rsync excludes must stay byte-for-byte compatible with the manifest matcher, or the plan and the
-  transfer disagree — a class of bug we had to test around. This is why the agent is the single
-  exclude compiler: the controller evaluates the agent's AST instead of maintaining a second
-  matcher.
+- rsync excludes and include prefixes must stay byte-for-byte compatible with the manifest matcher,
+  or the plan and the transfer disagree — a class of bug we had to test around. This is why the
+  agent is the single policy compiler: the controller evaluates the agent's AST instead of
+  maintaining a second matcher.
 
 The agent owns both the file semantics and the process semantics in one place. This costs an
 installed binary per node. That is the trade: one contract instead of three.
@@ -148,6 +148,12 @@ in-memory preview for `mode=plan`.
 
 - The controller claims a replica, then sends its desired manifest. The agent diffs it against the
   replica's last committed manifest. A different replica runs the same flow in parallel.
+- The policy is `{excludes, only}`. A path is managed when no exclude matches and it is inside an
+  include prefix or is an ancestor of one; an empty `only` is the unrestricted tree. Exclusion wins.
+  The controller scans with the agent's AST, so `matches` is exactly "not managed": a path outside
+  the managed set is never written, deleted, repaired or entered. Narrowing `only` drops manifest
+  paths without deleting them; widening reports the existing disk paths as exposed and routes them
+  through the same per-matcher ownership grant as a lifted exclusion.
 - `begin` has three modes: `noop` when the replica already carries the desired digest and policy,
   verifies clean and the ownership set is empty; `known` when the store has the desired manifest
   (seeded, no entries streamed); `entries` otherwise. Protocol 1.4 has one claim contract; there is
@@ -193,8 +199,8 @@ in-memory preview for `mode=plan`.
   and never creates a root, state directory, journal or manifest. `adopt:true` scans an unmanaged
   root read-only for an adopt plan and returns M0 with `state:"UNMANAGED"`.
 - Ownership is classified by byte-exact managed path in every transaction. An adopted replica owns
-  its previous manifest and missing paths; a created replica owns its non-excluded area. Anything
-  else that exists is foreign. `sync.plan` returns the foreign set and a canonical digest; an
+  its previous manifest and missing paths; a created replica owns its managed area (the paths inside
+  its excludes and `only` policy). Anything else that exists is foreign. `sync.plan` returns the foreign set and a canonical digest; an
   apply commits only with a durable per-matcher grant when the set needs one. The grant is written
   with the generation, so a crash cannot leave a generation whose ownership is unrecorded.
 - The scan also derives transitions: a desired path whose disk type differs. They share the delete
@@ -243,17 +249,17 @@ artifact read takes the same claim file shared for its lifetime: an exclusive cl
    free replica, else replica 0. `sync.previewBegin` targets that `replicaId`; the preview never
    claims or provisions.
 2. **Approve.** The plan token is
-   `tug-plan-v2:` + SHA-256 of canonical
-   `{workspaceId, hostIdentity, root, excludes: sorted-unique, matcherDigest, foreignDigest,
-   desiredManifestDigest}`. `matcherDigest` is the agent-compiled AST digest. `foreignDigest` is the
+   `tug-plan-v3:` + SHA-256 of canonical
+   `{workspaceId, hostIdentity, root, excludes: sorted-unique, only: sorted-unique, matcherDigest,
+   foreignDigest, desiredManifestDigest}`. `matcherDigest` is the agent-compiled AST digest. `foreignDigest` is the
    plan's ownership set. An apply rescans and compares it, re-previews the ownership set before
    claiming and refuses a different set after the real plan.
 3. **Claim.** A standalone sync opens the workspace, acquires one claim and releases it in
    `finally`. A run opens once, acquires one claim, and passes the same claim through sync and
    execution; the claim is released after the job reaches terminal or on any failure. Every claim
-   carries the compiled matcher and its raw excludes; there is no contract switch.
+   carries the compiled matcher and its raw excludes and `only`; there is no contract switch.
 4. **Sync.** `sync.begin` sends `claimId`, `desiredManifestDigest`, `matcherDigest` and the same
-   excludes. `noop` returns no transaction only when the ownership set is empty,
+   excludes and `only`. `noop` returns no transaction only when the ownership set is empty,
    `known` skips entries and plans/commits from the store, and `entries` streams the manifest.
    `sync.plan` returns `foreign`, `ownershipRequired` and `foreignDigest`. An apply without a grant
    stops with `OWNERSHIP_REQUIRED` and the list; `grantOwnership` sends the digest that the plan
@@ -267,7 +273,7 @@ artifact read takes the same claim file shared for its lifetime: an exclusive cl
    `SYNC_REQUIRED` because the controller has no source at that point. The agent establishes the invariant (verify, repair, sweep) before an exec only while no invariant
    was established under that claim yet (`ever_synced`); after a commit, no-op or first exec, a
    later exec verifies/repairs without sweeping and keeps the previous command's output. Verify,
-   repair and capture filter the committed manifest by the claim's excludes. `exec.start` returns
+   repair and capture filter the committed manifest by the claim's policy (excludes and `only`). `exec.start` returns
    the number of restored paths as `repaired` and any retained sweep paths as `sweepSkipped`. The
    `sync.begin` is
    `verifyOnly:true` for the no-source
@@ -369,9 +375,9 @@ prepared manifest is unprotected after the claim is gone. A plan returns before 
 pins nothing. A `sync:"never"` background job instead does no
 source scan or upload: it reads the current replica list (owner affinity, then MRU), pins that
 committed snapshot without a claim or mutation, and the supervisor materializes it under the
-current excludes on whichever replica it claims. Entries excluded by
-that policy are filtered out of the materialized manifest and never written or deleted; the run
-manifest is the pin minus excludes, and excluded local values survive. The policy applies even
+current policy on whichever replica it claims. Entries outside that policy's managed set are
+filtered out of the materialized manifest and never written or deleted; the run manifest is the pin
+filtered by the policy, and excluded or non-included local values survive. The policy applies even
 when the job lands on the pinned replica itself; foreground `sync:"never"` passes the same policy
 before exec (and on a never-synced empty manifest, skips materialization without sending an empty
 expected digest). Foreground `never` on an old-agent adopted workspace uses `verifyOnly` so an

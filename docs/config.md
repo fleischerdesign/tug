@@ -508,13 +508,48 @@ was synced with. Nothing is guessed from the project type; a plan names generate
 to replicate, and the caller decides.
 
 The agent is the single compiler: the controller asks it for the AST (`policy.compile`), scans
-with a direct port of the agent's evaluator, and binds the plan token (`tug-plan-v2`, including
-`matcherDigest`) to that AST. The agent recompiles the raw excludes at `sync.begin` and refuses a
-different digest as `POLICY_MISMATCH` before any journal. There is no controller-side matcher in
-protocol 1.4.
+with a direct port of the agent's evaluator, and binds the plan token (`tug-plan-v3`, including
+`matcherDigest` and `only`) to that AST. The agent recompiles the raw excludes and include prefixes
+at `sync.begin` and refuses a different digest as `POLICY_MISMATCH` before any journal. There is no
+controller-side matcher in protocol 1.4.
 
 Patterns are compiled before `tug init` or a panel save writes the project. An invalid exclusion
 is refused instead of producing a configuration the tools reject on the next read.
+
+## Include only
+
+`only` narrows a managed workspace to a list of anchored, literal path prefixes:
+
+```json
+{"excludes": ["target/"], "only": ["/services/api", "/docs/public"]}
+```
+
+| Prefix | Manages |
+|---|---|
+| `/services/api` | `services/api` itself, everything below it, and its ancestors (`services`) |
+| `/docs/public/` | the same, with the trailing slash ignored |
+| `/資料/ログ` | byte-exact UTF-8; `é` composed and decomposed are different prefixes |
+
+Each prefix starts with `/`; a trailing `/` is stripped. `.`, `..`, empty segments, NUL and the
+glob characters `*`, `?`, `[`, `]`, `\` are refused, and `/` alone is refused: an empty `only`
+means the unrestricted tree. Entries are validated before a project is written, then deduplicated
+and sorted by UTF-8 bytes. At most 4096 prefixes are accepted; each is limited to 64 segments and
+4096 bytes. `tug init --only /services/api,/docs/public` writes the list; the project file
+round-trips it unchanged.
+
+A path is replicated only when it is inside a prefix or is an ancestor of one, and no exclude
+matches it. Excludes always win, so `{"only": ["/services/api"], "excludes": ["secret/"]}` keeps
+`services/api/secret` on the host and out of the replica. A path outside `only` is treated like an
+excluded path: it is never written, deleted, repaired or entered, and it is not reported as
+foreign.
+
+Narrowing `only` behaves like adding an exclude: paths that leave the managed set are dropped from
+the replica manifest but are **not** deleted, and a later scan does not enter them. Widening it
+exposes the local paths that already exist on the replica; the plan reports them in `metrics.exposed`
+and in the foreign list as `overwrite`, and the apply needs the same ownership grant as a lifted
+exclusion (`grantOwnership`/`tug.own`). A grant is bound to the compiled matcher digest, which
+covers both `excludes` and `only`, so changing the include set retires the old grant. An attached
+project refuses a non-empty `only`, just as it refuses `excludes`.
 
 An excluded path stays out of **every** remote replica, even when it exists in the local checkout.
 That is deliberate: a pattern such as `.env`, `*.pem` or a local secrets directory keeps the file

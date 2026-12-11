@@ -4,7 +4,7 @@
 tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]
 tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...
            [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]
-tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--force]
+tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--only /prefix,/prefix] [--force]
 tug default [<project-dir>] [--clear] [--json]
 tug doctor [--host <alias>] [--agent-path PATH]
 tug hosts [--tag a,b] [--json]
@@ -40,10 +40,11 @@ denies all. Tags remain suitability, not authorization. Selecting an alias that 
 keeps its SSH target and its policy; `--force` replaces the target but preserves the policy.
 
 The self-init form needs no target: `tug init --host <existing-alias>` selects an alias that is
-already in the registry, and `--requires`/`--excludes`/`--from` may be used without `--host`. It
+already in the registry, and `--requires`/`--excludes`/`--only`/`--from` may be used without `--host`. It
 writes only the project file, never `hosts.json`, and never adopts a replica. `--from` copies a
 previous remote URL or 32-hex project id; the source remains in place. A fresh project needs
-`--excludes` (use `--excludes ""` for an empty list); Tug never invents a default. An equivalent
+`--excludes` (use `--excludes ""` for an empty list); Tug never invents a default. `--only`
+narrows the managed tree to anchored literal prefixes (use `--only ""` for the unrestricted tree). An equivalent
 remote spelling of the current `origin` is found automatically and its settings copied. The written
 file is always `scope: "checkout"` and carries no per-host roots. A name-scoped `from` source is
 refused unless `--force` is given. `tug init` creates the split project beside a stray legacy
@@ -55,7 +56,7 @@ existing host registry is `checkout`, and a fresh project with no existing host 
 `name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity
 `defaultWorkspaceName + 10-hex digest of projectId+root`, so state created by the old derived view
 is found again. A former derived project no longer excludes `.git/` or `.direnv/` implicitly after
-`tug init`; list the excludes the remote tree needs. A second `tug init` that would change an
+`tug init`; list the excludes and include prefixes the remote tree needs. A second `tug init` that would change an
 existing project's recorded `name` or `scope` is refused with `config-invalid` unless `--force` is
 passed; adding or selecting hosts stays allowed. `--workspace-file` was removed in 0.19 and fails
 with `config-legacy`. `--tag` adds host capabilities such as `linux,gpu`; `tug hosts` lists them
@@ -169,14 +170,14 @@ needs a token, `tug sync` rejects `--sync`/positionals, duplicate flags are refu
 cannot be combined with `--plan`/`--apply`. `tug sync --plan`, `tug status`, recovery
 inspection and `tug fetch` are read-only: they never
 create a replica root, state entry or transaction journal. A plan works before the first apply. It
-prints a `plan-token`. The token is `tug-plan-v2:` over
-`{workspaceId, hostIdentity, root, sorted unique excludes, matcherDigest, foreignDigest,
-desiredManifestDigest}`. `matcherDigest` is the agent's compiled AST digest and is empty only on the
+prints a `plan-token`. The token is `tug-plan-v3:` over
+`{workspaceId, hostIdentity, root, sorted unique excludes, sorted unique only, matcherDigest,
+foreignDigest, desiredManifestDigest}`. `matcherDigest` is the agent's compiled AST digest and is empty only on the
 deprecated 0.12 path. `foreignDigest` is the plan's ownership set, empty when the agent has no
 invariant. It binds the desired state, the host/root and the approved ownership set; it
 intentionally does not bind an agent installation or a generation. `tug sync --apply
---plan-token TOKEN` refuses a different desired state with `PLAN_STALE` and checks the approval
-before provisioning; an invariant apply re-previews the ownership set and refuses a different one
+--plan-token TOKEN` refuses a different desired state with `PLAN_STALE`, including any
+`tug-plan-v2:` token, and checks the approval before provisioning; an invariant apply re-previews the ownership set and refuses a different one
 after the real plan. The OpenCode tools expose the same token. `adopt` remains a separate
 `tug sync --apply` operator action; `--plan --adopt` previews M0 minus M_new read-only, while
 normal runs never adopt an existing unmanaged directory and the model-facing tool cannot request it.

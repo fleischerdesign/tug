@@ -50,13 +50,13 @@ function requireCapability(client, name, version = 1) {
         throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}@${version}; update tug-agent`);
     }
 }
-/** Compile excludes through the agent and return the digest it verifies on every transaction. */
-export async function compileMatcherDigest(client, excludes) {
-    return (await compileAgentMatcher(client, excludes)).matcherDigest;
+/** Compile excludes and only through the agent and return the digest it verifies. */
+export async function compileMatcherDigest(client, excludes, only = []) {
+    return (await compileAgentMatcher(client, excludes, only)).matcherDigest;
 }
-/** The agent is the only exclude compiler; the controller scans with the AST it returned. */
-export async function compileAgentMatcher(client, excludes) {
-    const compiled = (await client.request('policy.compile', { excludes }));
+/** The agent is the only compiler; the controller scans with the AST it returned. */
+export async function compileAgentMatcher(client, excludes, only = []) {
+    const compiled = (await client.request('policy.compile', { excludes, only }));
     if (typeof compiled.matcherDigest !== 'string' || compiled.matcherDigest.length === 0) {
         throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
     }
@@ -294,6 +294,10 @@ function sameExcludes(left, right) {
     }
     return true;
 }
+/** Order-insensitive `only` comparison; duplicates never make two sets different. */
+function sameOnly(left, right) {
+    return sameExcludes(left, right);
+}
 /**
  * Bind an apply to the desired state, not to a base replica. The desired manifest digest covers
  * source content and policy, so the same approval is valid on any replica that can reach it.
@@ -304,11 +308,12 @@ export function syncPlanToken(input) {
         hostIdentity: input.hostIdentity ?? '',
         root: input.root,
         excludes: [...new Set(input.excludes)].sort(),
+        only: [...new Set(input.only ?? [])].sort(),
         matcherDigest: input.matcherDigest ?? '',
         foreignDigest: input.foreignDigest ?? '',
         desiredManifestDigest: input.desiredManifestDigest,
     });
-    return `tug-plan-v2:${crypto.createHash('sha256').update(value).digest('hex')}`;
+    return `tug-plan-v3:${crypto.createHash('sha256').update(value).digest('hex')}`;
 }
 async function fetchPlanPages(client, txnId, kind, signal, claimParams = {}) {
     const items = [];
@@ -431,11 +436,13 @@ export async function syncWorkspace(client, options) {
         throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
     }
     throwIfAborted(options.signal);
+    const only = [...(options.only ?? [])];
     // One walk per run: a caller that prepared a scan for this exact source and policy hands it in,
     // so the sync does not compile and hash the whole tree a second time.
     const prepared = options.scan !== undefined
         && options.scan.source === options.source
         && sameExcludes(options.scan.excludes, options.excludes)
+        && sameOnly(options.scan.only, only)
         ? options.scan
         : undefined;
     await report(options.onProgress, { phase: 'scanning' });
@@ -447,7 +454,7 @@ export async function syncWorkspace(client, options) {
         scanned = prepared.scanned;
     }
     else {
-        const agentMatcher = await compileAgentMatcher(client, options.excludes);
+        const agentMatcher = await compileAgentMatcher(client, options.excludes, only);
         matcherDigest = agentMatcher.matcherDigest;
         const scanOptions = {
             ...(options.scanCache === undefined ? {} : { cache: options.scanCache }),
@@ -464,13 +471,14 @@ export async function syncWorkspace(client, options) {
             blobs.set(entry.digest, { file: path.join(options.source, entry.path), size: entry.size });
         }
     }
-    const policy = { excludes: options.excludes };
+    const policy = { excludes: options.excludes, only };
     const desiredManifestDigest = scanned.digest;
     const tokenInput = (foreignDigest) => ({
         workspaceId: options.workspaceId,
         ...(options.hostIdentity === undefined ? {} : { hostIdentity: options.hostIdentity }),
         root: options.root,
         excludes: options.excludes,
+        only,
         matcherDigest,
         ...(foreignDigest === undefined ? {} : { foreignDigest }),
         desiredManifestDigest,
@@ -585,6 +593,7 @@ export async function syncWorkspace(client, options) {
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             matcherDigest,
             excludes: options.excludes,
+            only,
             signal: options.signal,
         });
         ownClaim = true;
@@ -629,7 +638,7 @@ export async function syncWorkspace(client, options) {
                 workspaceId: options.workspaceId,
                 claimId: activeClaim.id,
                 baseGeneration: activeClaim.generation,
-                policy: { excludes: options.excludes },
+                policy: { excludes: options.excludes, only },
                 matcherDigest,
                 desiredManifestDigest,
             });
@@ -788,7 +797,7 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
             claimId: claim.id,
             baseGeneration: claim.generation,
             desiredManifestDigest,
-            policy,
+            policy: { excludes: policy.excludes, only: policy.only ?? [] },
             verifyOnly: true,
             matcherDigest: claim.matcherDigest,
         }));
@@ -984,7 +993,8 @@ export async function startExecCommand(client, options) {
                 await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
                 // Every claim carries one compiled matcher and excludes only.
                 const excludes = options.syncPolicy.excludes;
-                const matcherDigest = await compileMatcherDigest(client, excludes);
+                const only = [...(options.syncPolicy.only ?? [])];
+                const matcherDigest = await compileMatcherDigest(client, excludes, only);
                 claim = await acquireClaim(client, {
                     workspaceId: options.workspaceId,
                     root: options.root,
@@ -995,6 +1005,7 @@ export async function startExecCommand(client, options) {
                     ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
                     matcherDigest,
                     excludes,
+                    only,
                     // Without a prepared manifest a new derived replica would be an empty tree, never the
                     // caller's workspace. Only a prepared expected manifest may create one.
                     createDerived: options.createDerived ?? options.expectedManifestDigest !== undefined,

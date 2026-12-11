@@ -1019,7 +1019,11 @@ impl Session {
             Ok(excludes) => excludes,
             Err(error) => return usage_error(request, &error),
         };
-        let compiled = match crate::model::matcher_digest_for(&excludes) {
+        let only = match only_param(&request.params) {
+            Ok(only) => only,
+            Err(error) => return usage_error(request, &error),
+        };
+        let compiled = match crate::model::matcher_digest_for(&excludes, &only) {
             Ok(digest) => digest,
             Err(error) => return usage_error(request, &error),
         };
@@ -1034,7 +1038,7 @@ impl Session {
             ));
         }
         let matcher_digest = compiled;
-        let claim_policy = Policy { excludes };
+        let claim_policy = Policy { excludes, only };
         if let Some(digest) = desired.as_deref() {
             if !crate::model::is_digest(digest) {
                 return usage_error(request, "desiredManifestDigest must be sha256:<hex>");
@@ -1351,7 +1355,11 @@ impl Session {
             Ok(excludes) => excludes,
             Err(error) => return usage_error(request, &error),
         };
-        match crate::model::compile_matcher_digest(&excludes) {
+        let only = match only_param(&request.params) {
+            Ok(only) => only,
+            Err(error) => return usage_error(request, &error),
+        };
+        match crate::model::compile_matcher_digest(&excludes, &only) {
             Ok((ast, matcher_digest)) => Action::Reply(rpc::response(
                 &request.id,
                 json!({"ast": ast, "matcherDigest": matcher_digest}),
@@ -1360,10 +1368,14 @@ impl Session {
         }
     }
 
-    /// Differential oracle: compile the excludes, check the caller's digest, classify each path.
+    /// Differential oracle: compile excludes and only, check the caller's digest, classify.
     fn policy_classify(&mut self, request: &Request) -> Action {
         let excludes = match excludes_param(&request.params) {
             Ok(excludes) => excludes,
+            Err(error) => return usage_error(request, &error),
+        };
+        let only = match only_param(&request.params) {
+            Ok(only) => only,
             Err(error) => return usage_error(request, &error),
         };
         let Some(provided) = request.params.get("matcherDigest").and_then(Value::as_str) else {
@@ -1372,7 +1384,14 @@ impl Session {
         if !crate::model::is_digest(provided) {
             return usage_error(request, "matcherDigest must be sha256:<hex>");
         }
-        let ast = match crate::model::compile_matcher(&excludes) {
+        let policy = crate::model::Policy { excludes, only };
+        let compiled = match policy.compile() {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                return Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", &error, false))
+            }
+        };
+        let ast = match crate::model::compile_matcher(&policy.excludes, &policy.only) {
             Ok(ast) => ast,
             Err(error) => {
                 return Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", &error, false))
@@ -1383,7 +1402,7 @@ impl Session {
             return Action::Reply(rpc::error(
                 &request.id,
                 "POLICY_MISMATCH",
-                &format!("matcher digest {provided} does not match the compiled excludes {actual}"),
+                &format!("matcher digest {provided} does not match the compiled policy {actual}"),
                 false,
             ));
         }
@@ -1421,11 +1440,7 @@ impl Session {
                     &format!("entries[{index}].isDir must be a boolean"),
                 );
             };
-            excluded.push(crate::model::matches_with_ancestors(
-                &ast.patterns,
-                path,
-                is_dir,
-            ));
+            excluded.push(!compiled.is_managed(path, is_dir));
         }
         Action::Reply(rpc::response(&request.id, json!({"excluded": excluded})))
     }
@@ -1486,7 +1501,7 @@ impl Session {
         if !crate::model::is_digest(provided) {
             return usage_error(request, "matcherDigest must be sha256:<hex>");
         }
-        let compiled = match crate::model::matcher_digest_for(&policy.excludes) {
+        let compiled = match crate::model::matcher_digest_for(&policy.excludes, &policy.only) {
             Ok(digest) => digest,
             Err(error) => return usage_error(request, &error),
         };
@@ -1567,13 +1582,14 @@ impl Session {
             Ok(policy) => policy,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
         };
-        // A manifest that still contains a path excluded by the current policy must go through
-        // plan/commit so the managed set is filtered; an excluded local file is never adopted.
+        // A manifest that still contains a path outside the current managed set must go through
+        // plan/commit so the managed set is filtered; an excluded or non-included local file is
+        // never adopted.
         let manifest_clean = replica
             .manifest
             .entries
             .iter()
-            .all(|entry| !compiled_policy.is_excluded(&entry.path, entry.is_dir()));
+            .all(|entry| compiled_policy.is_managed(&entry.path, entry.is_dir()));
         if let Some(digest) = desired.as_deref() {
             if digest == replica.manifest.digest
                 // A verify-only caller has no source. Its current, policy-filtered manifest is
@@ -1758,7 +1774,7 @@ impl Session {
         if !crate::model::is_digest(matcher_digest) {
             return usage_error(request, "matcherDigest must be sha256:<hex>");
         }
-        let compiled = match crate::model::matcher_digest_for(&policy.excludes) {
+        let compiled = match crate::model::matcher_digest_for(&policy.excludes, &policy.only) {
             Ok(digest) => digest,
             Err(error) => return usage_error(request, &error),
         };
@@ -1766,7 +1782,9 @@ impl Session {
             return Action::Reply(rpc::error(
                 &request.id,
                 "POLICY_MISMATCH",
-                &format!("matcher digest {matcher_digest} does not match the compiled excludes {compiled}"),
+                &format!(
+                    "matcher digest {matcher_digest} does not match the compiled policy {compiled}"
+                ),
                 false,
             ));
         }
@@ -4196,7 +4214,7 @@ fn reject_removed_fields(params: &Value, names: &[&str]) -> Result<(), String> {
     };
     for name in policy.keys() {
         match name.as_str() {
-            "excludes" => {}
+            "excludes" | "only" => {}
             "preserve" | "deleteManaged" | "contract" | "leaseId" => {
                 return Err(format!("policy.{name} was removed in protocol 1.3"))
             }
@@ -4204,6 +4222,24 @@ fn reject_removed_fields(params: &Value, names: &[&str]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Read `only` as an optional array of strings. Missing means empty.
+fn only_param(params: &Value) -> Result<Vec<String>, String> {
+    let Some(value) = params.get("only") else {
+        return Ok(Vec::new());
+    };
+    let Some(entries) = value.as_array() else {
+        return Err("only must be an array of strings".into());
+    };
+    let mut prefixes = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(prefix) = entry.as_str() else {
+            return Err(format!("only[{index}] must be a string"));
+        };
+        prefixes.push(prefix.to_string());
+    }
+    Ok(prefixes)
 }
 
 /// Read `excludes` as an array of strings. Empty is valid; a missing or malformed value is not.
@@ -7560,7 +7596,7 @@ mod tests {
     }
 
     fn empty_matcher() -> String {
-        crate::model::matcher_digest_for(&[]).unwrap()
+        crate::model::matcher_digest_for(&[], &[]).unwrap()
     }
 
     fn wait_terminal(session: &mut Session, job_id: &str) {
@@ -7956,7 +7992,8 @@ mod tests {
         fs::write(root.join("src/app.txt"), b"drifted again").unwrap();
         fs::create_dir_all(root.join("keep")).unwrap();
         fs::write(root.join("keep/local.txt"), b"local").unwrap();
-        let matcher = crate::model::matcher_digest_for(&["keep/local.txt".to_string()]).unwrap();
+        let matcher =
+            crate::model::matcher_digest_for(&["keep/local.txt".to_string()], &[]).unwrap();
         let claim = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"c3","method":"replica.claim","params":{

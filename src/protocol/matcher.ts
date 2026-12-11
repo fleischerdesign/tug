@@ -12,6 +12,7 @@ import type { ExcludeMatcher } from '../config.js';
 import { AgentError } from './errors.js';
 
 export const MATCHER_VERSION = 1;
+export const MATCHER_VERSION_ONLY = 2;
 
 export type MatcherSegment =
   | { readonly kind: 'any-depth' }
@@ -27,6 +28,8 @@ export interface MatcherPattern {
 export interface MatcherAst {
   readonly version: number;
   readonly patterns: readonly MatcherPattern[];
+  /** Canonical, anchored literal prefixes. Absent on a v1 envelope. */
+  readonly only?: readonly string[];
 }
 
 export interface CompiledMatcher {
@@ -117,6 +120,28 @@ export function matchesWithAncestors(
   return false;
 }
 
+/**
+ * The one classification: no exclude matches and, with a non-empty include set, the path is a
+ * prefix or an ancestor of a prefix. Exclude always wins.
+ */
+export function isManaged(
+  patterns: readonly MatcherPattern[],
+  only: readonly string[],
+  path: string,
+  isDir: boolean,
+): boolean {
+  if (matchesWithAncestors(patterns, path, isDir)) return false;
+  if (only.length === 0) return true;
+  const clean = path.replace(/^\/+|\/+$/g, '');
+  if (clean === '') return true;
+  return only.some((entry) => {
+    const prefix = entry.replace(/^\/+|\/+$/g, '');
+    return clean === prefix
+      || clean.startsWith(`${prefix}/`)
+      || prefix.startsWith(`${clean}/`);
+  });
+}
+
 function invalidAst(): AgentError {
   return new AgentError('INVALID_REQUEST', 'agent returned an invalid matcher AST');
 }
@@ -138,33 +163,51 @@ function isPattern(value: unknown): value is MatcherPattern {
     && record.segments.every(isSegment);
 }
 
-/** Validate the agent's envelope before trusting it. */
+/** Validate the agent's envelope before trusting it. Both v1 and v2 are accepted. */
 export function parseMatcherAst(value: unknown): MatcherAst {
   if (typeof value !== 'object' || value === null) throw invalidAst();
   const record = value as Record<string, unknown>;
-  if (record.version !== MATCHER_VERSION
+  if ((record.version !== MATCHER_VERSION && record.version !== MATCHER_VERSION_ONLY)
     || !Array.isArray(record.patterns)
     || !record.patterns.every(isPattern)) {
     throw invalidAst();
   }
-  return { version: record.version, patterns: record.patterns as MatcherPattern[] };
+  const only = record.only === undefined
+    ? []
+    : Array.isArray(record.only) && record.only.every((entry) => typeof entry === 'string')
+      ? record.only as string[]
+      : null;
+  if (only === null) throw invalidAst();
+  if (record.version === MATCHER_VERSION && record.only !== undefined) throw invalidAst();
+  if (record.version === MATCHER_VERSION_ONLY && only.length === 0) throw invalidAst();
+  return {
+    version: record.version,
+    patterns: record.patterns as MatcherPattern[],
+    ...(record.version === MATCHER_VERSION_ONLY ? { only } : {}),
+  };
 }
 
-/** Build the controller-side matcher from the agent's AST. */
+/**
+ * Build the controller-side matcher from the agent's AST. `matches` answers the scanner's
+ * question: the path is not managed, so it must stay out of the manifest and its subtree is never
+ * entered.
+ */
 export function compileMatcherAst(ast: MatcherAst): ExcludeMatcher {
   const parsed = parseMatcherAst(ast);
   return {
     matches(relPath: string, isDir: boolean): boolean {
-      return matchesWithAncestors(parsed.patterns, relPath, isDir);
+      return !isManaged(parsed.patterns, parsed.only ?? [], relPath, isDir);
     },
   };
 }
 
 /**
  * Canonical JSON of the matcher envelope, mirroring the Serde field order documented in
- * `protocol/SPEC.md`. Used by tests to prove that the agent and controller hash the same bytes.
+ * `protocol/SPEC.md`. A v1 envelope has no `only` field; a v2 envelope appends it after
+ * `patterns`. Used by tests to prove that the agent and controller hash the same bytes.
  */
 export function matcherEnvelopeJson(ast: MatcherAst): string {
+  const only = ast.version === MATCHER_VERSION_ONLY ? (ast.only ?? []) : undefined;
   return JSON.stringify({
     version: ast.version,
     patterns: ast.patterns.map((pattern) => ({
@@ -175,6 +218,7 @@ export function matcherEnvelopeJson(ast: MatcherAst): string {
         ? { kind: 'any-depth' }
         : { kind: 'glob', glob: segment.glob }),
     })),
+    ...(only === undefined ? {} : { only }),
   });
 }
 

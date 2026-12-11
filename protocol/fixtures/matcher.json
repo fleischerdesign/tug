@@ -93,6 +93,38 @@
         { "path": "cache/tmp", "isDir": true, "excluded": true },
         { "path": "src/main.ts", "isDir": false, "excluded": false }
       ]
+    },
+    {
+      "name": "only-prefixes-v2",
+      "patterns": ["*.log"],
+      "only": ["/docs/public", "/services/api"],
+      "paths": [
+        { "path": "services", "isDir": true, "excluded": false },
+        { "path": "services/api", "isDir": true, "excluded": false },
+        { "path": "services/api/app.rs", "isDir": false, "excluded": false },
+        { "path": "services/api/app.log", "isDir": false, "excluded": true },
+        { "path": "services/web", "isDir": true, "excluded": true },
+        { "path": "docs", "isDir": true, "excluded": false },
+        { "path": "docs/public/index.html", "isDir": false, "excluded": false },
+        { "path": "docs/private", "isDir": true, "excluded": true },
+        { "path": "README.md", "isDir": false, "excluded": true },
+        { "path": "資料", "isDir": true, "excluded": true }
+      ]
+    },
+    {
+      "name": "only-nested-unicode-v2",
+      "patterns": [],
+      "only": ["/資料/ログ", "/a/b/c"],
+      "paths": [
+        { "path": "a", "isDir": true, "excluded": false },
+        { "path": "a/b", "isDir": true, "excluded": false },
+        { "path": "a/b/c/d/e.txt", "isDir": false, "excluded": false },
+        { "path": "a/b/x", "isDir": true, "excluded": true },
+        { "path": "資料", "isDir": true, "excluded": false },
+        { "path": "資料/ログ", "isDir": true, "excluded": false },
+        { "path": "資料/ログ/データ.txt", "isDir": false, "excluded": false },
+        { "path": "資料/その他", "isDir": true, "excluded": true }
+      ]
     }
   ]
 }

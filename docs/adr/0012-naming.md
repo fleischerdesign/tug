@@ -102,8 +102,9 @@ move again; the Tug spellings below are now frozen.
   it would force every node to re-pair.
 - **Controller state `$XDG_CONFIG_HOME/tug/`, `~/.local/state/tug/`**
   (job spool + `iroh.key`) — running jobs and transport identity survive restarts there.
-- **`tug-job:`, `tug-plan-v2:`** — persisted job keys and plan-token prefixes; renaming
-  invalidates outstanding jobs and plans.
+- **`tug-job:`, `tug-plan-v3:`** — persisted job keys and plan-token prefixes; renaming
+  invalidates outstanding jobs and plans. The 0.20 clean break replaces `tug-plan-v2:`; a v2 token
+  is refused as `PLAN_STALE` rather than reinterpreted.
 - **`SUPERVISOR_PROTOCOL`** — the supervisor discovery and admission contract between versions.
 - **Consumer surface: npm name `@fleischerdesign/tug` and `./plugin` export, `tug` command + flags,
   `tug_*` tools, extension id, all `TUG_*` env vars** — users install, invoke, configure and branch on these;

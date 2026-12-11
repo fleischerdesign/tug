@@ -105,6 +105,24 @@ describe('split configuration validation (CFG-01…CFG-08)', () => {
     const { directory, configDir } = writeSplit({ excludes });
     assert.equal(loadConfig(directory, { configDir }).excludes.length, 1000);
   });
+
+  test('normalizes only prefixes to sorted unique anchored literals', () => {
+    const { directory, configDir } = writeSplit({ only: ['/b/', '/a', '/b', '/資料/ログ', '/a/'] });
+    assert.deepEqual(loadConfig(directory, { configDir }).only, ['/a', '/b', '/資料/ログ']);
+  });
+
+  test('refuses every malformed only prefix before a config is accepted', () => {
+    for (const entry of ['', 'relative', '/', '//a', '/a//b', '/a/./b', '/a/../b', '/a*b', '/a?b', '/a[b]', '/a\\b']) {
+      const { directory, configDir } = writeSplit({ only: [entry] });
+      assert.throws(
+        () => loadConfig(directory, { configDir }),
+        (error) => error.code === 'config-invalid' && /only|prefix/.test(error.message),
+        `only prefix ${JSON.stringify(entry)} should be refused`,
+      );
+    }
+    const { directory, configDir } = writeSplit({ only: ['/a', 1] });
+    assert.throws(() => loadConfig(directory, { configDir }), /must be a non-empty string/);
+  });
 });
 
 describe('split host registry and project configuration', () => {
@@ -1098,6 +1116,27 @@ describe('project self-init (tug_init, PROJ-05…PROJ-14)', () => {
     assert.equal(raw.scope, 'checkout');
     assert.equal(Object.hasOwn(raw, 'roots'), false);
     assert.equal(Object.hasOwn(raw, 'rootBase'), false);
+  });
+
+  test('a fresh project validates only before writing and stores normalized prefixes', async () => {
+    const workspace = gitRepository('https://example.invalid/team/only');
+    const configDir = fs.mkdtempSync(path.join(tmp, 'init-only-config-'));
+    registryFor(configDir);
+
+    await assert.rejects(
+      createProjectFromRegistry(workspace, { configDir, excludes: [], only: ['relative'] }),
+      (error) => error.code === 'config-invalid' && /only/.test(error.message),
+    );
+    assert.equal(fs.existsSync(projectFileOf(workspace, configDir)), false);
+
+    const created = await createProjectFromRegistry(workspace, {
+      configDir,
+      excludes: [],
+      only: ['/b/', '/a', '/b', '/資料/ログ'],
+    });
+    assert.deepEqual(created.project.only, ['/a', '/b', '/資料/ログ']);
+    assert.deepEqual(created.descriptor.only, ['/a', '/b', '/資料/ログ']);
+    assert.deepEqual(loadConfig(workspace, { configDir }).only, ['/a', '/b', '/資料/ログ']);
   });
 
   test('an HTTPS remote finds an SSH-spelled project and copies its settings', async () => {

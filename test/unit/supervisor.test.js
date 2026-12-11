@@ -168,7 +168,7 @@ describe('detached supervisor core', () => {
     assert.equal(calls.options.preferReplica, 1);
     assert.equal(calls.options.maxReplicas, 6);
     assert.equal(calls.options.idleMs, 3_600_000);
-    assert.deepEqual(calls.options.syncPolicy, { excludes: ['secret/'] });
+    assert.deepEqual(calls.options.syncPolicy, { excludes: ['secret/'], only: [] });
     assert.equal(calls.options.unmanaged, true);
     assert.deepEqual(
       calls.requests.filter(([method]) => method === 'store.unpin').map(([, params]) => params.pinId),

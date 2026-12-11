@@ -621,12 +621,12 @@ describe('iroh endpoint-bound permission descriptors', () => {
       const transport = `"transport":{"kind":"iroh","nodeId":"${NODE}"}`;
 
       const sync = await capture('tug_sync', { host: 'peer', mode: 'apply' }, 'tug.sync');
-      const syncGolden = `{"workspaceId":"iroh-golden","host":"peer",${transport},"root":"${ROOT}","mode":"apply","excludes":[],"planToken":null,"grantOwnership":false}`;
+      const syncGolden = `{"workspaceId":"iroh-golden","host":"peer",${transport},"root":"${ROOT}","mode":"apply","excludes":[],"only":[],"planToken":null,"grantOwnership":false}`;
       assert.equal(sync.resources[0], syncGolden);
       assert.deepEqual(sync.save, [syncGolden]);
 
       const run = await capture('tug_run', { host: 'peer', argv: ['true'] }, 'tug.run');
-      const runGolden = `{"workspace":"iroh-golden","host":"peer","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"iroh-golden",${transport},"root":"${ROOT}","target":"workspace","sync":"auto","excludes":[]}`;
+      const runGolden = `{"workspace":"iroh-golden","host":"peer","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"iroh-golden",${transport},"root":"${ROOT}","target":"workspace","sync":"auto","excludes":[],"only":[]}`;
       assert.equal(run.resources[0], runGolden);
       assert.deepEqual(run.save, [runGolden]);
 

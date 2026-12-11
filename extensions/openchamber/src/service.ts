@@ -360,6 +360,7 @@ const server = http.createServer(async (request, response) => {
           root: host.root,
           hostIdentity: endpointIdentity(host.transport),
           excludes,
+          only: [...(config.only ?? [])],
           mode: 'plan',
         });
         cache.delete(directory);

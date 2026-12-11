@@ -33,6 +33,7 @@ export function writeProject(directory, configDir, overrides = {}) {
     roots: overrides.roots ?? {},
     ...(overrides.rootBase === undefined ? {} : { rootBase: overrides.rootBase }),
     excludes: overrides.excludes ?? [],
+    ...(overrides.only === undefined ? {} : { only: overrides.only }),
     env: overrides.env ?? {},
     shell: overrides.shell ?? 'bash',
     ...(overrides.source === undefined ? {} : { source: overrides.source }),

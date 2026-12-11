@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import { describe, test } from 'node:test';
 import {
   MATCHER_VERSION,
+  MATCHER_VERSION_ONLY,
   compileMatcherAst,
+  isManaged,
   matcherDigestOf,
   matcherEnvelopeJson,
   matchesWithAncestors,
@@ -20,9 +22,9 @@ const fixture = JSON.parse(fs.readFileSync(
  * the controller; this exists so the normative fixture can drive the evaluator without a binary.
  * The differential test compares the real agent's AST and the same evaluator.
  */
-function fixtureAst(patterns) {
+function fixtureAst(patterns, only = []) {
   return {
-    version: MATCHER_VERSION,
+    version: only.length === 0 ? MATCHER_VERSION : MATCHER_VERSION_ONLY,
     patterns: patterns.map((pattern) => {
       const anchored = pattern.startsWith('/');
       const dirOnly = pattern.endsWith('/');
@@ -36,13 +38,14 @@ function fixtureAst(patterns) {
           : { kind: 'glob', glob: segment })),
       };
     }),
+    ...(only.length === 0 ? {} : { only: [...only].sort() }),
   };
 }
 
 describe('portable matcher fixture', () => {
   for (const matcherCase of fixture.cases) {
     test(matcherCase.name, () => {
-      const ast = fixtureAst(matcherCase.patterns);
+      const ast = fixtureAst(matcherCase.patterns, matcherCase.only ?? []);
       const matcher = compileMatcherAst(ast);
       for (const entry of matcherCase.paths) {
         assert.equal(
@@ -82,12 +85,38 @@ describe('portable matcher fixture', () => {
     assert.match(matcherDigestOf(ast), /^sha256:[0-9a-f]{64}$/);
   });
 
+  test('a v2 envelope appends only after patterns and keeps a stable digest', () => {
+    const ast = fixtureAst(['build/**', '/dist'], ['/services/api', '/docs/public']);
+    assert.equal(
+      matcherEnvelopeJson(ast),
+      '{"version":2,"patterns":[{"anchored":false,"dirOnly":false,"hasSlash":true,"segments":[{"kind":"glob","glob":"build"},{"kind":"any-depth"}]},{"anchored":true,"dirOnly":false,"hasSlash":false,"segments":[{"kind":"glob","glob":"dist"}]}],"only":["/docs/public","/services/api"]}',
+    );
+    assert.equal(matcherDigestOf(ast), matcherDigestOf(fixtureAst(['build/**', '/dist'], ['/services/api', '/docs/public'])));
+  });
+
+  test('only classification matches the include semantics', () => {
+    const ast = fixtureAst(['*.log'], ['/services/api', '/docs/public']);
+    const matcher = compileMatcherAst(ast);
+    assert.equal(matcher.matches('services', true), false);
+    assert.equal(matcher.matches('services/api/app.rs', false), false);
+    assert.equal(matcher.matches('services/api/app.log', false), true);
+    assert.equal(matcher.matches('services/web', true), true);
+    assert.equal(matcher.matches('docs/private', true), true);
+    assert.equal(matcher.matches('', true), false);
+    assert.equal(isManaged(ast.patterns, ast.only, 'services', true), true);
+    assert.equal(isManaged(ast.patterns, ast.only, 'services/web', true), false);
+  });
+
   test('rejects a malformed agent AST', () => {
     assert.throws(() => parseMatcherAst({ version: 2, patterns: [] }), (error) => error.code === 'INVALID_REQUEST');
+    assert.throws(() => parseMatcherAst({ version: 3, patterns: [], only: ['/a'] }), (error) => error.code === 'INVALID_REQUEST');
+    assert.throws(() => parseMatcherAst({ version: 1, patterns: [], only: ['/a'] }), (error) => error.code === 'INVALID_REQUEST');
+    assert.throws(() => parseMatcherAst({ version: 1, patterns: [], only: [] }), (error) => error.code === 'INVALID_REQUEST');
     assert.throws(() => parseMatcherAst({ version: 1, patterns: [{ anchored: false }] }), (error) => error.code === 'INVALID_REQUEST');
     assert.throws(
       () => parseMatcherAst({ version: 1, patterns: [{ anchored: false, dirOnly: false, hasSlash: false, segments: [{ kind: 'regex' }] }] }),
       (error) => error.code === 'INVALID_REQUEST',
     );
+    assert.equal(parseMatcherAst({ version: 2, patterns: [], only: ['/a'] }).version, 2);
   });
 });

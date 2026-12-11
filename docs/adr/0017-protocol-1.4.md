@@ -56,9 +56,9 @@ Mandatory at handshake:
 - `workspace.policy@2`
 - `workspace.invariant@1`
 
-`workspace.policy@2` is the 0.20 policy contract version. This slice advertises it as the
-foundation; the policy semantics of the 0.20 moves (include policy and its fields) land in a later
-slice of the same release. The wire remains excludes-only until then, as §7.3 of the spec states.
+`workspace.policy@2` is the 0.20 policy contract version. It is advertised from the first 1.4
+slice as the foundation; Slice 3 adds the include policy and its wire fields. Before Slice 3 the
+wire is excludes-only, as §7.3 of the spec states; an empty `only` keeps that shape.
 
 Optional and never in a required list:
 
@@ -68,19 +68,21 @@ Optional and never in a required list:
 A missing optional capability is `UNSUPPORTED_CAPABILITY` at the point of use ("upgrade
 tug-agent"), never a fallback to another method or a local copy.
 
-### 4. Matcher envelope derived from content (Slice 3)
+### 4. Matcher envelope derived from content (Slice 3, implemented)
 
 The matcher envelope version is not a protocol number. It is derived from the content:
 
 - matcher **v1** has no `only` field and stays byte-identical to 0.19. Its canonical JSON and
   digest do not change.
-- matcher **v2** carries `only` and is introduced by the slice that implements it.
-- Both parsers accept `{1,2}`. A v1 envelope that carries `only` is invalid.
+- matcher **v2** carries `only` and is emitted only when `only` is non-empty.
+- Both parsers accept `{1,2}`. A v1 envelope that carries `only` is invalid; a v2 envelope without
+  a non-empty `only` is invalid.
 
-This slice changes neither the agent's matcher nor the controller's portable evaluator. Until
-Slice 3, `policy.compile` emits v1 only and the fixture's v1 cases stay byte-for-byte unchanged.
+Slice 3 keeps the excludes-only envelope on v1: the fixture's v1 cases stay byte-for-byte
+unchanged, and an empty `only` produces exactly the 0.19 AST and digest. A non-empty `only` appends
+the field after `patterns`.
 
-### 5. Plan token v3 (Slice 3)
+### 5. Plan token v3 (Slice 3, implemented)
 
 The plan token is derived from the plan content:
 
@@ -89,7 +91,8 @@ The plan token is derived from the plan content:
   `PLAN_STALE`, not silently accepted.
 - Tokens live only between preview and apply; they are not persisted across connections.
 
-This slice documents the rule and leaves the implementation to Slice 3.
+Slice 3 emits v3 only. The prefix is part of the comparison, so every v2 token is stale even when
+the rest of the payload would match.
 
 ### 6. Supervisor protocol 5
 
@@ -102,19 +105,21 @@ The detached supervisor protocol becomes 5 with the known set `{4,5}`.
 - Protocol 3 and 6 are not recognised at all: a live lock of one of those versions is not admitted
   and cannot be read as a 0.20 supervisor.
 
-Background requests carry `only` from Slice 3 onward. This slice changes the protocol number and
-the compatibility rule only; the request shape is otherwise unchanged.
+Background requests carry `only` from Slice 3 onward. The protocol-number change and the
+compatibility rule were Slice 1; the request shape gained the optional `only` field in Slice 3,
+and the protocol number stays 5.
 
 ### 7. Fallback for Slices 3 and 4
 
-If Slice 3 or Slice 4 cannot hold its gate for 0.20.0, 0.20.0 ships without advertising that
+If a later slice cannot hold its gate for 0.20.0, 0.20.0 ships without advertising that
 capability (or with `only` left empty), and a later 0.20.x enables it without a new protocol break.
+Slice 3 held its gate; this fallback remains available for Slice 4.
 The protocol minor stays 1.4. This is only possible for optional capabilities and for content that
 is absent rather than half-served; the three mandatory capabilities are part of the 1.4 contract
 and cannot be withheld. A mandatory capability that cannot ship would require another clean break,
 not a silent downgrade.
 
-## What this slice implements
+## What the 1.4 break implements
 
 - Protocol 1.4 and the exact minor pin on the agent and the controller.
 - The required capability set, the required versions and the one-spelling rule on both sides.
@@ -122,11 +127,11 @@ not a silent downgrade.
 - `workspace.attach@1` checked by its unversioned map key.
 - Supervisor protocol 5 with the known set `{4,5}`.
 - The handshake fixture, the 0.19↔0.20 clean-break tests, and the 0.19 previous-binary CI job.
+- Slice 3: matcher v2 with `only`, plan token v3, `only` in claims, transactions, previews,
+  background requests and config, and the 0.20 policy surface behind `workspace.policy@2`.
 
 ## What later slices implement
 
-- Slice 3: matcher v2 with `only`, plan token v3, `only` in background requests, the 0.20 policy
-  surface behind `workspace.policy@2`.
 - Slice 4: the remaining structural moves and any `attach@2` work.
 
 ## Consequences

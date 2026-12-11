@@ -284,7 +284,8 @@ async function cmdInit(parsed) {
     const fromValue = parsed.flags.get('from');
     const requiresValue = parsed.flags.get('requires');
     const excludesValue = parsed.flags.get('excludes');
-    const selfInit = fromValue !== undefined || requiresValue !== undefined || excludesValue !== undefined;
+    const onlyValue = parsed.flags.get('only');
+    const selfInit = fromValue !== undefined || requiresValue !== undefined || excludesValue !== undefined || onlyValue !== undefined;
     if (host !== undefined && (typeof host !== 'string' || host.length === 0)) {
         throw new TugError('usage', '--host needs an alias');
     }
@@ -297,29 +298,36 @@ async function cmdInit(parsed) {
     if (excludesValue !== undefined && typeof excludesValue !== 'string') {
         throw new TugError('usage', '--excludes needs a comma-separated pattern list; use --excludes "" for an empty list');
     }
+    if (onlyValue !== undefined && typeof onlyValue !== 'string') {
+        throw new TugError('usage', '--only needs a comma-separated prefix list; use --only "" for no include restriction');
+    }
     const requires = typeof requiresValue === 'string'
         ? [...new Set(requiresValue.split(',').map((value) => value.trim()).filter(Boolean))]
         : undefined;
     const excludes = typeof excludesValue === 'string'
         ? excludesValue.split(',').map((value) => value.trim()).filter(Boolean)
         : undefined;
+    const only = typeof onlyValue === 'string'
+        ? onlyValue.split(',').map((value) => value.trim()).filter(Boolean)
+        : undefined;
     // The self-init form needs no target: it selects an existing registry host or follows the
     // registry. Registering or retargeting a host keeps the original --ssh/--node forms.
     if (!(ssh !== undefined || node !== undefined) || selfInit) {
         if (ssh !== undefined || node !== undefined) {
-            throw new TugError('usage', '--from, --requires and --excludes create the project from the existing registry; they cannot be combined with --ssh or --node');
+            throw new TugError('usage', '--from, --requires, --excludes and --only create the project from the existing registry; they cannot be combined with --ssh or --node');
         }
         const unsupported = ['port', 'root', 'name', 'scope', 'tag', 'relay', 'addr'].filter((flag) => parsed.flags.has(flag));
         if (unsupported.length > 0) {
-            throw new TugError('usage', `--${unsupported[0]} belongs to the host-registration form; use --host/--requires/--from/--excludes for self-init`);
+            throw new TugError('usage', `--${unsupported[0]} belongs to the host-registration form; use --host/--requires/--from/--excludes/--only for self-init`);
         }
         if (typeof host !== 'string' && !selfInit) {
-            throw new TugError('usage', 'init needs --host <alias>; add --ssh/--node to register a host, or --from/--requires/--excludes to create the project from the existing registry');
+            throw new TugError('usage', 'init needs --host <alias>; add --ssh/--node to register a host, or --from/--requires/--excludes/--only to create the project from the existing registry');
         }
         const documents = await createProjectFromRegistry(process.cwd(), {
             ...(typeof host === 'string' ? { hosts: [host] } : {}),
             ...(requires === undefined ? {} : { requires }),
             ...(excludes === undefined ? {} : { excludes }),
+            ...(only === undefined ? {} : { only }),
             ...(typeof fromValue === 'string' ? { from: fromValue } : {}),
             allowNameScope: flagSet(parsed.flags, 'force'),
             ...(typeof configDir === 'string' ? { configDir } : {}),
@@ -735,6 +743,7 @@ async function cmdSync(parsed) {
             root: host.root,
             hostIdentity: endpointIdentity(host.transport),
             excludes,
+            only: [...(config.only ?? [])],
             mode: plan ? 'plan' : 'apply',
             adopt: flagSet(parsed.flags, 'adopt'),
             owner: processOwner(),
@@ -1331,6 +1340,7 @@ async function cmdWorkspaces(parsed) {
             root: host.root,
             hostIdentity: endpointIdentity(host.transport),
             excludes,
+            only: [...(config.only ?? [])],
             mode: 'plan',
             owner: processOwner(),
             ...hostPolicy(host),
@@ -1371,6 +1381,7 @@ async function cmdWorkspaces(parsed) {
             root: host.root,
             hostIdentity: endpointIdentity(host.transport),
             excludes,
+            only: [...(config.only ?? [])],
             mode: 'apply',
             owner: processOwner(),
             grantOwnership: true,
@@ -1398,9 +1409,9 @@ function printHelp() {
         '  tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]',
         '  tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...',
         '             [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]',
-        '  tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--force]',
+        '  tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--only /prefix,/prefix] [--force]',
         '  tug init --attach <host>:<attachment> [--force]  bind this empty directory to an attached tree',
-        '               selects from the existing host registry; a fresh project needs --excludes (or --from)',
+        '               selects from the existing host registry; a fresh project needs --excludes (or --from); --only narrows the managed tree',
         '               writes $XDG_CONFIG_HOME/tug/',
         '  tug default [<project-dir>] [--clear] [--json]',
         '               set/show the workspace used by projectless chats',

@@ -1059,6 +1059,7 @@ export default {
           requires: stringArray,
           hosts: stringArray,
           excludes: stringArray,
+          only: stringArray,
           from: string,
         }),
         output: output({
@@ -1073,8 +1074,9 @@ export default {
           hosts: stringArray,
           requires: stringArray,
           excludes: stringArray,
+          only: stringArray,
           nextStep: string,
-        }, ['workspace', 'label', 'workspaceId', 'projectId', 'created', 'projectFile', 'source', 'followsRegistry', 'hosts', 'requires', 'excludes', 'nextStep']),
+        }, ['workspace', 'label', 'workspaceId', 'projectId', 'created', 'projectFile', 'source', 'followsRegistry', 'hosts', 'requires', 'excludes', 'only', 'nextStep']),
         async execute(input, context) {
           const directory = await sessionDirectoryOf(ctx, context);
           const strings = (value: unknown, name: string): string[] | undefined => {
@@ -1087,6 +1089,7 @@ export default {
           const requires = strings(input.requires, 'requires');
           const hosts = strings(input.hosts, 'hosts');
           const excludes = strings(input.excludes, 'excludes');
+          const only = strings(input.only, 'only');
           let from: string | undefined;
           if (input.from !== undefined) {
             if (typeof input.from !== 'string' || input.from.length === 0) {
@@ -1099,6 +1102,7 @@ export default {
               ...(requires === undefined ? {} : { requires }),
               ...(hosts === undefined ? {} : { hosts }),
               ...(excludes === undefined ? {} : { excludes }),
+              ...(only === undefined ? {} : { only }),
               ...(from === undefined ? {} : { from }),
               authorize: async (descriptor) => {
                 const text = JSON.stringify(descriptor);
@@ -1113,6 +1117,7 @@ export default {
                   hosts: descriptor.hosts.map((entry) => entry.alias),
                   requires: descriptor.requires,
                   excludes: descriptor.excludes,
+                  only: descriptor.only,
                   envKeys: descriptor.envKeys,
                   rootBase: descriptor.rootBase,
                 }, [text]);
@@ -1131,6 +1136,7 @@ export default {
               hosts: result.hosts.map((entry) => entry.alias),
               requires: [...result.requires],
               excludes: [...config.excludes],
+              only: [...(config.only ?? [])],
               nextStep: result.created
                 ? 'Review the project configuration, then run tug_sync with mode=plan.'
                 : 'The project already exists; run tug_sync with mode=plan.',
@@ -1218,6 +1224,7 @@ export default {
           const mode = input.mode;
           const extra = Array.isArray(input.excludes) ? input.excludes.map(String) : [];
           const excludes = [...new Set([...config.excludes, ...extra])];
+          const only = [...(config.only ?? [])];
           if (mode === 'apply') {
             const descriptor = JSON.stringify({
               workspaceId: config.name,
@@ -1226,6 +1233,7 @@ export default {
               root: host.root,
               mode,
               excludes,
+              only,
               planToken: typeof input.planToken === 'string' ? input.planToken : null,
               grantOwnership: input.grantOwnership === true,
             });
@@ -1234,6 +1242,7 @@ export default {
               host: host.alias,
               mode,
               excludes,
+              only,
             }, [descriptor]);
           }
           const progress = progressReporter(context);
@@ -1249,6 +1258,7 @@ export default {
                 root: host.root,
                 hostIdentity: endpointIdentity(host.transport),
                 excludes,
+                only,
                 mode: 'plan',
                 owner: ownerOf(context),
                 ...hostPolicy(host),
@@ -1263,7 +1273,7 @@ export default {
               ) {
                 throw new AgentError('PLAN_STALE', 'the local source, policy or ownership set changed since it was approved; plan again');
               }
-              const matcherDigest = await compileMatcherDigest(client, excludes);
+              const matcherDigest = await compileMatcherDigest(client, excludes, only);
               const samplePaths = preview.foreign.slice(0, 20).map((entry) => entry.path);
               const descriptor = JSON.stringify({
                 workspaceId: config.name,
@@ -1273,6 +1283,7 @@ export default {
                 root: host.root,
                 ...(preview.replicaId === undefined ? {} : { replicaId: preview.replicaId }),
                 matcherDigest,
+                only,
                 ...(preview.foreignDigest === undefined ? {} : { foreignDigest: preview.foreignDigest }),
                 foreign: preview.foreign.length,
                 paths: samplePaths,
@@ -1283,6 +1294,7 @@ export default {
                 host: host.alias,
                 ...(preview.replicaId === undefined ? {} : { replicaId: preview.replicaId }),
                 matcherDigest,
+                only,
                 foreignDigest: preview.foreignDigest ?? null,
                 foreign: preview.foreign.length,
                 paths: samplePaths,
@@ -1296,6 +1308,7 @@ export default {
               root: host.root,
               hostIdentity: endpointIdentity(host.transport),
               excludes,
+              only,
               mode,
               owner: ownerOf(context),
               ...hostPolicy(host),
@@ -1374,6 +1387,7 @@ export default {
           const exec = validateExec(config, host, input);
           const extra = Array.isArray(input.excludes) ? input.excludes.map(String) : [];
           const excludes = selected === 'scratch' ? [] : [...new Set([...config.excludes, ...extra])];
+          const only = selected === 'scratch' ? [] : [...(config.only ?? [])];
           if (input.sync !== undefined && input.sync !== 'auto' && input.sync !== 'never' && input.sync !== 'plan' && input.sync !== 'apply') {
             throw new AgentError('INVALID_REQUEST', 'sync must be one of auto, never, plan or apply');
           }
@@ -1389,6 +1403,7 @@ export default {
             target: selected,
             sync: syncMode,
             excludes,
+            only,
             background,
           };
           const descriptor = JSON.stringify({
@@ -1399,6 +1414,7 @@ export default {
             target: selected,
             sync: syncMode,
             excludes,
+            only,
           });
           await assertPermission(ctx, context, 'tug.run', [descriptor], metadata, [descriptor]);
 
@@ -1411,7 +1427,7 @@ export default {
               if (extra.length > 0) {
                 throw new AgentError('INVALID_REQUEST', 'attached projects refuse excludes');
               }
-              await assertShellPermission(ctx, context, exec, { target: selected, background, sync: syncMode, excludes });
+              await assertShellPermission(ctx, context, exec, { target: selected, background, sync: syncMode, excludes, only });
               if (background) {
                 const record = await registry.start({
                   config,
@@ -1459,12 +1475,12 @@ export default {
           }
 
           if (background) {
-            await assertShellPermission(ctx, context, exec, { target: selected, background: true, sync: syncMode, excludes });
+            await assertShellPermission(ctx, context, exec, { target: selected, background: true, sync: syncMode, excludes, only });
             const started = await startBackground(context, config, host, exec, selected, { sync: syncMode, extra });
             return started.result;
           }
 
-          await assertShellPermission(ctx, context, exec, { target: selected, background: false, sync: syncMode, excludes });
+          await assertShellPermission(ctx, context, exec, { target: selected, background: false, sync: syncMode, excludes, only });
           const { result, timings } = await runForeground(context, config, host, exec, selected, { sync: syncMode, extra });
           return jsonResult(runOutput(config, host, exec.argv, false, result.state, result.sync, result.exec, result.exec?.jobId ?? '', false, selected), {
             host: host.alias,

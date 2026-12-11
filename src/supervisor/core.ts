@@ -471,7 +471,14 @@ export class SupervisorCore {
             ...(request.preferReplica === undefined ? {} : { preferReplica: request.preferReplica }),
             ...(request.maxReplicas === undefined ? {} : { maxReplicas: request.maxReplicas }),
             ...(request.idleMs === undefined ? {} : { idleMs: request.idleMs }),
-            ...(request.syncPolicy === undefined ? {} : { syncPolicy: request.syncPolicy }),
+            ...(request.syncPolicy === undefined
+              ? {}
+              : {
+                syncPolicy: {
+                  excludes: request.syncPolicy.excludes,
+                  only: request.syncPolicy.only ?? [],
+                },
+              }),
             ...(record.target === 'scratch' ? { unmanaged: true } : {}),
             assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
           }),

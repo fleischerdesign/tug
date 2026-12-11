@@ -149,7 +149,7 @@ describe('OpenCode plugin surface', () => {
       }
       assert.ok(statusTool.output.required.includes('surface'), 'tug_status surface is required');
       const initTool = tool(tools, 'tug_init');
-      assert.deepEqual(Object.keys(initTool.input.properties).sort(), ['excludes', 'from', 'hosts', 'requires']);
+      assert.deepEqual(Object.keys(initTool.input.properties).sort(), ['excludes', 'from', 'hosts', 'only', 'requires']);
       assert.deepEqual(initTool.input.required, []);
       for (const name of ['tug_download', 'tug_fetch']) {
         assert.ok(tool(tools, name).input.properties.replicaId, `${name} lacks replicaId`);

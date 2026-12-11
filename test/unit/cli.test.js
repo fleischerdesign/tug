@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { scanCacheOptionsFor, statusKind } from '../../dist/cli.js';
-import { defaultWorkspaceName } from '../../dist/config.js';
+import { configPaths, defaultWorkspaceName } from '../../dist/config.js';
 import { attachedState } from '../../dist/status.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
@@ -292,7 +292,7 @@ describe('tug init', () => {
     });
 
     const created = spawnSync(process.execPath, [
-      cli, 'init', '--host', 'mob', '--requires', 'linux', '--excludes', 'target/,*.log', '--config-dir', configDir,
+      cli, 'init', '--host', 'mob', '--requires', 'linux', '--excludes', 'target/,*.log', '--only', '/src,/docs', '--config-dir', configDir,
     ], { cwd: root, encoding: 'utf8' });
     assert.equal(created.status, 0, created.stderr);
     assert.match(created.stdout, /wrote .*workspaces/);
@@ -301,6 +301,8 @@ describe('tug init', () => {
       encoding: 'utf8',
     }));
     assert.deepEqual(selected.hosts.map((host) => host.alias), ['mob']);
+    const projectFile = configPaths(root, { configDir }).projectFile;
+    assert.deepEqual(JSON.parse(fs.readFileSync(projectFile, 'utf8')).only, ['/docs', '/src']);
 
     const again = spawnSync(process.execPath, [
       cli, 'init', '--host', 'mob', '--config-dir', configDir,

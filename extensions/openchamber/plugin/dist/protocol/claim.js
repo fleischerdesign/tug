@@ -69,7 +69,7 @@ function poolExhausted(error) {
     const text = Array.isArray(holders) && holders.length > 0 ? JSON.stringify(holders) : '[]';
     return new AgentError(error.code, `${error.message} (holders: ${text})`, error.retryable, error.details);
 }
-/** Acquire one replica claim. Protocol 1.3 has one contract: the claim carries its matcher. */
+/** Acquire one replica claim. Protocol 1.4 has one contract: the claim carries its matcher. */
 export async function acquireClaim(client, options) {
     throwIfAborted(options.signal);
     if (options.matcherDigest === undefined) {
@@ -90,6 +90,7 @@ export async function acquireClaim(client, options) {
             ...(options.acceptRoot === undefined ? {} : { acceptRoot: options.acceptRoot }),
             matcherDigest: options.matcherDigest,
             excludes: options.excludes,
+            only: options.only ?? [],
         }));
         const claim = new Claim(client, {
             id: result.claimId,

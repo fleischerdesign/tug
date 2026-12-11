@@ -126,12 +126,12 @@ describe('endpoint-bound permission descriptors', () => {
       };
 
       const sync = await capture('tug_sync', { host: 'box', mode: 'apply' }, 'tug.sync');
-      const syncGolden = '{"workspaceId":"golden","host":"box","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","mode":"apply","excludes":[],"planToken":null,"grantOwnership":false}';
+      const syncGolden = '{"workspaceId":"golden","host":"box","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","mode":"apply","excludes":[],"only":[],"planToken":null,"grantOwnership":false}';
       assert.equal(sync.resources[0], syncGolden);
       assert.deepEqual(sync.save, [syncGolden]);
 
       const run = await capture('tug_run', { host: 'box', argv: ['true'] }, 'tug.run');
-      const runGolden = `{"workspace":"golden","host":"box","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"golden","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","target":"workspace","sync":"auto","excludes":[]}`;
+      const runGolden = `{"workspace":"golden","host":"box","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"golden","ssh":"philipp@10.0.0.5","port":2222,"root":"/w","target":"workspace","sync":"auto","excludes":[],"only":[]}`;
       assert.equal(run.resources[0], runGolden);
       assert.deepEqual(run.save, [runGolden]);
 
@@ -200,7 +200,7 @@ describe('host endpoint identity and plan tokens', () => {
     };
     assert.equal(
       syncPlanToken(input),
-      'tug-plan-v2:d14df33b483f511175ad0f9aaf0651c508670e76f44cdd212db079bd47807cad',
+      'tug-plan-v3:b649637d8723e6d44f39e5217580e741b44cfc7b104e6fdd23688b202516f891',
     );
   });
 });

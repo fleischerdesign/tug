@@ -13,7 +13,7 @@ same variable with a v0.19.x agent. Both prove refusals, not compatibility.
 | Handshake, version, capabilities and pre-init | PROTO-03, PROTO-04, PROTO-05, PROTO-09 | `agent/src/session.rs` tests, `test/unit/client.test.js`, `protocol/fixtures/handshake.json` |
 | JSON-RPC envelopes | — | `agent/src/rpc.rs` tests |
 | Manifest digest, path validation | SYNC-05 | `agent/src/model.rs` tests |
-| Exclude matcher (excludes only) | SYNC-04 | `agent/src/model.rs` tests |
+| Exclude matcher (v1 excludes; v2 adds `only`) | SYNC-04 | `agent/src/model.rs` tests |
 | Plan, commit, idempotence | SYNC-01, SYNC-02 | `agent/src/sync.rs` tests |
 | Two controllers, lease release on death | WS-03 | `test/integration/failure.test.js` |
 | Recovery after a dead controller | FAIL-01 | `test/integration/failure.test.js` |
@@ -196,6 +196,7 @@ same variable with a v0.19.x agent. Both prove refusals, not compatibility.
 | Removal guard treats a shared transfer/artifact holder as busy | WS-30 | `session::tests::workspace_remove_refuses_an_open_managed_upload` |
 | Plan metrics, exposed paths and byte-order top prefixes | SYNC-30 | `agent/src/sync.rs` `plan_metrics_*` tests |
 | Controller source report: special bits, special files, non-UTF-8 names, U+FFFD | SYNC-31 | `test/unit/workspace.test.js` |
+| Include policy: outside paths untouched, narrowing, widening grant, matcher v2, plan token v3 | ONLY-01, ONLY-02 | `agent/src/model.rs` tests, `test/integration/only-policy.test.js`, `test/integration/matcher.test.js`, `test/unit/operations.test.js`, `test/unit/config.test.js`, `test/unit/attached-config.test.js` |
 | Explicit replica eviction and CLI plan/apply | CTL-48, POOL-17 | `agent/src/admin.rs` `evict_*` tests, `test/unit/cli.test.js` |
 | Advisory commit growth and replica capacity | CTL-49 | `session::tests::a_commit_records_advisory_growth_and_capacity`, `pool::tests::growth_does_not_recreate_a_removed_workspace` |
 | Controller scan cache format, identity and file store | SCAN-02, SCAN-07, SCAN-08 | `test/unit/scan-cache.test.js` |
