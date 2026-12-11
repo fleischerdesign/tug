@@ -132,6 +132,20 @@ describe('detached job store', () => {
     assert.equal(past.totalBytes, 10);
   });
 
+  test('a UTF-8 boundary is skipped, never replaced', () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const jobId = 'job-555555555555555555555555';
+    fs.writeFileSync(store.logPath(jobId, 'stdout'), Buffer.from('a€b'), { mode: 0o600 });
+    const first = store.readLog(jobId, 'stdout', 0, 2);
+    assert.equal(first.chunk, 'a');
+    assert.equal(first.nextOffset, 1);
+    const second = store.readLog(jobId, 'stdout', first.nextOffset, 4);
+    assert.equal(second.chunk, '€b');
+    assert.equal(second.nextOffset, 5);
+    assert.equal(second.eof, true);
+  });
+
   test('evicts oldest terminal logs to stay under the budget', () => {
     const store = new JobStore(root(), { logBudgetBytes: 5 });
     store.ensure();
