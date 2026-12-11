@@ -46,12 +46,38 @@ describe('attached routing', () => {
     assert.equal(routePath({ path: `${root}/missing`, ...context({ realpath }) }).target, 'remote');
   });
 
+  test('local file: URLs route remote and percent escapes are decoded', () => {
+    const local = routePath({ path: `file://${directory}/src/a%20b.ts`, ...context() });
+    assert.equal(local.target, 'remote');
+    assert.equal(local.relative, 'src/a b.ts');
+    const localhost = routePath({ path: `file://localhost${root}/frameworks/base`, ...context() });
+    assert.equal(localhost.target, 'remote');
+    assert.equal(localhost.relative, 'frameworks/base');
+    const tripleSlash = routePath({ path: `file://${root}/a.txt`, ...context() });
+    assert.equal(tripleSlash.target, 'remote');
+    assert.equal(tripleSlash.relative, 'a.txt');
+  });
+
+  test('a file: URL with another host stays local and unmodified', () => {
+    const value = 'file://server.example/share/a%20b.ts';
+    assert.deepEqual(routePath({ path: value, ...context() }), { target: 'local', path: value });
+  });
+
   test('mixed command boundaries do not match a path prefix', () => {
     assert.equal(checkMixedCommand({ command: `cat ${directory}/x`, directory, root, target: 'local' }), directory);
     assert.equal(checkMixedCommand({ command: `cat ${directory}2/x`, directory, root, target: 'local' }), null);
     assert.equal(checkMixedCommand({ command: `cat ${root}/x`, directory, root, target: 'local' }), root);
     assert.equal(checkMixedCommand({ command: `cat ${root}/x`, directory, root, target: 'remote' }), null);
     assert.equal(checkMixedCommand({ command: `cat ${directory}/x`, directory, root, target: 'remote' }), directory);
+  });
+
+  test('repeated and dot separators are normalized for the accident guard', () => {
+    assert.equal(commandMentions(`cat ${directory}//src/a.ts`, directory), true);
+    assert.equal(commandMentions(`cat ${directory}/./src/a.ts`, directory), true);
+    assert.equal(commandMentions(`cat ${directory}//./src/a.ts`, directory), true);
+    assert.equal(commandMentions('cat $HOME/src/a.ts', directory), false);
+    assert.equal(commandMentions('cat ~/src/a.ts', directory), false);
+    assert.equal(commandMentions(`cat ${directory}/../other/a.ts`, directory), true);
   });
 
   test('a project path is found after shell operators, quotes and command substitution', () => {
@@ -89,5 +115,35 @@ describe('attached routing', () => {
     assert.equal(mixed.code, 'ROUTE_PATCH_MIXED');
     const remove = routePatch(`*** Delete File: ${root}/a.txt\n`, context());
     assert.equal(remove.target, 'refused');
+  });
+
+  test('a move is routed by both its source and destination', () => {
+    const localToRemote = routePatch(
+      `*** Update File: /tmp/local/a.txt\n a\n*** Move to: ${root}/b.txt\n+b\n`,
+      context(),
+    );
+    assert.equal(localToRemote.target, 'refused');
+    assert.equal(localToRemote.code, 'ROUTE_PATCH_MIXED');
+
+    const remoteToLocal = routePatch(
+      `*** Update File: ${root}/a.txt\n a\n*** Move to: /tmp/local/b.txt\n+b\n`,
+      context(),
+    );
+    assert.equal(remoteToLocal.target, 'refused');
+    assert.equal(remoteToLocal.code, 'ROUTE_PATCH_MIXED');
+
+    const remoteToRemote = routePatch(
+      `*** Update File: ${root}/a.txt\n a\n*** Move to: ${root}/b.txt\n+b\n`,
+      context(),
+    );
+    assert.equal(remoteToRemote.target, 'refused');
+    assert.equal(remoteToRemote.code, 'ROUTE_UNSUPPORTED');
+    assert.equal(remoteToRemote.path, `${root}/a.txt`);
+
+    const localToLocal = routePatch(
+      `*** Update File: /tmp/local/a.txt\n a\n*** Move to: /tmp/local/b.txt\n+b\n`,
+      context(),
+    );
+    assert.equal(localToLocal.target, 'local');
   });
 });
