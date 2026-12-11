@@ -193,6 +193,126 @@ pub struct ScratchState {
 
 pub const DEFAULT_SCRATCH_IDLE_MS: u64 = 168 * 60 * 60 * 1000;
 
+/// `<stateRoot>/<id>/attached.json`: the durable registration of an attached source tree. The
+/// root is never owned, created, moved or deleted by Tug; the marker records its identity so every
+/// later operation can refuse a swapped root.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachedState {
+    pub version: u64,
+    pub kind: String,
+    pub root: String,
+    #[serde(default, rename = "rootIdentity")]
+    pub root_identity: Option<RootIdentity>,
+    #[serde(rename = "attachedAt")]
+    pub attached_at: u64,
+    #[serde(default, rename = "installationId")]
+    pub installation_id: Option<String>,
+}
+
+pub fn attached_file(state: &Path) -> PathBuf {
+    state.join("attached.json")
+}
+
+pub fn pending_dir(state: &Path) -> PathBuf {
+    state.join("pending")
+}
+pub fn attach_lock_path(state: &Path) -> PathBuf {
+    state.join("attach.lock")
+}
+pub fn is_attached(state: &Path) -> bool {
+    attached_file(state).exists()
+}
+
+pub fn read_attached(state: &Path) -> Result<Option<AttachedState>, String> {
+    let file = attached_file(state);
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_message(error)),
+    };
+    let value: AttachedState = serde_json::from_str(&text)
+        .map_err(|error| format!("STORE_CORRUPT attached state is corrupt: {error}"))?;
+    if value.kind != "attached" {
+        return Err("STORE_CORRUPT attached.json has an unknown kind".into());
+    }
+    Ok(Some(value))
+}
+
+pub fn write_attached(state: &Path, value: &AttachedState) -> Result<(), String> {
+    ensure_dir(state)?;
+    set_mode(state, STATE_DIR_MODE)?;
+    write_json_atomic(&attached_file(state), value)?;
+    set_mode(&attached_file(state), 0o600)?;
+    Ok(())
+}
+
+/// The pending write journal entry of one stream. `parent` and `name` name the target; `temp`
+/// and its inode identify the one file a replay may unlink. The journal is additive: a reader
+/// that only knows `parent` and `name` still sees a valid entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingWrite {
+    pub parent: String,
+    pub name: String,
+    #[serde(default)]
+    pub temp: Option<String>,
+    #[serde(default, rename = "ino")]
+    pub ino: Option<u64>,
+    #[serde(default, rename = "dev")]
+    pub dev: Option<u64>,
+}
+
+pub fn pending_path(state: &Path, owner: &str, stream: u32) -> PathBuf {
+    pending_dir(state).join(format!("{owner}-{stream}.json"))
+}
+
+pub fn write_pending(
+    state: &Path,
+    owner: &str,
+    stream: u32,
+    pending: &PendingWrite,
+) -> Result<(), String> {
+    let directory = pending_dir(state);
+    ensure_dir(&directory)?;
+    set_mode(&directory, STATE_DIR_MODE)?;
+    let file = pending_path(state, owner, stream);
+    write_json_atomic(&file, pending)?;
+    set_mode(&file, 0o600)?;
+    Ok(())
+}
+
+pub fn clear_pending(state: &Path, owner: &str, stream: u32) -> Result<(), String> {
+    match fs::remove_file(pending_path(state, owner, stream)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(io_message(error)),
+    }
+}
+pub fn attach_status(workspace: &Workspace) -> Option<serde_json::Value> {
+    let attached = read_attached(&workspace.state).ok().flatten()?;
+    let current = crate::fsat::identity_at_path(&workspace.root);
+    let identity = match (attached.root_identity, current) {
+        (_, None) => "missing",
+        (Some(recorded), Some(actual)) => match recorded.compare(&actual) {
+            RootComparison::Same => "same",
+            RootComparison::Renumbered => "renumbered",
+            RootComparison::Unverifiable => "unverifiable",
+            RootComparison::Replaced => "replaced",
+        },
+        (None, Some(_)) => "unverifiable",
+    };
+    Some(serde_json::json!({
+        "workspaceId": workspace.id,
+        "root": workspace.root,
+        "kind": "attached",
+        "state": "ATTACHED",
+        "generation": 0,
+        "manifestDigest": Manifest::empty().digest,
+        "rootIdentity": attached.root_identity,
+        "identity": identity,
+        "recovery": false,
+    }))
+}
+
 pub fn scratch_lock_path(state: &Path) -> PathBuf {
     state.join("scratch.lock")
 }
@@ -834,6 +954,7 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
         }
         let state_file = entry.path().join("state.json");
         let scratch_file = entry.path().join("scratch.json");
+        let attached_file = entry.path().join("attached.json");
         let stored_root = if state_file.exists() {
             let text = fs::read_to_string(&state_file).map_err(|error| {
                 format!(
@@ -857,6 +978,22 @@ fn assert_root_unowned(id: &str, root: &Path) -> Result<(), String> {
             let Ok(value) = serde_json::from_str::<ScratchState>(&text) else {
                 continue;
             };
+            value.root
+        } else if attached_file.exists() {
+            // An attached registration claims its root just like a managed workspace, but it
+            // owns no content. A corrupt marker is a failed reservation, never skipped.
+            let text = fs::read_to_string(&attached_file).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT cannot verify attached workspace {other} at {}: {error}",
+                    attached_file.display()
+                )
+            })?;
+            let value = serde_json::from_str::<AttachedState>(&text).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT attached workspace {other} has a corrupt attached.json {}: {error}",
+                    attached_file.display()
+                )
+            })?;
             value.root
         } else {
             continue;
@@ -971,6 +1108,7 @@ pub fn assert_replica_root_available(
         }
         let state_file = entry.path().join("state.json");
         let scratch_file = entry.path().join("scratch.json");
+        let attached_file = entry.path().join("attached.json");
         let other_root = if state_file.exists() {
             let text = fs::read_to_string(&state_file).map_err(|error| {
                 format!(
@@ -994,6 +1132,20 @@ pub fn assert_replica_root_available(
             let Ok(value) = serde_json::from_str::<ScratchState>(&text) else {
                 continue;
             };
+            canonicalize_lenient(Path::new(&value.root))?
+        } else if attached_file.exists() {
+            let text = fs::read_to_string(&attached_file).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT cannot verify attached workspace {other} at {}: {error}",
+                    attached_file.display()
+                )
+            })?;
+            let value = serde_json::from_str::<AttachedState>(&text).map_err(|error| {
+                format!(
+                    "WORKSPACE_ROOT_CONFLICT attached workspace {other} has a corrupt attached.json {}: {error}",
+                    attached_file.display()
+                )
+            })?;
             canonicalize_lenient(Path::new(&value.root))?
         } else {
             continue;
@@ -1333,6 +1485,12 @@ impl From<&str> for OpenError {
     }
 }
 
+impl From<io::Error> for OpenError {
+    fn from(error: io::Error) -> Self {
+        Self::from(io_message(error))
+    }
+}
+
 impl std::fmt::Display for OpenError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "{}: {}", self.code, self.message)
@@ -1352,6 +1510,13 @@ pub fn open_workspace(
     let root = resolve_root(root_input)?;
     assert_root_unowned(id, &root)?;
     let state = state_root().join(id);
+    if is_attached(&state) {
+        return Err(OpenError::with_data(
+            "WORKSPACE_ATTACHED",
+            format!("workspace {id} is attached; use workspace.attach"),
+            serde_json::json!({"workspaceId": id, "root": root}),
+        ));
+    }
     let state_file = state.join("state.json");
     let manifest_file = state.join("manifest.json");
     let journal_file = state.join("journal.json");
@@ -1661,6 +1826,11 @@ pub fn open_unmanaged(
         let root = resolve_root(root_input)?;
         assert_root_unowned(id, &root)?;
         let state = state_root().join(id);
+        if is_attached(&state) {
+            return Err(format!(
+                "WORKSPACE_ATTACHED workspace {id} is attached; use workspace.attach"
+            ));
+        }
         let state_file = state.join("state.json");
         if state_file.exists() {
             // A scratch id may have been created by an old agent/controller as managed state. Convert
@@ -1793,6 +1963,317 @@ pub fn open_unmanaged(
     Ok(workspace)
 }
 
+/// Register or re-open an attached source tree. `register:false` is the model-reachable path: it
+/// requires `attached.json`, compares the root path and identity, and never writes the
+/// registration. `register:true` is CLI-only: it reserves the root under the registry lock, writes
+/// `attached.json` once, and re-accepts an unverifiable identity only with the consent digest.
+pub fn attach_workspace(
+    id: &str,
+    root_input: &str,
+    register: bool,
+    accept_digest: Option<&str>,
+) -> Result<Workspace, OpenError> {
+    validate_workspace_id(id)?;
+    let workspace;
+    {
+        let _lock = registry_lock()?;
+        let state = state_root().join(id);
+        if register {
+            let root = resolve_root(root_input)?;
+            assert_root_unowned(id, &root)?;
+            if state.join("state.json").exists() {
+                return Err(OpenError::with_data(
+                    "WORKSPACE_ROOT_CONFLICT",
+                    format!("workspace id {id} is already managed"),
+                    serde_json::json!({"kind": "managed", "workspaceId": id}),
+                ));
+            }
+            if state.join("scratch.json").exists() {
+                return Err(OpenError::with_data(
+                    "WORKSPACE_ROOT_CONFLICT",
+                    format!("workspace id {id} is already scratch"),
+                    serde_json::json!({"kind": "scratch", "workspaceId": id}),
+                ));
+            }
+            let metadata = match fs::symlink_metadata(&root) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => metadata,
+                Ok(_) => {
+                    return Err(OpenError::with_data(
+                        "ROOT_MISMATCH",
+                        format!("the attached root {} is not a directory", root.display()),
+                        serde_json::json!({
+                            "root": root,
+                            "reason": "replaced",
+                            "reaccept": false,
+                        }),
+                    ))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(OpenError::with_data(
+                        "ROOT_MISMATCH",
+                        format!("the attached root {} does not exist", root.display()),
+                        serde_json::json!({
+                            "root": root,
+                            "reason": "missing",
+                            "reaccept": false,
+                        }),
+                    ))
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let current = RootIdentity {
+                dev: {
+                    use std::os::unix::fs::MetadataExt;
+                    metadata.dev()
+                },
+                ino: {
+                    use std::os::unix::fs::MetadataExt;
+                    metadata.ino()
+                },
+                birth_ns: crate::stat::birth_ns(&metadata),
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_millis() as u64)
+                .unwrap_or(0);
+            let existing = read_attached(&state)?;
+            let mut attached = match existing {
+                Some(mut attached) => {
+                    if !same_root(&attached.root, &root) {
+                        return Err(OpenError::with_data(
+                            "ROOT_MISMATCH",
+                            format!(
+                                "attached workspace {id} is registered at {} not {}",
+                                attached.root,
+                                root.display()
+                            ),
+                            serde_json::json!({
+                                "workspaceId": id,
+                                "root": root,
+                                "registered": attached.root,
+                                "reason": "replaced",
+                                "reaccept": false,
+                            }),
+                        ));
+                    }
+                    if let Some(expected) = attached.root_identity {
+                        match expected.compare(&current) {
+                            RootComparison::Same => {}
+                            RootComparison::Renumbered => {
+                                attached.root_identity = Some(current);
+                            }
+                            RootComparison::Unverifiable | RootComparison::Replaced => {
+                                let reason = if matches!(
+                                    expected.compare(&current),
+                                    RootComparison::Unverifiable
+                                ) {
+                                    "unverifiable"
+                                } else {
+                                    "replaced"
+                                };
+                                let digest =
+                                    root_consent_digest(&state, &root, Some(&expected), &current);
+                                let accepted =
+                                    accept_digest.map(|value| value == digest).unwrap_or(false);
+                                if !accepted {
+                                    return Err(OpenError::with_data(
+                                        "ROOT_MISMATCH",
+                                        format!(
+                                            "the attached root identity is {reason}; re-accept with consent digest {digest}"
+                                        ),
+                                        serde_json::json!({
+                                            "workspaceId": id,
+                                            "root": root,
+                                            "reason": reason,
+                                            "reaccept": true,
+                                            "consentDigest": digest,
+                                            "expected": expected,
+                                            "actual": current,
+                                        }),
+                                    ));
+                                }
+                                attached.root_identity = Some(current);
+                            }
+                        }
+                    } else {
+                        attached.root_identity = Some(current);
+                    }
+                    attached
+                }
+                None => AttachedState {
+                    version: 1,
+                    kind: "attached".into(),
+                    root: root.to_string_lossy().to_string(),
+                    root_identity: Some(current),
+                    attached_at: now,
+                    installation_id: crate::identity::installation_id().ok(),
+                },
+            };
+            attached.root = root.to_string_lossy().to_string();
+            write_attached(&state, &attached)?;
+            let opened = crate::fsat::Root::open(&root).map_err(|error| {
+                OpenError::with_data(
+                    "ROOT_MISMATCH",
+                    format!(
+                        "cannot open the attached root {}: {}",
+                        root.display(),
+                        error.message
+                    ),
+                    error
+                        .data
+                        .clone()
+                        .unwrap_or_else(|| serde_json::json!({"root": root})),
+                )
+            })?;
+            replay_pending_if_exclusive(&state, &opened)?;
+            workspace = attached_workspace(id, root, state, attached);
+        } else {
+            let Some(attached) = read_attached(&state)? else {
+                return Err(OpenError::with_data(
+                    "WORKSPACE_UNKNOWN",
+                    format!("workspace {id} is not attached; run `tug attach add` on the node"),
+                    serde_json::json!({"workspaceId": id}),
+                ));
+            };
+            let root = PathBuf::from(&attached.root);
+            if !same_root(&attached.root, &resolve_root(root_input)?) {
+                return Err(OpenError::with_data(
+                    "ROOT_MISMATCH",
+                    format!(
+                        "attached workspace {id} is registered at {} not {}",
+                        attached.root, root_input
+                    ),
+                    serde_json::json!({
+                        "workspaceId": id,
+                        "root": root_input,
+                        "registered": attached.root,
+                        "reason": "replaced",
+                        "reaccept": false,
+                    }),
+                ));
+            }
+            let opened = match crate::fsat::Root::open_checked(
+                &root,
+                &state,
+                attached.root_identity.as_ref(),
+            ) {
+                Ok(root) => root,
+                Err(error) => {
+                    return Err(OpenError::with_data(
+                        "ROOT_MISMATCH",
+                        error.message,
+                        error.data,
+                    ))
+                }
+            };
+            replay_pending_if_exclusive(&state, &opened)?;
+            workspace = attached_workspace(id, root, state, attached);
+        }
+    }
+    Ok(workspace)
+}
+
+fn attached_workspace(
+    id: &str,
+    root: PathBuf,
+    state: PathBuf,
+    attached: AttachedState,
+) -> Workspace {
+    Workspace {
+        id: id.to_string(),
+        root,
+        state,
+        generation: 0,
+        manifest: Manifest::empty(),
+        recovery: None,
+        state_label: "ATTACHED",
+        policy_digest: None,
+        origin: Origin::Adopted,
+        ownership: None,
+        policy: None,
+        root_identity: attached.root_identity,
+    }
+}
+
+/// Replay `pending/*.json` only while no live attached operation holds `attach.lock`. The
+/// exclusive lock is held for the duration of the replay, so a live upload's temp is never
+/// unlinked by a concurrent `workspace.open`. Journal file names include the session's owner key.
+fn replay_pending_if_exclusive(state: &Path, root: &crate::fsat::Root) -> Result<(), OpenError> {
+    let lock = match crate::fsat::acquire_attach_exclusive(state) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            return Err(OpenError::with_data(
+                "INTERNAL",
+                format!("cannot lock the attached journal: {}", error.message),
+                serde_json::json!({}),
+            ))
+        }
+    };
+    let result = replay_pending(state, root);
+    drop(lock);
+    result
+}
+
+/// Replay while the caller already holds `attach.lock` exclusively.
+pub fn replay_pending_locked(state: &Path, root: &crate::fsat::Root) -> Result<(), String> {
+    replay_pending(state, root).map_err(|error| error.message)
+}
+
+/// Remove our own temp file when its name and recorded inode still match. The check runs before
+/// any target existence test, so a crash before an overwrite or between link and unlink cannot
+/// leave the temp behind.
+fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<(), OpenError> {
+    let directory = pending_dir(state);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(pending) = serde_json::from_str::<PendingWrite>(&text) else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let Some(temp) = pending.temp.as_deref() else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let Some(ino) = pending.ino else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        let parent = if pending.parent.is_empty() {
+            root.file.try_clone().map_err(|error| error.to_string())
+        } else {
+            crate::fsat::open_directory(root, &pending.parent).map_err(|error| error.message)
+        };
+        let Ok(parent) = parent else {
+            let _ = fs::remove_file(&path);
+            continue;
+        };
+        if let Ok(stat) = crate::fsat::stat_leaf(&parent, temp) {
+            let matches = stat.st_ino as u64 == ino
+                && pending
+                    .dev
+                    .map(|dev| stat.st_dev as u64 == dev)
+                    .unwrap_or(true);
+            if matches {
+                let _ = crate::fsat::unlink(&parent, temp);
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+    Ok(())
+}
+
 fn real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
@@ -1826,6 +2307,11 @@ fn collect_scratch_leftovers(base: &Path, trash: &mut Vec<PathBuf>) {
             continue;
         }
         let state = entry.path();
+        if state.join("attached.json").exists() {
+            // An attached tombstone never owns or deletes a root. Only the state directory goes.
+            trash.push(state);
+            continue;
+        }
         let root = ["scratch.json", "state.json"].iter().find_map(|marker| {
             let text = fs::read_to_string(state.join(marker)).ok()?;
             let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -1873,6 +2359,7 @@ fn sweep_scratch_locked(
             || is_internal_state_name(&id)
             || !entry.path().is_dir()
             || !entry.path().join("scratch.json").exists()
+            || entry.path().join("attached.json").exists()
             || has_managed_markers(&entry.path())
         {
             continue;
@@ -2290,7 +2777,13 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        let markers = ["state.json", "journal.json", "manifest.json", "manifests"];
+        let markers = [
+            "state.json",
+            "journal.json",
+            "manifest.json",
+            "manifests",
+            "attached.json",
+        ];
         let mut states = Vec::new();
         for (index, marker) in markers.iter().enumerate() {
             let state = base.join(format!("managed-{index}"));

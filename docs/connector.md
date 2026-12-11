@@ -107,3 +107,9 @@ rm "${TUG_STATE_DIR:-$HOME/.local/state/tug}/supervisor.lock"
 ```
 
 Only do this when no supervisor is running.
+
+## Attached source
+
+The connector carries the same `tug.agent.v1` methods as the SSH transport, including the optional
+`workspace.attach@1`. An attached source accepts `transfer.get`, `transfer.put` and `exec.start`;
+there is no directory listing or search method and no second transport.

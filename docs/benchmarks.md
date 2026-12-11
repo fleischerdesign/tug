@@ -94,3 +94,34 @@ M-small, M-heavy and L. Read the counters from `tug run --json` (`scan.*`) or `t
 and record controller RSS, `loadMs`, `saveMs`, the agent's `repaired`/`sweepSkipped`, and for L the
 full phase breakdown to decide on a bounded-concurrency walk (R3). The numbers above are the 0.16.4
 acceptance run; re-measure after a change to the scan or cache path.
+
+## Attached source (0.18.0)
+
+Measured on 2026-12-11 against `hom-wrk-01` over SSH from the controller host, local OpenCode
+plugin harness, fixture at `/tmp/tug-e2e-remote-018`. Each number is one round trip including the
+first connection for that tool; later calls reuse the session client. The protocol adds one
+`statx` per attached operation and one `write.lock` roundtrip per publish; the data path is the
+existing credit-controlled stream.
+
+| Call | Wall time |
+|---|---:|
+| native `read` (text) | 147 ms |
+| native `write` (24 B) | 243 ms |
+| native `edit` (1 replacement) | 246 ms |
+| native `grep` (literal) | 174 ms |
+| native `glob` | 174 ms |
+| native `shell` (`pwd`, `stat`, script) | 770 ms |
+| `tug_read` (attached) | 805 ms |
+| `tug_write` (attached) | 1,551 ms |
+| `tug_download` (24 B) | 811 ms |
+| `tug_fetch` (28 B) | 940 ms |
+| `tug_run` (attached, foreground) | 887 ms |
+| `tug_job_status` | 0.1 ms |
+
+A 2,787,594,952-byte `product.img` downloaded through `tug_download` in 791 s (about
+3.5 MB/s) and its SHA-256 matched the remote file. The same run recorded a clean `kill -9` of
+the agent mid-put: the controller call failed with `INVALID_FRAME`, the
+journaled temp remained, and the next `workspace.attach register:false` removed it. The latency
+numbers include SSH connection setup for tools that open a fresh client (`tug_*`); they are not a
+steady-state benchmark.
+

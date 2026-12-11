@@ -212,6 +212,12 @@ pub struct SpawnRequest {
     pub state_dir: Option<std::path::PathBuf>,
     /// Replica claim covers this job: no process may outlive the leader while the claim is held.
     pub managed: bool,
+    /// Attached exec: the child changes directory with `fchdir` in `pre_exec` instead of a path.
+    pub cwd_fd: Option<std::os::unix::io::RawFd>,
+    /// Attached exec: `PWD` is the root-relative working directory.
+    pub pwd: Option<String>,
+    /// Attached exec clears the base environment and sets only the declared entries.
+    pub inherit_base_env: bool,
 }
 
 pub fn spawn(request: SpawnRequest) -> Result<Job, String> {
@@ -220,32 +226,54 @@ pub fn spawn(request: SpawnRequest) -> Result<Job, String> {
     }
     let mut command = Command::new(&request.argv[0]);
     command.args(&request.argv[1..]);
-    if let Some(cwd) = &request.cwd {
-        command.current_dir(request.workspace_root.join(cwd));
-    } else {
-        command.current_dir(&request.workspace_root);
+    if request.cwd_fd.is_none() {
+        if let Some(cwd) = &request.cwd {
+            command.current_dir(request.workspace_root.join(cwd));
+        } else {
+            command.current_dir(&request.workspace_root);
+        }
+    }
+    if let Some(fd) = request.cwd_fd {
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(fd) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     command.env_clear();
-    command.env("HOME", std::env::var("HOME").unwrap_or_default());
-    command.env(
-        "PATH",
-        std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string()),
-    );
-    command.env("LANG", "C.UTF-8");
-    command.env("TZ", "UTC");
+    if request.inherit_base_env {
+        command.env("HOME", std::env::var("HOME").unwrap_or_default());
+        command.env(
+            "PATH",
+            std::env::var("PATH").unwrap_or_else(|_| DEFAULT_PATH.to_string()),
+        );
+        command.env("LANG", "C.UTF-8");
+        command.env("TZ", "UTC");
+    }
     for (key, value) in &request.env {
         command.env(key, value);
+    }
+    if let Some(pwd) = &request.pwd {
+        command.env("PWD", pwd);
     }
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     command.stdin(Stdio::null());
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    if request.cwd_fd.is_none() {
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     let mut child = command
@@ -430,6 +458,9 @@ mod tests {
             timeout_ms: None,
             state_dir: None,
             managed: false,
+            cwd_fd: None,
+            pwd: None,
+            inherit_base_env: true,
         }
     }
 

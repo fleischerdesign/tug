@@ -1,6 +1,46 @@
 {
   "codes": [
     {
+      "code": "BLOB_CORRUPT",
+      "retryable": false,
+      "meaning": "uploaded bytes do not match their digest or size"
+    },
+    {
+      "code": "BLOB_MISSING",
+      "retryable": true,
+      "meaning": "a promised blob was not uploaded"
+    },
+    {
+      "code": "CANCELLED",
+      "retryable": false,
+      "meaning": "the operation was cancelled"
+    },
+    {
+      "code": "CONTENT_CHANGED",
+      "retryable": false,
+      "meaning": "an attached overwrite found different content than expected; data carries {path, expected, actual?}"
+    },
+    {
+      "code": "DEST_EXISTS",
+      "retryable": false,
+      "meaning": "the target exists and overwrite was false"
+    },
+    {
+      "code": "DISK_FULL",
+      "retryable": true,
+      "meaning": "no space left; nothing was committed"
+    },
+    {
+      "code": "GENERATION_MISMATCH",
+      "retryable": false,
+      "meaning": "expected generation is not the current one"
+    },
+    {
+      "code": "INTERNAL",
+      "retryable": false,
+      "meaning": "an unexpected agent failure"
+    },
+    {
       "code": "INVALID_FRAME",
       "retryable": false,
       "meaning": "malformed framing, unknown kind, oversize frame"
@@ -11,39 +51,14 @@
       "meaning": "unknown method, missing or wrong parameters"
     },
     {
-      "code": "NOT_INITIALIZED",
-      "retryable": false,
-      "meaning": "method before a successful session.initialize"
-    },
-    {
-      "code": "UNSUPPORTED_PROTOCOL",
-      "retryable": false,
-      "meaning": "major version mismatch"
-    },
-    {
-      "code": "UNSUPPORTED_CAPABILITY",
-      "retryable": false,
-      "meaning": "a required capability is not provided"
-    },
-    {
-      "code": "WORKSPACE_UNKNOWN",
-      "retryable": false,
-      "meaning": "workspaceId was not opened or has no managed state on this agent"
-    },
-    {
-      "code": "WORKSPACE_BUSY",
+      "code": "LEASE_EXPIRED",
       "retryable": true,
-      "meaning": "another lease or transaction holds the workspace"
+      "meaning": "lease expired and must be reacquired"
     },
     {
-      "code": "RECOVERY_REQUIRED",
-      "retryable": true,
-      "meaning": "an unfinished transaction must be resolved first"
-    },
-    {
-      "code": "GENERATION_MISMATCH",
+      "code": "LEASE_MISMATCH",
       "retryable": false,
-      "meaning": "expected generation is not the current one"
+      "meaning": "the claim or lease belongs to another workspace or transaction"
     },
     {
       "code": "LEASE_UNKNOWN",
@@ -51,49 +66,24 @@
       "meaning": "leaseId is not held by this session"
     },
     {
-      "code": "LEASE_EXPIRED",
-      "retryable": true,
-      "meaning": "lease expired and must be reacquired"
-    },
-    {
-      "code": "PATH_UNSAFE",
+      "code": "MANIFEST_MISMATCH",
       "retryable": false,
-      "meaning": "path escapes the workspace, traverses a symlink, or is malformed"
+      "meaning": "the replica manifest is not the expected digest; sync or claim another replica"
     },
     {
-      "code": "UNSUPPORTED_METADATA",
+      "code": "NAME_COLLISION",
       "retryable": false,
-      "meaning": "a hardlink, non-UTF-8 name, special file, non-portable mode, or a destination that rewrites names without folding; data carries {path?, reason}"
+      "meaning": "two desired names fold to one entry on the destination filesystem"
     },
     {
-      "code": "PLAN_MISMATCH",
+      "code": "NOT_FOUND",
       "retryable": false,
-      "meaning": "commit planDigest differs from the planned one"
+      "meaning": "the requested path does not exist in the workspace"
     },
     {
-      "code": "BLOB_MISSING",
-      "retryable": true,
-      "meaning": "a promised blob was not uploaded"
-    },
-    {
-      "code": "BLOB_CORRUPT",
+      "code": "NOT_INITIALIZED",
       "retryable": false,
-      "meaning": "uploaded bytes do not match their digest or size"
-    },
-    {
-      "code": "DISK_FULL",
-      "retryable": true,
-      "meaning": "no space left; nothing was committed"
-    },
-    {
-      "code": "PERMISSION_DENIED",
-      "retryable": false,
-      "meaning": "the agent user may not perform the operation"
-    },
-    {
-      "code": "RESOURCE_EXHAUSTED",
-      "retryable": true,
-      "meaning": "a limit was reached (streams, entries, spool)"
+      "meaning": "method before a successful session.initialize"
     },
     {
       "code": "OPERATION_UNKNOWN",
@@ -101,14 +91,34 @@
       "meaning": "the outcome of the operation is unknown; inspect before replay"
     },
     {
-      "code": "CANCELLED",
+      "code": "OWNERSHIP_REQUIRED",
       "retryable": false,
-      "meaning": "the operation was cancelled"
+      "meaning": "the plan would delete or overwrite foreign paths; inspect the list and grant ownership explicitly"
     },
     {
-      "code": "INTERNAL",
+      "code": "PATH_UNSAFE",
       "retryable": false,
-      "meaning": "an unexpected agent failure"
+      "meaning": "path escapes the workspace, traverses or is a symlink, has a non-directory or missing parent, is not a regular file, or is malformed; data carries {reason, path, target?, resolved?}"
+    },
+    {
+      "code": "PERMISSION_DENIED",
+      "retryable": false,
+      "meaning": "the agent user may not perform the operation"
+    },
+    {
+      "code": "PLAN_MISMATCH",
+      "retryable": false,
+      "meaning": "commit planDigest differs from the planned one"
+    },
+    {
+      "code": "POLICY_MISMATCH",
+      "retryable": false,
+      "meaning": "the supplied matcherDigest does not name the matcher compiled from the raw excludes"
+    },
+    {
+      "code": "RECOVERY_REQUIRED",
+      "retryable": true,
+      "meaning": "an unfinished transaction must be resolved first"
     },
     {
       "code": "REPLICA_POOL_EXHAUSTED",
@@ -126,44 +136,14 @@
       "meaning": "the requested replica id does not exist for this workspace"
     },
     {
-      "code": "MANIFEST_MISMATCH",
-      "retryable": false,
-      "meaning": "the replica manifest is not the expected digest; sync or claim another replica"
+      "code": "RESOURCE_EXHAUSTED",
+      "retryable": true,
+      "meaning": "a limit was reached (streams, entries, spool)"
     },
     {
-      "code": "SYNC_REQUIRED",
+      "code": "ROOT_MISMATCH",
       "retryable": false,
-      "meaning": "a filtered or adopted manifest cannot be materialized without a full source sync"
-    },
-    {
-      "code": "STORE_CORRUPT",
-      "retryable": false,
-      "meaning": "the content-addressed store is inconsistent (manifest digest, missing object)"
-    },
-    {
-      "code": "WORKSPACE_MANAGED",
-      "retryable": false,
-      "meaning": "workspace already has managed state and cannot be registered as unmanaged"
-    },
-    {
-      "code": "POLICY_MISMATCH",
-      "retryable": false,
-      "meaning": "the supplied matcherDigest does not name the matcher compiled from the raw excludes"
-    },
-    {
-      "code": "NAME_COLLISION",
-      "retryable": false,
-      "meaning": "two desired names fold to one entry on the destination filesystem"
-    },
-    {
-      "code": "OWNERSHIP_REQUIRED",
-      "retryable": false,
-      "meaning": "the plan would delete or overwrite foreign paths; inspect the list and grant ownership explicitly"
-    },
-    {
-      "code": "STATE_TOO_OLD",
-      "retryable": false,
-      "meaning": "the journal is older than this agent's schema 3; finish it with the agent that wrote it or move it aside deliberately, never by deleting the tree"
+      "meaning": "the root's current (dev, ino, birthNs) does not match the identity recorded in state, the state records another root path, or a root has no journal or committed state; data carries {reason:missing|replaced|unverifiable|unrecorded, reaccept, consentDigest?}"
     },
     {
       "code": "STATE_TOO_NEW",
@@ -171,9 +151,64 @@
       "meaning": "the journal uses a newer schema than this agent supports; upgrade tug-agent"
     },
     {
-      "code": "ROOT_MISMATCH",
+      "code": "STATE_TOO_OLD",
       "retryable": false,
-      "meaning": "the root's current (dev, ino, birthNs) does not match the identity recorded in state, the state records another root path, or a root has no journal or committed state (reason unrecorded); Unverifiable offers an opaque consentDigest, Replaced or Missing is never re-accepted"
+      "meaning": "the journal is older than this agent's schema 3; finish it with the agent that wrote it or move it aside deliberately, never by deleting the tree"
+    },
+    {
+      "code": "STORE_CORRUPT",
+      "retryable": false,
+      "meaning": "the content-addressed store is inconsistent (manifest digest, missing object)"
+    },
+    {
+      "code": "SYNC_REQUIRED",
+      "retryable": false,
+      "meaning": "a filtered or adopted manifest cannot be materialized without a full source sync"
+    },
+    {
+      "code": "UNSUPPORTED_CAPABILITY",
+      "retryable": false,
+      "meaning": "a required capability is not provided"
+    },
+    {
+      "code": "UNSUPPORTED_METADATA",
+      "retryable": false,
+      "meaning": "a hardlink, owner, group, special mode or xattr cannot be preserved; data carries {path, reason, names?}"
+    },
+    {
+      "code": "UNSUPPORTED_PROTOCOL",
+      "retryable": false,
+      "meaning": "major version mismatch"
+    },
+    {
+      "code": "WORKSPACE_ATTACHED",
+      "retryable": false,
+      "meaning": "the workspace is attached; this method is not available for an attached source"
+    },
+    {
+      "code": "WORKSPACE_BUSY",
+      "retryable": true,
+      "meaning": "another lease or transaction holds the workspace"
+    },
+    {
+      "code": "WORKSPACE_MANAGED",
+      "retryable": false,
+      "meaning": "workspace already has managed state and cannot be registered as unmanaged"
+    },
+    {
+      "code": "WORKSPACE_ROOT_CONFLICT",
+      "retryable": false,
+      "meaning": "the root is already reserved by another workspace id or overlaps one; data carries {kind?}"
+    },
+    {
+      "code": "WORKSPACE_UNKNOWN",
+      "retryable": false,
+      "meaning": "workspaceId was not opened or has no managed state on this agent"
+    },
+    {
+      "code": "WORKSPACE_UNMANAGED",
+      "retryable": false,
+      "meaning": "the workspace has no live managed or scratch registration"
     }
   ]
 }

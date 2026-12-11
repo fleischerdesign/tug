@@ -70,6 +70,23 @@ a project. The value lives in `defaults.json`; it is not written into the reposi
 `tug.json`. `tug default` shows it, `tug default --clear` removes it. `tug_hosts` still lists
 the global registry when no default is set.
 
+## Attached source
+
+```sh
+tug attach add <host> <attachment> <absolute-remote-root> [--digest <consent>]
+tug attach list
+tug attach accept <host> <attachment> --digest <consent>
+tug attach remove <host> <attachment>
+tug init --attach <host>:<attachment>
+```
+
+`tug attach add` writes the named tree to the host registry and registers it on the agent.
+`accept` re-accepts an `Unverifiable`/`Replaced` root identity with the consent digest the agent
+returned. `remove` deletes the agent's `attached.json` state directory and the registry name; it
+never touches the remote root. `tug init --attach` binds the current empty project directory to
+the tree and writes a project with `source:{kind:"attached"}`. These commands are human-only; no
+model-facing tool key exists for them.
+
 ## Run
 
 `tug run` is the normal agent path. It scans the local checkout once, synchronizes the workspace

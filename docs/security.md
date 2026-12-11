@@ -36,6 +36,20 @@ would need a separate identity and a broker; v1 does not pretend to have one.
 
 ## Files and paths
 
+Attached roots use an attached-specific descriptor walk: `openat(O_NOFOLLOW)` per component, no
+`..`, a leaf type check and an identity check from the held root fd. Managed and scratch keep
+their existing `safe_join`/`safe_directory` walk. The agent never
+traverses or replaces a symlink; it reports `PATH_UNSAFE {reason:"symlink", target, resolved?}`
+and the controller follows a root-contained `resolved` exactly once. An attached write is
+digest-bound and metadata-preserving or refused. The attached root is never owned or deleted by
+Tug; `workspace.remove` stages only `attached.json`'s state directory.
+
+Native-name wrappers use `tug:<endpoint>/<attachment>/<rel>` for `tug.read` and `tug.write`, and
+`tug.run` plus the exact `shell` command for remote execution, matching `tug_run`. Registration and
+binding are human-only CLI operations; no model-facing tool key exists for them.
+
+
+
 - Every path is relative, `..`-free and NUL-free before it crosses the boundary.
 - The agent resolves paths segment by segment with no-follow checks; a symlink parent is
   `PATH_UNSAFE`.

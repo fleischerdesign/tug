@@ -26,6 +26,10 @@ export interface ToolDefinition {
 
 export interface ToolList {
   add: (tool: ToolDefinition) => void;
+  list?: () => readonly ToolDefinition[];
+  get?: (id: string) => ToolDefinition | undefined;
+  update?: (id: string, update: (tool: ToolDefinition) => void) => void;
+  remove?: (id: string) => void;
 }
 
 export interface SessionInfo {

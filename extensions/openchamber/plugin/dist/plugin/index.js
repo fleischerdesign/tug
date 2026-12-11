@@ -1,5 +1,6 @@
 /** Official OpenCode V2 plugin surface over tug.agent.v1. */
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { hostAllows, createProjectFromRegistry, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
 import { parseDurationMs } from '../duration.js';
@@ -23,6 +24,9 @@ import { endpointFields, endpointIdentity, connectionOptionsFor } from '../proto
 import { countTextLines, decodeText, encodeText, applyEdit, assertEditableText, editSnippet, EDIT_PREVIEW_CHARS, lineWindow, PERMISSION_PREVIEW_CHARS, REMOTE_READ_DEFAULT_LINES, REMOTE_TEXT_MAX_FILE_BYTES, } from '../remote-text.js';
 import { remotePathKey, withRemotePathLock } from './remote-lock.js';
 import { BackgroundJobs } from './background.js';
+import { installAttachedTools } from './attached-tools.js';
+import { attachedJobList, attachedJobStatus, cancelAttachedJob, cleanupAttachedJobs, startAttachedJob } from './attached-jobs.js';
+import { attachWorkspace, attachedTarget, connectAttached, execAttached, readAttached, writeAttached } from '../attached.js';
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
 const stringArray = { type: 'array', items: string };
@@ -35,6 +39,72 @@ function output(properties, required = []) {
 }
 function jsonResult(value, metadata) {
     return { content: JSON.stringify(value), output: value, metadata };
+}
+function attachedOf(config) {
+    if (!config.attached)
+        return null;
+    const host = config.hosts[config.attached.host];
+    if (!host) {
+        throw new AgentError('PROJECT_UNAVAILABLE', `the attached host ${config.attached.host} is not configured`);
+    }
+    return { target: attachedTarget(host, config.attached.attachment), host };
+}
+async function withAttachedClient(target, call) {
+    const client = await connectAttached(target, { agentPath: agentPath() });
+    try {
+        await attachWorkspace(client, target, { register: false });
+        return await call(client);
+    }
+    finally {
+        client.close();
+    }
+}
+async function receiveAttachedFile(client, target, relative, destination, overwrite, signal) {
+    if (!overwrite && fs.existsSync(destination))
+        throw new AgentError('DEST_EXISTS', destination);
+    const attempt = async (pathValue) => {
+        const reply = (await client.request('transfer.get', {
+            workspaceId: target.workspaceId,
+            path: pathValue,
+        }, 30 * 60_000));
+        const temporary = path.join(path.dirname(destination), `.tug-download-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+        try {
+            await client.collectToFile(reply.streamId, temporary, {
+                initialCredit: 8 * 1024 * 1024,
+                timeoutMs: 30 * 60_000,
+                ...(signal === undefined ? {} : { signal }),
+            });
+            const hasher = createHash('sha256');
+            for await (const chunk of fs.createReadStream(temporary))
+                hasher.update(chunk);
+            const digest = `sha256:${hasher.digest('hex')}`;
+            if (digest !== reply.digest) {
+                throw new AgentError('BLOB_CORRUPT', `${relative} digest mismatch`, true);
+            }
+            const size = fs.statSync(temporary).size;
+            if (size !== reply.size) {
+                throw new AgentError('BLOB_CORRUPT', `${relative} arrived with ${size} of ${reply.size} bytes`, true);
+            }
+            fs.renameSync(temporary, destination);
+            return { bytes: size, digest, path: reply.path };
+        }
+        catch (error) {
+            try {
+                fs.unlinkSync(temporary);
+            }
+            catch { /* already gone */ }
+            throw error;
+        }
+    };
+    try {
+        return await attempt(relative);
+    }
+    catch (error) {
+        if (error instanceof AgentError && error.code === 'PATH_UNSAFE' && typeof error.details.resolved === 'string') {
+            return attempt(error.details.resolved);
+        }
+        throw error;
+    }
 }
 function truncated(value, max = MODEL_TEXT_MAX_CHARS) {
     return value.length <= max ? value : `${value.slice(0, max)}\n…[truncated]`;
@@ -789,6 +859,8 @@ export default {
                 }, ['workspace', 'host', 'mode', 'modeLabel', 'planDigest', 'planToken', 'changes', 'needed', 'foreign', 'ownershipRequired', 'foreignItems', 'items']),
                 async execute(input, context) {
                     const config = await workspaceOf(ctx, context);
+                    if (config.attached)
+                        throw new AgentError('WORKSPACE_ATTACHED', 'attached projects have no sync');
                     const host = hostOf(config, input, 'workspace');
                     if (input.mode !== 'plan' && input.mode !== 'apply') {
                         throw new AgentError('INVALID_REQUEST', 'mode must be plan or apply');
@@ -977,6 +1049,59 @@ export default {
                         excludes,
                     });
                     await assertPermission(ctx, context, 'tug.run', [descriptor], metadata, [descriptor]);
+                    if (selected === 'workspace') {
+                        const attached = attachedOf(config);
+                        if (attached) {
+                            if (input.sync === 'plan' || input.sync === 'apply') {
+                                throw new AgentError('INVALID_REQUEST', 'attached projects have no sync; run the command directly');
+                            }
+                            if (extra.length > 0) {
+                                throw new AgentError('INVALID_REQUEST', 'attached projects refuse excludes');
+                            }
+                            if (background) {
+                                const client = await connectAttached(attached.target, { agentPath: agentPath() });
+                                try {
+                                    await attachWorkspace(client, attached.target, { register: false });
+                                    const record = await startAttachedJob({
+                                        client,
+                                        workspaceId: attached.target.workspaceId,
+                                        workspace: config.name,
+                                        directory: config.dir,
+                                        host: attached.host.alias,
+                                        sessionID: sessionIDOf(context),
+                                        argv: exec.argv,
+                                        ...(exec.cwd === undefined ? {} : { cwd: exec.cwd }),
+                                        env: exec.env,
+                                        ...(exec.timeoutMs === undefined ? {} : { timeoutMs: exec.timeoutMs }),
+                                    });
+                                    return jsonResult(runOutput(config, attached.host, exec.argv, true, record.state, null, null, record.jobId, false, 'workspace'), {
+                                        host: attached.host.alias,
+                                        target: 'workspace',
+                                        jobId: record.jobId,
+                                        background: true,
+                                        attached: true,
+                                    });
+                                }
+                                catch (error) {
+                                    client.close();
+                                    throw error;
+                                }
+                            }
+                            const result = await withAttachedClient(attached.target, (client) => execAttached(client, attached.target, {
+                                argv: exec.argv,
+                                ...(exec.cwd === undefined ? {} : { cwd: exec.cwd }),
+                                env: exec.env,
+                                ...(exec.timeoutMs === undefined ? {} : { timeoutMs: exec.timeoutMs }),
+                                signal: context?.signal,
+                            }));
+                            return jsonResult(runOutput(config, attached.host, exec.argv, false, result.state, null, result, result.jobId, false, 'workspace'), {
+                                host: attached.host.alias,
+                                target: 'workspace',
+                                state: result.state,
+                                attached: true,
+                            });
+                        }
+                    }
                     if (background) {
                         await assertShellPermission(ctx, context, exec, { target: selected, background: true, sync: syncMode, excludes });
                         const started = await startBackground(context, config, host, exec, selected, { sync: syncMode, extra });
@@ -1070,7 +1195,10 @@ export default {
                         }, ['jobId', 'owner', 'target', 'host', 'commandLabel', 'state', 'stateLabel', 'runLabel', 'exitLabel']) },
                 }, ['jobs', 'items']),
                 async execute(_input, context) {
-                    const jobs = await registry.list(sessionIDOf(context));
+                    const sessionID = sessionIDOf(context);
+                    const jobs = [...(await registry.list(sessionID)), ...attachedJobList(sessionID)]
+                        .sort((left, right) => right.startedAt - left.startedAt)
+                        .slice(0, 50);
                     const rows = jobs.map((record) => ({
                         jobId: record.jobId,
                         owner: record.sessionID,
@@ -1156,6 +1284,23 @@ export default {
                         }, [`${path.dirname(target)}/*`]);
                     }
                     const progress = progressReporter(context);
+                    if (selected === 'workspace') {
+                        const attached = attachedOf(config);
+                        if (attached) {
+                            const file = await withAttachedClient(attached.target, (client) => receiveAttachedFile(client, attached.target, artifact, target, input.overwrite === true, context?.signal));
+                            return jsonResult({
+                                workspace: workspaceLabel(config),
+                                target: selected,
+                                host: attached.host.alias,
+                                artifact,
+                                replicaId: null,
+                                file: target,
+                                bytes: file.bytes,
+                                digest: file.digest,
+                                statusLabel: 'Verified',
+                            }, { host: attached.host.alias, bytes: file.bytes, digest: file.digest, attached: true });
+                        }
+                    }
                     const result = await withClient(host, context, (client) => downloadFile(client, {
                         workspaceId: config.name,
                         root: host.root,
@@ -1346,6 +1491,23 @@ export default {
                         });
                     }
                     const progress = progressReporter(context);
+                    if (selected === 'workspace') {
+                        const attached = attachedOf(config);
+                        if (attached) {
+                            const file = await withAttachedClient(attached.target, (client) => receiveAttachedFile(client, attached.target, remotePath, destination, input.overwrite === true, context?.signal));
+                            return jsonResult({
+                                workspace: workspaceLabel(config),
+                                target: selected,
+                                host: attached.host.alias,
+                                source: remotePath,
+                                replicaId: null,
+                                file: destination,
+                                bytes: file.bytes,
+                                digest: file.digest,
+                                statusLabel: 'Verified',
+                            }, { host: attached.host.alias, bytes: file.bytes, digest: file.digest, attached: true });
+                        }
+                    }
                     const result = await withClient(host, context, (client) => downloadFile(client, {
                         workspaceId: config.name,
                         root: host.root,
@@ -1437,6 +1599,49 @@ export default {
                         path: remotePath,
                         replicaId: replicaId ?? null,
                     });
+                    if (selected === 'workspace') {
+                        const attached = attachedOf(config);
+                        if (attached) {
+                            return withAttachedClient(attached.target, async (client) => {
+                                const file = await readAttached(client, attached.target, remotePath, context?.signal);
+                                let decoded;
+                                try {
+                                    decoded = decodeText(file.bytes);
+                                }
+                                catch (error) {
+                                    if (error instanceof AgentError && error.code === 'NOT_TEXT') {
+                                        throw new AgentError('NOT_TEXT', `not a UTF-8 text file; download it with tug_download target="workspace" remotePath=${JSON.stringify(remotePath)}`, false, { path: remotePath });
+                                    }
+                                    throw error;
+                                }
+                                const window = lineWindow(decoded.text, offset ?? 1, limit ?? REMOTE_READ_DEFAULT_LINES);
+                                return jsonResult({
+                                    workspace: workspaceLabel(config),
+                                    target: selected,
+                                    host: attached.host.alias,
+                                    path: remotePath,
+                                    replicaId: null,
+                                    size: file.bytes.length,
+                                    digest: file.digest,
+                                    totalLines: window.totalLines,
+                                    startLine: window.startLine,
+                                    endLine: window.endLine,
+                                    truncated: window.truncated,
+                                    nextOffset: window.nextOffset,
+                                    bom: decoded.bom,
+                                    lineEnding: decoded.lineEnding,
+                                    statusLabel: window.truncated ? 'Partial' : 'Read',
+                                    text: window.text,
+                                }, {
+                                    host: attached.host.alias,
+                                    target: selected,
+                                    bytes: file.bytes.length,
+                                    digest: file.digest,
+                                    attached: true,
+                                });
+                            });
+                        }
+                    }
                     const result = await withClient(host, context, async (client) => {
                         const fetched = await getRemoteBytes(client, {
                             workspaceId: config.name,
@@ -1478,10 +1683,11 @@ export default {
             });
             tools.add({
                 name: 'tug_write',
-                description: 'Write one UTF-8 text file into the session scratch space on a host. Scratch only: the managed tree is written only by sync. The publish is atomic (temporary file at mode 0600, fsync, rename or no-clobber hard link); overwrite=false refuses an existing path with DEST_EXISTS. The parent directory must already exist; create it with tug_run target="scratch" argv ["mkdir","-p",...]. Content is capped at 8 MiB and must be valid UTF-8 without NUL.',
+                description: 'Write one UTF-8 text file into the session scratch space or, with target="workspace" in an attached project, the attached source. Managed workspaces still use native write plus sync. The publish is atomic; overwrite=false refuses an existing path with DEST_EXISTS. The parent directory must already exist for scratch; an attached write creates parents.',
                 options: { codemode: false, permission: 'tug.write' },
                 input: schema({
                     host: string,
+                    target,
                     path: string,
                     content: string,
                     overwrite: boolean,
@@ -1495,6 +1701,7 @@ export default {
                     digest: string,
                     lines: { type: 'number' },
                     overwrite: boolean,
+                    mode: { type: ['string', 'null'] },
                     statusLabel: string,
                 }, ['workspace', 'target', 'host', 'path', 'bytes', 'digest', 'lines', 'overwrite', 'statusLabel']),
                 async execute(input, context) {
@@ -1521,7 +1728,8 @@ export default {
                     const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
                     const lines = countTextLines(content);
                     const overwrite = input.overwrite === true;
-                    const config = await workspaceOfTarget(ctx, context, 'scratch');
+                    const selected = targetOf(input) ?? 'scratch';
+                    const config = await workspaceOfTarget(ctx, context, selected);
                     const host = hostOf(config, input, 'transfer');
                     const endpoint = endpointIdentity(host.transport);
                     const preview = content.slice(0, PERMISSION_PREVIEW_CHARS);
@@ -1529,7 +1737,7 @@ export default {
                         `${host.alias}@${endpoint}:${host.root}:${remotePath}`,
                     ], {
                         workspace: workspaceLabel(config),
-                        target: 'scratch',
+                        target: selected,
                         host: host.alias,
                         path: remotePath,
                         bytes: bytes.length,
@@ -1539,6 +1747,49 @@ export default {
                         preview,
                         previewTruncated: content.length > PERMISSION_PREVIEW_CHARS,
                     });
+                    if (selected === 'workspace') {
+                        const attached = attachedOf(config);
+                        if (!attached) {
+                            throw new AgentError('INVALID_REQUEST', 'tug_write target="workspace" is only valid for an attached project; managed workspaces use native write plus sync');
+                        }
+                        const existing = await withAttachedClient(attached.target, async (client) => {
+                            try {
+                                return await readAttached(client, attached.target, remotePath, context?.signal);
+                            }
+                            catch (error) {
+                                if (error instanceof AgentError && error.code === 'NOT_FOUND')
+                                    return null;
+                                throw error;
+                            }
+                        });
+                        if (existing !== null && !overwrite)
+                            throw new AgentError('DEST_EXISTS', remotePath);
+                        const written = await withAttachedClient(attached.target, (client) => writeAttached(client, attached.target, remotePath, bytes, {
+                            overwrite: existing !== null,
+                            ...(existing === null ? {} : { expectedDigest: existing.digest, mode: existing.mode }),
+                            createParents: true,
+                            signal: context?.signal,
+                        }));
+                        return jsonResult({
+                            workspace: workspaceLabel(config),
+                            target: selected,
+                            host: attached.host.alias,
+                            path: remotePath,
+                            bytes: written.size,
+                            digest: written.digest,
+                            lines,
+                            overwrite,
+                            mode: written.mode ?? null,
+                            statusLabel: existing === null ? 'Written' : 'Overwritten',
+                        }, {
+                            host: attached.host.alias,
+                            target: selected,
+                            path: remotePath,
+                            bytes: written.size,
+                            digest: written.digest,
+                            attached: true,
+                        });
+                    }
                     const result = await withRemotePathLock(remotePathKey(host, remotePath), () => withClient(host, context, (client) => putRemoteBytes(client, {
                         workspaceId: config.name,
                         root: host.root,
@@ -1549,17 +1800,18 @@ export default {
                     })));
                     return jsonResult({
                         workspace: workspaceLabel(config),
-                        target: 'scratch',
+                        target: selected,
                         host: host.alias,
                         path: remotePath,
                         bytes: result.bytes,
                         digest: result.digest,
                         lines,
                         overwrite,
+                        mode: null,
                         statusLabel: overwrite ? 'Overwritten' : 'Written',
                     }, {
                         host: host.alias,
-                        target: 'scratch',
+                        target: selected,
                         path: remotePath,
                         bytes: result.bytes,
                         digest: result.digest,
@@ -1716,7 +1968,8 @@ export default {
                 async execute(input, context) {
                     if (typeof input.jobId !== 'string')
                         throw new AgentError('INVALID_REQUEST', 'jobId is required');
-                    const job = await registry.status(input.jobId, sessionIDOf(context));
+                    const sessionID = sessionIDOf(context);
+                    const job = attachedJobStatus(input.jobId, sessionID) ?? await registry.status(input.jobId, sessionID);
                     if (!job)
                         throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
                     return jsonResult(storedJobOutput(job));
@@ -1741,7 +1994,8 @@ export default {
                 async execute(input, context) {
                     if (typeof input.jobId !== 'string')
                         throw new AgentError('INVALID_REQUEST', 'jobId is required');
-                    const job = await registry.status(input.jobId, sessionIDOf(context));
+                    const sessionID = sessionIDOf(context);
+                    const job = attachedJobStatus(input.jobId, sessionID) ?? await registry.status(input.jobId, sessionID);
                     if (!job)
                         throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
                     await assertPermission(ctx, context, 'tug.job.cancel', [`${job.workspace}@${job.host}:${input.jobId}`], {
@@ -1749,7 +2003,9 @@ export default {
                         host: job.host,
                         jobId: input.jobId,
                     });
-                    const cancelled = await registry.cancel(input.jobId, sessionIDOf(context));
+                    const cancelled = await (attachedJobStatus(input.jobId, sessionID) !== null
+                        ? cancelAttachedJob(input.jobId, sessionID)
+                        : registry.cancel(input.jobId, sessionID));
                     if (!cancelled)
                         throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
                     return jsonResult(storedJobOutput(cancelled));
@@ -1774,6 +2030,8 @@ export default {
                 }, ['workspace', 'host', 'state', 'recovered', 'resultLabel', 'nextStep']),
                 async execute(input, context) {
                     const config = await workspaceOf(ctx, context);
+                    if (config.attached)
+                        throw new AgentError('WORKSPACE_ATTACHED', 'attached projects have no recovery: there is no journal');
                     const host = hostOf(config, input, 'workspace');
                     if (input.mode !== undefined && input.mode !== 'abort' && input.mode !== 'recover') {
                         throw new AgentError('INVALID_REQUEST', 'mode must be recover or abort');
@@ -1891,7 +2149,12 @@ export default {
                 },
             });
         });
-        return () => registry.cleanup();
+        const restoreAttached = await installAttachedTools(ctx, { assertPermission, agentPath: agentPath() });
+        return async () => {
+            await restoreAttached();
+            cleanupAttachedJobs();
+            await registry.cleanup();
+        };
     },
 };
 //# sourceMappingURL=index.js.map

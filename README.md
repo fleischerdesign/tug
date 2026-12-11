@@ -10,6 +10,12 @@ one versioned protocol, spoken to a small Rust agent through SSH stdio or an opt
 No rsync, no shell-script transport; SSH needs no listener, and the iroh connector is the only
 optional daemon.
 
+Tug has three root kinds: a **managed** replica tree it creates and synchronizes, a per-session
+**scratch** space with no source, and an **attached** source tree that stays on one node and is
+never copied. An attached project keeps the native `read`, `write`, `edit`, `glob`, `grep` and
+`shell` names; a pure route sends paths under the project or its remote root to Tug and every
+other path to the native local operation. There is no mount, no copy and no second transport.
+
 ## How it works
 
 ```
@@ -244,6 +250,14 @@ uses `tug_hosts` to inspect them and `tug_run` with `host: "auto"` plus tags to 
 there is no per-run switch in the UI.
 
 ## Guarantees
+
+Attached sources additionally guarantee that Tug never creates, deletes, renames or evicts the
+root; every operation checks the root identity; symlinks are reported, never traversed; and an
+attached overwrite publishes only against the digest read and an unchanged stat tuple. LSP, file
+watching, snapshot undo and session revert do not apply to an attached tree; a running build sees
+no coherence guarantee with an edit.
+
+
 
 - One writer for the managed tree: canonical → replica; conflicts cannot occur. `tug_write` and
   `tug_edit` write only scratch, at mode 0600.

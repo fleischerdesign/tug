@@ -86,6 +86,7 @@ Identifiers are strings.
 | `session.initialize` | C→A | handshake |
 | `session.shutdown` | C→A | graceful close |
 | `workspace.open` | C→A | register or read a replica root (`readOnly` never provisions) |
+| `workspace.attach` | C→A | register or open an attached source root (optional `workspace.attach@1`) |
 | `workspace.status` | C→A | generation, lock, recovery state |
 | `workspace.lease` | C→A | acquire the admin/recovery lock for one orphan journal |
 | `workspace.release` | C→A | release a claim or recovery lock |
@@ -133,7 +134,7 @@ The first control message MUST be `session.initialize`:
 ```json
 {"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
   "protocol":{"major":1,"minor":3},
-  "client":{"name":"tug","version":"0.17.1","instance":"8d1f…"},
+  "client":{"name":"tug","version":"0.18.0","instance":"8d1f…"},
   "capabilities":["workspace.sync@1","workspace.replicas@1","workspace.policy@1",
                   "exec@1","artifact@1"]
 }}
@@ -143,10 +144,10 @@ The result:
 
 ```json
 {"protocol":{"major":1,"minor":3},
- "agent":{"version":"0.17.1","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
+ "agent":{"version":"0.18.0","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
  "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
                  "workspace.replicas":1,"workspace.policy":1,"workspace.invariant@1":1,
-                 "exec":1,"artifact":1,"transfer":1},
+                 "workspace.attach@1":1,"exec":1,"artifact":1,"transfer":1},
  "limits":{"maxFrame":16777216,"maxChunk":1048576,"maxControl":1048576,"maxStreams":32,
            "maxManifestEntries":500000,"defaultLeaseMs":300000,
            "defaultMaxReplicas":4,"maxReplicasCap":16,"defaultReplicaIdleHours":168}}
@@ -162,6 +163,9 @@ Rules:
 - The controller requires `workspace.replicas@1`, `workspace.policy@1` and
   `workspace.invariant@1` at handshake. A 1.3 agent provides all three; a pre-1.3 agent refuses the
   required list, and the controller reports `UNSUPPORTED_PROTOCOL` after exactly one connection.
+- `workspace.attach@1` is optional and additive. It is never in a required list. A controller
+  checks it before an attached operation; a missing capability is `UNSUPPORTED_CAPABILITY` with
+  "upgrade tug-agent", never a fallback to `workspace.open` or a local copy.
 - Controller and agent are upgraded together. A rolling upgrade is not supported; a mismatch fails
   clearly instead of staging a journal under two contracts.
 - `installationId` is stable per agent installation (a file in the state directory). It identifies
@@ -225,6 +229,47 @@ Rules:
   missing state directory is created. A mismatch is `PLAN_STALE`. An approval describes the
   **base**; `ABSENT → READY` is the approved transition, not a stale base. An unmanaged adopt cannot
   be approved by a manifest token.
+
+### 6.1.1 Attached source registration (`workspace.attach@1`)
+
+`workspace.attach {workspaceId, root, register?, acceptDigest?}` →
+`{workspaceId, root, kind:"attached", state:"ATTACHED", rootIdentity, space:{freeBytes,totalBytes}}`.
+
+An attached workspace is a third root kind beside managed and scratch. It never owns the root:
+Tug creates, renames and deletes only its own `<stateRoot>/<workspaceId>/` directory, which holds
+`attached.json` (0600), `attach.lock`, `write.lock` and `pending/<owner>-<stream>.json`. `attached.json`
+is `{version:1,kind:"attached",root,rootIdentity:{dev,ino,birthNs?},attachedAt,installationId?}`;
+there is no origin, manifest, replica or journal.
+
+- `register:false` is the model-reachable path. `attached.json` must exist and name `root`; the
+  agent opens the root directory and compares `statx(fd,"",AT_EMPTY_PATH)` with the recorded
+  identity. Missing state is `WORKSPACE_UNKNOWN` ("not attached; run `tug attach add`"). A
+  different path is `ROOT_MISMATCH`.
+- `register:true` is CLI-only. It runs under `.registry.lock`, applies the same root guard as
+  scratch (never `/`, a system directory or home; canonical absolute; not created), and checks
+  every `state.json`, `scratch.json` and `attached.json` for overlap. The root must already exist
+  as a real directory; a missing root is `ROOT_MISMATCH {reason:"missing",reaccept:false}` and is
+  never created. An absent marker is written. The same root identity is idempotent; `Renumbered`
+  rewrites `dev`. An `Unverifiable` or `Replaced` identity returns `ROOT_MISMATCH {reaccept:true,
+  consentDigest}`; re-accepting with the same `acceptDigest` rewrites the identity. An id already
+  used by managed or scratch state is `WORKSPACE_ROOT_CONFLICT {kind}`.
+- Every attached `transfer.get`, `transfer.put` and `exec.start` opens the root and checks the
+  descriptor identity. A root mount swapped mid-operation is `ROOT_MISMATCH`. This descriptor
+  walk is attached-specific: managed and scratch roots keep their existing `safe_join` /
+  `safe_directory` walk in 0.18.0.
+- `workspace.open` with an attached id is `WORKSPACE_ATTACHED`; so are `workspace.lease`,
+  `replica.*`, `store.*`, `sync.*` and `artifact.open`. `workspace.list` entries gain
+  `kind:"managed"|"scratch"|"attached"`. `workspace.status` reports `state:"ATTACHED"` and the
+  identity comparison. `workspace.remove` takes `attach.lock` exclusively and non-blocking
+  (`WORKSPACE_BUSY` while an exec or transfer holds it shared), stages only the state directory
+  and never touches the root. The scratch TTL sweep skips any directory containing
+  `attached.json`.
+- `register:false` and `register:true` replay `pending/` only while they can take `attach.lock`
+  exclusively; a live exec or transfer holds it shared and the replay is skipped. Journal names
+  include the session owner, so two connections on one workspace never overwrite each other.
+  A temp file is checked first by name and recorded inode/dev and unlinked when it matches; a
+  missing temp or a completed rename then drops the entry. Pending entries contain
+  `{parent,name,temp,ino,dev}`; `parent`/`name` name the target.
 
 ### 6.2 Generation
 
@@ -1206,6 +1251,11 @@ repaired, sweepSkipped?}`.
   once. It is always present and `0` when the replica was clean. `sweepSkipped` is present only
   when non-empty and reports the same retained or failed sweep entries as `sync.commit`.
 - `argv` is an array of strings; v1 has no shell mode. `cwd` is relative to the replica root.
+- On an attached workspace `claimId` is `INVALID_REQUEST`. The agent opens `root` as a directory,
+  checks its identity, opens `cwd` by an `openat(O_NOFOLLOW)` walk, keeps `attach.lock` shared
+  until the job is terminal, changes the child directory with `fchdir` in `pre_exec`, sets `PWD`
+  to the root-relative `cwd`, and reports no `replicaId`. `env` is the declared environment only
+  (`env_clear` then those entries); `HOME`, `PATH`, `LANG` and `TZ` are not added implicitly.
 - With `claimId`, the agent requires the claim, no journal, a manifest matching
   `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching
   `expectedGeneration` when given (`GENERATION_MISMATCH`), and a clean drift verification (unless a
@@ -1262,8 +1312,18 @@ repaired, sweepSkipped?}`.
 Paths obey §7.5. A symlink is rejected unless `follow:true`, which the agent refuses for links
 outside the workspace. The controller verifies the digest itself.
 
-`transfer.put {workspaceId, path, size, digest, overwrite}` → `{streamId}`; DATA frames;
-`stream.end` verifies size and digest, fsyncs the temporary file and publishes it atomically.
+`transfer.put {workspaceId, path, size, digest, overwrite, expectedDigest?, mode?, createParents?}`
+→ `{streamId}`; DATA frames; `stream.end` verifies size and digest, fsyncs the temporary file and
+publishes it atomically. On an attached workspace `replicaId` is `INVALID_REQUEST` for
+`transfer.get`; `transfer.put` adds `expectedDigest`, `mode` (octal string ≤ 0777) and
+`createParents`. An attached overwrite requires `expectedDigest`; without it `INVALID_REQUEST`.
+The temp file is created next to the target, journaled, and published under `write.lock` only
+after the root path, target tuple and digest still match, and the prepared parent fd still has the
+same dev/ino as the parent held at upload start. Metadata is preserved or refused:
+hardlink, foreign owner, special mode and non-preservable xattrs are `UNSUPPORTED_METADATA`.
+The result adds `mode` and `previousDigest` where applicable; `transfer.get` adds `mode` and
+`mtimeMs`. A no-clobber publish retries a failed temp unlink; if it still fails, the write is
+still reported as published and the journal is kept so a later replay removes the temp.
 `overwrite:false` uses an atomic no-clobber link and returns `DEST_EXISTS` if the target appeared.
 `transfer.get {workspaceId, path, replicaId?}` hashes and streams one regular file; symlinks and
 special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. All three methods require a
@@ -1294,7 +1354,7 @@ Codes: `INVALID_FRAME`, `INVALID_REQUEST`, `NOT_INITIALIZED`, `UNSUPPORTED_PROTO
 `BLOB_MISSING`, `BLOB_CORRUPT`, `DISK_FULL`, `PERMISSION_DENIED`, `RESOURCE_EXHAUSTED`,
 `OPERATION_UNKNOWN`, `CANCELLED`, `INTERNAL`, `REPLICA_POOL_EXHAUSTED`, `REPLICA_UNKNOWN`,
 `MANIFEST_MISMATCH`, `STORE_CORRUPT`, `OWNERSHIP_REQUIRED`, `NAME_COLLISION`, `ROOT_MISMATCH`,
-`STATE_TOO_OLD`, `STATE_TOO_NEW`.
+`STATE_TOO_OLD`, `STATE_TOO_NEW`, `WORKSPACE_ATTACHED`, `CONTENT_CHANGED`.
 
 Structured details are additive and ignored by old clients:
 `REPLICA_POOL_EXHAUSTED` carries `{holders:[{replicaId,owner,operationId,since}],maxReplicas}`,
@@ -1303,6 +1363,8 @@ Structured details are additive and ignored by old clients:
 `OWNERSHIP_REQUIRED` carries `{replicaId, matcherDigest, baseManifestDigest, foreignDigest, count,
 paths:[{path,type,action}] (at most 100, sorted by path bytes), truncated}`; the full list is
 available through `sync.planPage kind:"foreign"` while the transaction is `planned`.
+`WORKSPACE_ATTACHED` refuses a managed method on an attached root. `CONTENT_CHANGED` carries
+`{path, expected, actual?}` and refuses an attached overwrite whose read digest no longer matches.
 `NAME_COLLISION` carries `{paths:[a,b], fold:"case"|"normalization"}` and `ROOT_MISMATCH` carries
 `{root, replicaId?, expected?, actual?, reaccept, consentDigest?}` for an identity mismatch.
 `expected`/`actual` are the recorded and current root identities; `reaccept:true` is only

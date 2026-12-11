@@ -97,6 +97,22 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
   `removed:false` and, with `dryRun:false`, collects its crashed state tombstone; root trash needs
   a registered root and is not guessed.
 
+## Attached
+
+An attached id has one durable marker, `attached.json`, and two locks.
+
+```
+UNREGISTERED --attach register:true--> ATTACHED
+ATTACHED --remove(attach.lock exclusive)--> .remove-<id>@<stamp> --delete--> UNREGISTERED
+ATTACHED --root identity mismatch--> ROOT_MISMATCH (reaccept only for Unverifiable/Replaced)
+ATTACHED --root replaced/missing--> ROOT_MISMATCH (never re-accepted when missing)
+```
+
+`ATTACHED` has no generation, manifest, claim, journal, replica or store. `attach.lock` is shared
+by every exec and transfer until terminal; remove is the exclusive non-blocking holder. `write.lock`
+serializes publications. `pending/<owner>-<stream>.json` is the crash journal; replay takes `attach.lock` exclusively and never touches a live upload's temp. An attached root is never
+created, moved or deleted; remove stages only the state directory.
+
 ## Ownership
 
 ```
