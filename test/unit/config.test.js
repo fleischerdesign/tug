@@ -23,6 +23,8 @@ import {
   loadSessionConfig,
   saveConfigDocuments,
   saveDefaults,
+  saveHostAttachment,
+  saveHostAttachmentRoot,
 } from '../../dist/config.js';
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-config-'));
@@ -122,6 +124,44 @@ describe('split configuration validation (CFG-01…CFG-08)', () => {
     }
     const { directory, configDir } = writeSplit({ only: ['/a', 1] });
     assert.throws(() => loadConfig(directory, { configDir }), /must be a non-empty string/);
+  });
+});
+
+describe('attachment secondary roots', () => {
+  test('parses named roots and preserves them when the primary root is re-added', () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'attachment-roots-config-'));
+    writeJson(path.join(configDir, 'hosts.json'), {
+      version: 1,
+      hosts: {
+        worker: {
+          ssh: 'u@h',
+          allow: ['attach'],
+          attachments: { aosp: { root: '/srv/aosp', roots: { out: '/fast/aosp-out' } } },
+        },
+      },
+    });
+    const host = loadHostsOnlyConfig(tmp, { configDir }).hosts.worker;
+    assert.deepEqual(host.attachments.aosp, { root: '/srv/aosp', roots: { out: '/fast/aosp-out' } });
+    saveHostAttachment('worker', 'aosp', '/srv/aosp', { configDir });
+    assert.deepEqual(loadHostsOnlyConfig(tmp, { configDir }).hosts.worker.attachments.aosp.roots, { out: '/fast/aosp-out' });
+    saveHostAttachmentRoot('worker', 'aosp', 'cache', '/fast/cache', { configDir });
+    assert.deepEqual(loadHostsOnlyConfig(tmp, { configDir }).hosts.worker.attachments.aosp.roots, {
+      out: '/fast/aosp-out',
+      cache: '/fast/cache',
+    });
+    saveHostAttachmentRoot('worker', 'aosp', 'cache', null, { configDir });
+    assert.deepEqual(loadHostsOnlyConfig(tmp, { configDir }).hosts.worker.attachments.aosp.roots, { out: '/fast/aosp-out' });
+  });
+
+  test('refuses a malformed root name or relative root', () => {
+    for (const roots of [{ 'Bad Name': '/fast/out' }, { out: 'relative' }, { out: '' }]) {
+      const configDir = fs.mkdtempSync(path.join(tmp, 'attachment-roots-bad-'));
+      writeJson(path.join(configDir, 'hosts.json'), {
+        version: 1,
+        hosts: { worker: { ssh: 'u@h', allow: ['attach'], attachments: { aosp: { root: '/srv/aosp', roots } } } },
+      });
+      assert.throws(() => loadHostsOnlyConfig(tmp, { configDir }), /root name|absolute/);
+    }
   });
 });
 

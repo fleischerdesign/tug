@@ -88,6 +88,8 @@ export class SupervisedJobRegistry {
             ...(input.target === undefined ? {} : { target: input.target }),
             ...(input.attachment === undefined ? {} : { attachment: input.attachment }),
             ...(input.attachedRoot === undefined ? {} : { attachedRoot: input.attachedRoot }),
+            ...(input.attachedRootName === undefined ? {} : { attachedRootName: input.attachedRootName }),
+            ...(input.attachedRoots === undefined ? {} : { attachedRoots: input.attachedRoots }),
             host: jobHostOf(input.host),
             argv: [...input.argv],
             ...(input.cwd === undefined ? {} : { cwd: input.cwd }),

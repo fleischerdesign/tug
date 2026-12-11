@@ -129,14 +129,37 @@ A host registry entry may expose named attached trees:
   "worker": {
     "ssh": "user@worker",
     "allow": ["workspace", "transfer", "attach"],
-    "attachments": { "aosp": { "root": "/srv/aosp" } }
+    "attachments": {
+      "aosp": {
+        "root": "/srv/aosp",
+        "roots": { "out": "/fast/aosp-out", "ccache": "/fast/ccache" }
+      }
+    }
   }
 }
 ```
 
-The root is absolute and remote. `tug attach add <host> <name> <root>` records it and registers
-the root with the agent; `tug attach accept` re-accepts an identity mismatch with the consent
-digest; `tug attach remove` unregisters the state and the name, never the root.
+The primary `root` and every secondary `roots.<name>` are absolute and remote. `tug attach add
+<host> <name> <root>` records the primary; `tug attach add-root <host> <name> <root-name> <root>`
+records one secondary. Each root is a separate agent registration with its own identity, and
+`tug attach accept-root <host> <name> <root-name> --digest <consentDigest>` re-accepts only that
+root. `tug attach remove-root <host> <name> <root-name>` removes only the registration. `tug attach
+remove <host> <name>` removes the secondary registrations first and then the attachment; none of
+these commands touches a remote root. `tug attach list` prints the primary and every secondary as
+`<alias>:<attachment> <root>` and `<alias>:<attachment>@<root-name> <root>`.
+
+The name set is the source of truth: `workspace.attach@2` sends the configured names and paths and
+the agent refuses a set that differs from its registry, never merging it. A project with configured
+secondary roots needs an agent that advertises `workspace.attach@2`; a 1.4 agent that advertises
+only `@1` is used for the primary root but refuses secondary roots with `UNSUPPORTED_CAPABILITY`.
+Upgrading the agent does not change a primary-only project's `attached.json`, approvals or routing.
+
+Secondary roots are registered human-only, like the primary. Each must be a real directory and
+must not overlap any managed, scratch or attached registration (equality, parent/child or a
+sibling root of the same attachment): the registration is `WORKSPACE_ROOT_CONFLICT`. A replaced or
+renamed secondary root reports `ROOT_MISMATCH` for that root alone; operations on the primary and
+other roots keep working. `attach.lock` on the attachment protects every root against a concurrent
+remove/remove-root; `write.lock` is per attachment.
 
 A project selects one attached tree instead of managed host roots. The values below are examples only, not product defaults: `env.PATH` and the `rg`/`find` search clauses describe one project's choice, and Tug ships no built-in tools or PATH value.
 
@@ -177,7 +200,15 @@ returns the partial result instead of an error. Results are in traversal order, 
 mtime order. A 0 exit is not required after a cancellation.
 
 `tug status` does not report local files shadowed by the attached tree. Paths under D still route
-to the attachment; the omission is reporting-only. The native `patch` tool is refused for remote
+to the attachment; the omission is reporting-only. A path under a configured secondary root routes
+to that root, and every result names both host and root. The permission key is
+`tug:<alias>/<attachment>/<rel>` for the primary root and
+`tug:<alias>/<attachment>@<root>/<rel>` for a secondary root; the root itself is `.`. A symlink
+that leaves one root is followed only when it lands in another registered root of the same
+attachment: the agent reports `PATH_UNSAFE` with `resolved` and `resolvedRoot`, and the wrapper
+asks again with the secondary key before following exactly once. A symlink to any other place stays
+`PATH_UNSAFE` without `resolved`. `resolvedRoot` is absent for a same-root resolution and for the
+primary root, so a primary-only path payload is unchanged. The native `patch` tool is refused for remote
 paths; use `write`/`edit` or the shell.
 
 A session lookup or config failure fails closed only when the project source is attached, or when

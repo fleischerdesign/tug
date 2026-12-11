@@ -42,11 +42,21 @@ their existing `safe_join`/`safe_directory` walk. The agent never
 traverses or replaces a symlink; it reports `PATH_UNSAFE {reason:"symlink", target, resolved?}`
 and the controller follows a root-contained `resolved` exactly once. An attached write is
 digest-bound and metadata-preserving or refused. The attached root is never owned or deleted by
-Tug; `workspace.remove` stages only `attached.json`'s state directory.
+Tug; `workspace.remove` stages only state directories.
 
-Native-name wrappers use `tug:<endpoint>/<attachment>/<rel>` for `tug.read` and `tug.write`, and
-`tug.run` plus the exact `shell` command for remote execution, matching `tug_run`. Registration and
-binding are human-only CLI operations; no model-facing tool key exists for them.
+A link may cross from one registered root of the same attachment into another. The agent reports
+`PATH_UNSAFE {resolved, resolvedRoot}` only when the final hop lands in a registered root; the
+controller asks the permission question again with `tug:<endpoint>/<attachment>@<root>/<rel>`
+before its single retry. A hop to any unregistered location, a dangling link or a loop has no
+`resolved`. Every root is opened with its own `Root::open_checked`, so a replaced secondary root is
+`ROOT_MISMATCH` for that root and cannot take the primary root down. `attach.lock` on the
+attachment is shared by every exec and transfer on every root; remove and remove-root take it
+exclusively. `write.lock` is per attachment.
+
+Native-name wrappers use `tug:<endpoint>/<attachment>/<rel>` for the primary root,
+`tug:<endpoint>/<attachment>@<root>/<rel>` for a secondary root, and `tug.run` plus the exact
+`shell` command for remote execution, matching `tug_run`. Registration, re-acceptance and removal
+of every root are human-only CLI operations; no model-facing tool key exists for them.
 
 
 

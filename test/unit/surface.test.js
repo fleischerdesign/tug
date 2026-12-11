@@ -60,7 +60,7 @@ describe('surface table integrity', () => {
       [...SURFACE_TOOL_NAMES].sort(),
       'the table and the tool list agree',
     );
-    assert.equal(SURFACE_ROWS.some((row) => row.rootKind === 'attached-root'), false, 'attached-root is a Slice 4 placeholder');
+    assert.ok(SURFACE_ROWS.some((row) => row.rootKind === 'attached-root'), 'secondary roots have surface rows');
   });
 
   test('dimensions and codes are from the existing vocabulary', () => {
@@ -239,8 +239,27 @@ describe('surface table integrity', () => {
       assert.ok(instruction.includes(row.tool), `instruction does not name ${row.tool}`);
       assert.ok(instruction.includes(row.code), `instruction does not name ${row.code}`);
     }
-    assert.ok(instruction.includes('workspace.attach@1'));
+    assert.ok(instruction.includes('workspace.attach@2'));
     assert.ok(instruction.includes('UNSUPPORTED_CAPABILITY'));
+  });
+
+  test('the attached instruction names secondary roots and their permission keys', () => {
+    const values = {
+      host: 'worker',
+      root: '/remote/tree',
+      directory: '/workspace/project',
+      attachment: 'aosp',
+      roots: [{ name: 'out', root: '/fast/aosp-out' }, { name: 'ccache', root: '/fast/ccache' }],
+    };
+    const instruction = attachedSurfaceInstruction(values);
+    assert.ok(instruction.length <= 2000, `instruction is ${instruction.length} characters`);
+    assert.match(instruction, /Seconda(?:ry|ries) roots/);
+    assert.match(instruction, /tug:worker\/aosp@out\//);
+    assert.match(instruction, /tug:worker\/aosp@ccache\//);
+    assert.match(instruction, /\/fast\/aosp-out/);
+    assert.ok(SURFACE_ROWS.some((row) => row.rootKind === 'attached-root' && row.tool === 'read'));
+    assert.ok(SURFACE_ROWS.some((row) => row.rootKind === 'attached-root' && row.tool === 'shell'));
+    assert.ok(SURFACE_ROWS.some((row) => row.rootKind === 'attached-root' && row.tool === 'patch' && row.code === 'ROUTE_UNSUPPORTED'));
   });
 });
 

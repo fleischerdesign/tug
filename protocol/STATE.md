@@ -99,19 +99,30 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 
 ## Attached
 
-An attached id has one durable marker, `attached.json`, and two locks.
+An attachment has one primary durable marker, `attached.json`, and zero or more named secondary
+markers `<workspaceId>@<name>/attached.json`. All of them use the same schema with
+`kind:"attached"` or `kind:"attached-root"`. The attachment directory holds `attach.lock`,
+`write.lock` and `pending/`; secondary directories hold only their marker.
 
 ```
 UNREGISTERED --attach register:true--> ATTACHED
-ATTACHED --remove(attach.lock exclusive)--> .remove-<id>@<stamp> --delete--> UNREGISTERED
-ATTACHED --root identity mismatch--> ROOT_MISMATCH (reaccept only for Unverifiable/Replaced)
-ATTACHED --root replaced/missing--> ROOT_MISMATCH (never re-accepted when missing)
+ATTACHED --attach rootName register:true--> ATTACHED + ROOT(name)
+ROOT(name) --root identity mismatch--> ROOT_MISMATCH (reaccept only for Unverifiable/Replaced)
+ATTACHED --remove rootName(attach.lock exclusive)--> ROOT(name) removed
+ATTACHED --remove(attach.lock exclusive)--> remove children, then .remove-<id>@<stamp> --delete--> UNREGISTERED
 ```
 
 `ATTACHED` has no generation, manifest, claim, journal, replica or store. `attach.lock` is shared
-by every exec and transfer until terminal; remove is the exclusive non-blocking holder. `write.lock`
-serializes publications. `pending/<owner>-<stream>.json` is the crash journal; replay takes `attach.lock` exclusively and never touches a live upload's temp. An attached root is never
-created, moved or deleted; remove stages only the state directory.
+by every exec and transfer on every root until terminal; remove and remove-root are the exclusive
+non-blocking holders. `write.lock` serializes publications for the whole attachment. Each root is
+opened with `Root::open_checked` against its own identity; a replaced secondary root reports
+`ROOT_MISMATCH` for that root while the primary root keeps serving. `pending/<owner>-<stream>.json`
+carries an optional `root` name; replay takes `attach.lock` exclusively and never touches a live
+upload's temp. `tug attach add-root` confirms only the new root and requires the primary identity to
+compare `Same`/`Renumbered`; `accept-root` uses the consent digest for that secondary state path.
+The root guard, overlap reservation and `WORKSPACE_ROOT_CONFLICT` apply to every registry entry, so
+a managed or attached root inside another root is refused. An attached root is never created,
+moved or deleted; remove stages only state directories, children first.
 
 ## Ownership
 

@@ -416,6 +416,28 @@ describe('CLI attached status through a local transport', { skip: !fs.existsSync
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, /processes: unavailable \(attached projects have no replica pool\)/);
 
+    // A secondary root is a separate registration and a separate list line.
+    const secondary = path.join(root, 'secondary');
+    fs.mkdirSync(secondary);
+    const addRoot = run(['attach', 'add-root', 'local', 'aosp', 'out', secondary, '--config-dir', configDir], root);
+    assert.equal(addRoot.status, 0, addRoot.stderr);
+    const listed = run(['attach', 'list', '--config-dir', configDir], root);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.match(listed.stdout, new RegExp(`local:aosp@out ${secondary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    const configWithRoot = JSON.parse(fs.readFileSync(path.join(configDir, 'hosts.json'), 'utf8'));
+    assert.deepEqual(configWithRoot.hosts.local.attachments.aosp.roots, { out: secondary });
+    const rootStatus = run(['status', '--host', 'local', '--json', '--config-dir', configDir]);
+    assert.equal(rootStatus.status, 0, rootStatus.stderr);
+    const rootValue = JSON.parse(rootStatus.stdout);
+    assert.deepEqual(rootValue.roots.map((entry) => entry.rootName), ['out']);
+    assert.equal(rootValue.roots[0].root, secondary);
+    const removeRoot = run(['attach', 'remove-root', 'local', 'aosp', 'out', '--config-dir', configDir], root);
+    assert.equal(removeRoot.status, 0, removeRoot.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(configDir, 'hosts.json'), 'utf8')).hosts.local.attachments.aosp.roots, undefined);
+    assert.equal(fs.existsSync(secondary), true, 'remove-root deleted the root');
+    const listedAfter = run(['attach', 'list', '--config-dir', configDir], root);
+    assert.doesNotMatch(listedAfter.stdout, /aosp@out/);
+
     // A replaced root keeps reporting the attachment with an identity label instead of crashing.
     fs.rmSync(remoteRoot, { recursive: true, force: true });
     fs.mkdirSync(remoteRoot);

@@ -9,9 +9,9 @@ import { agentPathOverride, assertNoRemovedEnvironment } from './env.js';
 import { TUG_VERSION } from './version.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
-import { attachRemove, attachWorkspace, attachedTarget, connectAttached, probeAttached, statusKind } from './attached.js';
+import { attachRemove, attachRoot, attachWorkspace, attachedTarget, connectAttached, probeAttached, statusKind } from './attached.js';
 export { statusKind } from './attached.js';
-import { initAttachedProject, saveHostAttachment } from './config.js';
+import { initAttachedProject, saveHostAttachment, saveHostAttachmentRoot } from './config.js';
 import { processOwner } from './protocol/claim.js';
 import { inspectProcesses, unavailableProcessReport } from './processes.js';
 import { scratchConfig } from './scratch.js';
@@ -402,6 +402,9 @@ async function cmdAttach(parsed) {
         for (const [alias, host] of Object.entries(config.hosts)) {
             for (const [name, attachment] of Object.entries(host.attachments ?? {})) {
                 process.stdout.write(`${alias}:${name} ${attachment.root}\n`);
+                for (const [rootName, root] of Object.entries(attachment.roots ?? {})) {
+                    process.stdout.write(`${alias}:${name}@${rootName} ${root}\n`);
+                }
             }
         }
         return;
@@ -416,6 +419,64 @@ async function cmdAttach(parsed) {
     const host = config.hosts[alias];
     if (!host)
         throw new TugError('usage', `unknown host ${alias}`);
+    if (subcommand === 'add-root') {
+        const name = parsed.positional[3];
+        const root = parsed.positional[4];
+        if (typeof name !== 'string' || name.length === 0)
+            throw new TugError('usage', 'attach add-root needs a root name');
+        if (typeof root !== 'string' || root.length === 0)
+            throw new TugError('usage', 'attach add-root needs a remote root');
+        if (!host.attachments?.[attachment])
+            throw new TugError('usage', `host ${alias} has no attachment ${attachment}`);
+        const target = attachedTarget(host, attachment);
+        const client = await connectAttached(target, connectOptions(host, parsed.flags));
+        try {
+            const result = await attachRoot(client, target, name, root);
+            saveHostAttachmentRoot(alias, attachment, name, root, options);
+            process.stdout.write(`attached ${alias}:${attachment}@${name} at ${result.root}\n`);
+        }
+        finally {
+            client.close();
+        }
+        return;
+    }
+    if (subcommand === 'accept-root') {
+        const name = parsed.positional[3];
+        const digest = parsed.flags.get('digest');
+        if (typeof name !== 'string' || name.length === 0)
+            throw new TugError('usage', 'attach accept-root needs a root name');
+        if (typeof digest !== 'string' || digest.length === 0)
+            throw new TugError('usage', 'attach accept-root needs --digest <consentDigest>');
+        const root = host.attachments?.[attachment]?.roots?.[name];
+        if (root === undefined)
+            throw new TugError('usage', `${alias}:${attachment} has no root ${name}`);
+        const target = attachedTarget(host, attachment);
+        const client = await connectAttached(target, connectOptions(host, parsed.flags));
+        try {
+            const result = await attachRoot(client, target, name, root, digest);
+            process.stdout.write(`accepted ${alias}:${attachment}@${name} at ${result.root}\n`);
+        }
+        finally {
+            client.close();
+        }
+        return;
+    }
+    if (subcommand === 'remove-root') {
+        const name = parsed.positional[3];
+        if (typeof name !== 'string' || name.length === 0)
+            throw new TugError('usage', 'attach remove-root needs a root name');
+        const target = attachedTarget(host, attachment);
+        const client = await connectAttached(target, connectOptions(host, parsed.flags));
+        try {
+            await attachRemove(client, target, name);
+        }
+        finally {
+            client.close();
+        }
+        saveHostAttachmentRoot(alias, attachment, name, null, options);
+        process.stdout.write(`removed ${alias}:${attachment}@${name}\n`);
+        return;
+    }
     if (subcommand === 'add') {
         const root = parsed.positional[3];
         if (typeof root !== 'string' || root.length === 0)
@@ -461,7 +522,7 @@ async function cmdAttach(parsed) {
         process.stdout.write(`removed ${alias}:${attachment}\n`);
         return;
     }
-    throw new TugError('usage', 'attach supports list, add, accept and remove');
+    throw new TugError('usage', 'attach supports list, add, accept, remove, add-root, accept-root and remove-root');
 }
 async function cmdDoctor(parsed) {
     const config = configOf(parsed.flags);
@@ -575,6 +636,9 @@ async function cmdAttachedStatus(config, host, parsed, wantProcesses) {
         }
         if (typeof value.identity === 'string')
             process.stdout.write(`identity: ${value.identity}\n`);
+        for (const root of value.roots ?? []) {
+            process.stdout.write(`root ${target.attachment}@${root.rootName}: ${root.root} identity ${root.identity}\n`);
+        }
         if (value.space !== undefined) {
             process.stdout.write(`space: ${value.space.freeBytes} free / ${value.space.totalBytes} total\n`);
         }
@@ -1418,6 +1482,7 @@ function printHelp() {
         '  tug doctor [--host <alias>] [--agent-path PATH]',
         '  tug hosts [--tag a,b] [--json]',
         '  tug attach list | add <host> <attachment> <root> | accept <host> <attachment> --digest <consent> | remove <host> <attachment>',
+        '  tug attach add-root <host> <attachment> <name> <root> | accept-root <host> <attachment> <name> --digest <consent> | remove-root <host> <attachment> <name>',
         '  tug status --host <alias> [--processes] [--json]',
         '               --processes scans /proc and reports processes in replicas without a held claim',
         '  tug recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',

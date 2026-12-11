@@ -69,13 +69,13 @@ scope itself is stored in the project file.
 | I11 | Ownership is a name, not an inode | byte-exact managed path; inode only guards a planned delete and the root |
 | A1 | Tug never creates, deletes, renames or evicts an attached root, or any path not named by a write, except its own journaled temp files | attached registration; transfer/exec; remove stages only the state directory |
 | A2 | Every attached operation acts on a root fd whose identity matched the registration; a write re-checks path <-> fd before publishing | `Root::open_checked`, `write.lock` |
-| A3 | The agent never traverses or replaces a symlink; file tools follow an agent-reported, root-contained resolution once | `fsat` walk; `PATH_UNSAFE.resolved` |
+| A3 | The agent never traverses or replaces a symlink; file tools follow an agent-reported resolution once, and a cross-root hop must land in a registered root of the same attachment | `fsat` walk; `PATH_UNSAFE.resolved`/`resolvedRoot` |
 | A4 | An attached overwrite publishes only on the expected digest, an unchanged stat tuple, the same parent directory fd and preservable metadata; otherwise nothing changes | attached `transfer.put` |
-| A5 | Tug writes to one attached root are linearizable | `write.lock` |
-| A6 | Only a human registers, re-accepts or detaches an attached root | `tug attach add/accept/remove` |
-| A7 | Under the native names a session sees exactly one tree: its project's source | plugin route in `src/plugin/route.ts` |
+| A5 | Tug writes to one attachment are linearizable across all its roots | attachment `write.lock` |
+| A6 | Only a human registers, re-accepts or detaches an attached root | `tug attach add/accept/remove, add-root/accept-root/remove-root` |
+| A7 | Under the native names a session sees exactly one tree: its project's source, with named secondary roots addressed as part of it | plugin route in `src/plugin/route.ts` |
 
-A1–A7 are attached-specific. Managed and scratch roots keep their existing `safe_join` and
+Each A1–A7 invariant holds per registered root. Managed and scratch roots keep their existing `safe_join` and
 `safe_directory` walk in 0.18.0; the attached descriptor walk does not replace them.
 
 ## 4. Components
@@ -295,6 +295,18 @@ keeps `attach.lock` shared until the job is terminal and passes only the declare
 The controller wrapper routes native `shell` by `workdir`; a local command needs a `workdir`
 outside the project. One command runs on exactly one host.
 
+An attachment may also have named secondary roots. Each is a separate `attached-root` registry
+entry with its own identity; the primary marker is unchanged. The configured name→path set is sent
+on every `workspace.attach@2` and the agent refuses a different set. A path under a secondary root
+routes there for the native file tools and shell `workdir`; the result names host and root, and
+the permission key becomes `tug:<host>/<attachment>@<root>/<rel>`. A symlink may leave one root
+only when its target lands in another registered root of the same attachment; the agent reports
+`PATH_UNSAFE` with `resolved`/`resolvedRoot`, and the wrapper asks with the secondary key before
+following once. `resolvedRoot` is absent for same-root and primary hops. `cwd` stays in the
+primary root. A replaced secondary root is `ROOT_MISMATCH` for that root alone; the attachment's
+`attach.lock` protects every root against remove/remove-root, while `write.lock` is per
+attachment.
+
 
 
 - An attached background job uses the same detached supervisor with `target:"attached"` and the
@@ -438,11 +450,11 @@ fails the job by name.
 when it may not, which stable code and alternative apply. Its rows are
 `(tool, rootKind, target, hostAllow, capability) -> ok | refused(code, alternative)`:
 
-- `rootKind` is `managed`, `attached`, `scratch`, `projectless` or the reserved `attached-root`
+- `rootKind` is `managed`, `attached`, `scratch`, `projectless` or `attached-root`
   (secondary attached roots, Slice 4).
 - `target` is `workspace`, `scratch` or `-` for a tool without that parameter.
 - `hostAllow` is the result of the operation's host allowlist, or `-` when the tool does not ask.
-- `capability` is whether the optional `workspace.attach@1` capability is present, or `-`.
+- `capability` is whether the optional `workspace.attach@2` capability is present, or `-`.
 
 The table generates four consumers: the runtime refusal where the decision is plugin-level, the
 complete `tug_status.surface` list (stably sorted, additive in the tool result and `tug status

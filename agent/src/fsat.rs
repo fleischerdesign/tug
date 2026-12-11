@@ -257,6 +257,47 @@ impl Root {
     }
 }
 
+/// One opened root in an attachment. `name` is `None` for the primary root.
+pub struct RootMount {
+    pub name: Option<String>,
+    pub root: Root,
+}
+
+/// Every valid root of one attachment. Secondary roots that fail their own identity check are
+/// omitted: an operation on the primary root must still work, while an explicit operation on a
+/// broken secondary root fails when it opens that root.
+pub struct RootSet {
+    pub mounts: Vec<RootMount>,
+}
+
+impl RootSet {
+    #[allow(dead_code)]
+    pub fn primary(&self) -> Option<&Root> {
+        self.mounts
+            .iter()
+            .find(|mount| mount.name.is_none())
+            .map(|mount| &mount.root)
+    }
+
+    pub fn named(&self, name: Option<&str>) -> Option<&Root> {
+        self.mounts
+            .iter()
+            .find(|mount| mount.name.as_deref() == name)
+            .map(|mount| &mount.root)
+    }
+
+    /// The registered root containing an absolute target, with a root-relative path.
+    fn find_absolute(&self, target: &Path) -> Option<(Option<String>, String)> {
+        let normalized = normalize_absolute(target)?;
+        for mount in &self.mounts {
+            if let Some(relative) = relative_to_root(&mount.root.path, &normalized) {
+                return Some((mount.name.clone(), relative));
+            }
+        }
+        None
+    }
+}
+
 fn identity_of(metadata: &Metadata) -> RootIdentity {
     RootIdentity {
         dev: metadata.dev(),
@@ -528,8 +569,131 @@ fn relative_to_root(root: &Path, target: &Path) -> Option<String> {
 }
 
 /// Resolve a link target to a canonical root-relative path by walking the chain without
-/// following any link in the operation itself. `None` means the chain escapes or dangles.
+/// following any link in the operation itself. A hop that leaves the current root is accepted
+/// only when it lands in another registered root of the same attachment; the returned name is
+/// the final root (`None` for the primary). `None` means the chain escapes or dangles.
 fn resolve_chain(
+    roots: &RootSet,
+    root_name: Option<&str>,
+    link_rel: &str,
+    target: &str,
+    suffix: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> Option<(Option<String>, String)> {
+    if depth > MAX_SYMLINK_HOPS {
+        return None;
+    }
+    let (next_root, joined) = if target.starts_with('/') {
+        roots.find_absolute(Path::new(target))?
+    } else {
+        let base: Vec<String> = {
+            let mut parts: Vec<String> = link_rel.split('/').map(ToString::to_string).collect();
+            parts.pop();
+            parts
+        };
+        (root_name.map(ToString::to_string), normalize_relative(&base, target)?)
+    };
+    let combined = if suffix.is_empty() {
+        joined
+    } else {
+        normalize_relative(
+            &joined
+                .split('/')
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            suffix,
+        )?
+    };
+    canonicalize(roots, next_root.as_deref(), &combined, depth + 1, visited)
+}
+
+fn canonicalize(
+    roots: &RootSet,
+    root_name: Option<&str>,
+    rel: &str,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> Option<(Option<String>, String)> {
+    if depth > MAX_SYMLINK_HOPS || rel.is_empty() {
+        return None;
+    }
+    let key = format!("{}:{rel}", root_name.unwrap_or(""));
+    if !visited.insert(key) {
+        return None;
+    }
+    let root = roots.named(root_name)?;
+    let segments: Vec<&str> = rel.split('/').collect();
+    let mut dir = root.file.try_clone().ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let stat = match fstat_at(&dir, segment) {
+            Ok(stat) => stat,
+            Err(_) => return None,
+        };
+        if is_symlink(&stat) {
+            let target = readlink_at(&dir, segment).ok()?;
+            let suffix = segments[index + 1..].join("/");
+            let link_rel = if parts.is_empty() {
+                (*segment).to_string()
+            } else {
+                format!("{}/{}", parts.join("/"), segment)
+            };
+            return resolve_chain(roots, root_name, &link_rel, &target, &suffix, depth + 1, visited);
+        }
+        if index + 1 == segments.len() {
+            return Some((root_name.map(ToString::to_string), rel.to_string()));
+        }
+        if !is_dir(&stat) {
+            return None;
+        }
+        dir = open_dir_at(&dir, segment).ok()?;
+        parts.push((*segment).to_string());
+    }
+    Some((root_name.map(ToString::to_string), rel.to_string()))
+}
+
+fn symlink_error(
+    root: &Root,
+    roots: Option<&RootSet>,
+    root_name: Option<&str>,
+    original: &str,
+    link_rel: &str,
+    target: &str,
+    suffix: &str,
+) -> FsError {
+    let mut visited = HashSet::new();
+    let resolved = match roots {
+        Some(roots) => resolve_chain(roots, root_name, link_rel, target, suffix, 0, &mut visited),
+        None => resolve_chain_single(root, link_rel, target, suffix, 0, &mut visited)
+            .map(|value| (None, value)),
+    };
+    let mut data = json!({
+        "reason": "symlink",
+        "path": original,
+        "target": target,
+    });
+    if let Some((resolved_root, resolved)) = &resolved {
+        data["resolved"] = json!(resolved);
+        if let Some(name) = resolved_root {
+            if Some(name.as_str()) != root_name {
+                data["resolvedRoot"] = json!(name);
+            }
+        }
+    }
+    FsError::with_data(
+        "PATH_UNSAFE",
+        if resolved.is_some() {
+            format!("path {original:?} contains a symlink; follow the reported resolution")
+        } else {
+            format!("path {original:?} contains a symlink outside the root or dangling")
+        },
+        data,
+    )
+}
+
+/// Same-root resolution used by callers without a root set (managed/scratch and old call sites).
+fn resolve_chain_single(
     root: &Root,
     link_rel: &str,
     target: &str,
@@ -561,10 +725,10 @@ fn resolve_chain(
             suffix,
         )?
     };
-    canonicalize(root, &combined, depth + 1, visited)
+    canonicalize_single(root, &combined, depth + 1, visited)
 }
 
-fn canonicalize(
+fn canonicalize_single(
     root: &Root,
     rel: &str,
     depth: usize,
@@ -589,7 +753,7 @@ fn canonicalize(
             } else {
                 format!("{}/{}", parts.join("/"), segment)
             };
-            return resolve_chain(root, &link_rel, &target, &suffix, depth + 1, visited);
+            return resolve_chain_single(root, &link_rel, &target, &suffix, depth + 1, visited);
         }
         if index + 1 == segments.len() {
             return Some(rel.to_string());
@@ -603,28 +767,6 @@ fn canonicalize(
     Some(rel.to_string())
 }
 
-fn symlink_error(
-    root: &Root,
-    original: &str,
-    link_rel: &str,
-    target: &str,
-    suffix: &str,
-) -> FsError {
-    let mut visited = HashSet::new();
-    let resolved = resolve_chain(root, link_rel, target, suffix, 0, &mut visited);
-    FsError::path(
-        "symlink",
-        original,
-        if resolved.is_some() {
-            format!("path {original:?} contains a symlink; follow the reported resolution")
-        } else {
-            format!("path {original:?} contains a symlink outside the root or dangling")
-        },
-        Some(target.to_string()),
-        resolved,
-    )
-}
-
 struct ParentWalk {
     dir: File,
     parent_rel: String,
@@ -633,7 +775,13 @@ struct ParentWalk {
 
 /// Walk every parent component, never following a symlink. With `create_parents`, a missing
 /// parent is created `0755`; a symlink in the existing prefix is still reported.
-fn walk_parents(root: &Root, parts: &[&str], create_parents: bool) -> Result<ParentWalk, FsError> {
+fn walk_parents(
+    root: &Root,
+    roots: Option<&RootSet>,
+    root_name: Option<&str>,
+    parts: &[&str],
+    create_parents: bool,
+) -> Result<ParentWalk, FsError> {
     let original = parts.join("/");
     let mut dir = root
         .file
@@ -656,6 +804,8 @@ fn walk_parents(root: &Root, parts: &[&str], create_parents: bool) -> Result<Par
                             let suffix = parts[index + 1..].join("/");
                             return Err(symlink_error(
                                 root,
+                                roots,
+                                root_name,
                                 &original,
                                 &normalized.join("/"),
                                 &target,
@@ -710,9 +860,20 @@ pub struct Parent {
     pub parent_rel: String,
 }
 
+#[allow(dead_code)]
 pub fn open_parent(root: &Root, rel: &str, create_parents: bool) -> Result<Parent, FsError> {
+    open_parent_in(root, None, None, rel, create_parents)
+}
+
+fn open_parent_in(
+    root: &Root,
+    roots: Option<&RootSet>,
+    root_name: Option<&str>,
+    rel: &str,
+    create_parents: bool,
+) -> Result<Parent, FsError> {
     let parts = components(rel)?;
-    let walk = walk_parents(root, &parts, create_parents)?;
+    let walk = walk_parents(root, roots, root_name, &parts, create_parents)?;
     Ok(Parent {
         dir: walk.dir,
         name: walk.leaf,
@@ -741,8 +902,18 @@ pub struct WriteTarget {
     pub existing_metadata: Option<Metadata>,
 }
 
+#[allow(dead_code)]
 pub fn read_file(root: &Root, path: &str) -> Result<ReadFile, FsError> {
-    let parent = open_parent(root, path, false)?;
+    read_file_in(root, None, None, path)
+}
+
+pub fn read_file_in(
+    root: &Root,
+    roots: Option<&RootSet>,
+    root_name: Option<&str>,
+    path: &str,
+) -> Result<ReadFile, FsError> {
+    let parent = open_parent_in(root, roots, root_name, path, false)?;
     let stat = match fstat_at(&parent.dir, &parent.name) {
         Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -757,7 +928,7 @@ pub fn read_file(root: &Root, path: &str) -> Result<ReadFile, FsError> {
         } else {
             format!("{}/{}", parent.parent_rel, parent.name)
         };
-        return Err(symlink_error(root, path, &link_rel, &target, ""));
+        return Err(symlink_error(root, roots, root_name, path, &link_rel, &target, ""));
     }
     if !is_regular(&stat) {
         return Err(FsError::path(
@@ -777,7 +948,7 @@ pub fn read_file(root: &Root, path: &str) -> Result<ReadFile, FsError> {
             } else {
                 format!("{}/{}", parent.parent_rel, parent.name)
             };
-            return Err(symlink_error(root, path, &link_rel, &target, ""));
+            return Err(symlink_error(root, roots, root_name, path, &link_rel, &target, ""));
         }
         Err(error) => return Err(io_error(error)),
     };
@@ -799,8 +970,19 @@ pub fn read_file(root: &Root, path: &str) -> Result<ReadFile, FsError> {
     })
 }
 
+#[allow(dead_code)]
 pub fn write_target(root: &Root, path: &str, create_parents: bool) -> Result<WriteTarget, FsError> {
-    let parent = open_parent(root, path, create_parents)?;
+    write_target_in(root, None, None, path, create_parents)
+}
+
+pub fn write_target_in(
+    root: &Root,
+    roots: Option<&RootSet>,
+    root_name: Option<&str>,
+    path: &str,
+    create_parents: bool,
+) -> Result<WriteTarget, FsError> {
+    let parent = open_parent_in(root, roots, root_name, path, create_parents)?;
     match fstat_at(&parent.dir, &parent.name) {
         Ok(stat) if is_symlink(&stat) => {
             let target = readlink_at(&parent.dir, &parent.name).map_err(io_error)?;
@@ -809,7 +991,7 @@ pub fn write_target(root: &Root, path: &str, create_parents: bool) -> Result<Wri
             } else {
                 format!("{}/{}", parent.parent_rel, parent.name)
             };
-            Err(symlink_error(root, path, &link_rel, &target, ""))
+            Err(symlink_error(root, roots, root_name, path, &link_rel, &target, ""))
         }
         Ok(stat) if is_regular(&stat) => {
             let file = open_leaf_read(&parent.dir, &parent.name).map_err(io_error)?;
@@ -846,7 +1028,17 @@ pub struct OpenedDir {
 }
 
 /// Open a directory below the root for exec. An empty path means the root itself.
+#[allow(dead_code)]
 pub fn open_dir(root: &Root, path: Option<&str>) -> Result<OpenedDir, FsError> {
+    open_dir_in(root, None, None, path)
+}
+
+pub fn open_dir_in(
+    root: &Root,
+    roots: Option<&RootSet>,
+    root_name: Option<&str>,
+    path: Option<&str>,
+) -> Result<OpenedDir, FsError> {
     let Some(path) = path.filter(|value| !value.is_empty() && *value != ".") else {
         return Ok(OpenedDir {
             dir: root
@@ -856,7 +1048,7 @@ pub fn open_dir(root: &Root, path: Option<&str>) -> Result<OpenedDir, FsError> {
         });
     };
     let parts = components(path)?;
-    let walk = walk_parents(root, &parts, false)?;
+    let walk = walk_parents(root, roots, root_name, &parts, false)?;
     let stat = match fstat_at(&walk.dir, &walk.leaf) {
         Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -877,7 +1069,7 @@ pub fn open_dir(root: &Root, path: Option<&str>) -> Result<OpenedDir, FsError> {
         } else {
             format!("{}/{}", walk.parent_rel, walk.leaf)
         };
-        return Err(symlink_error(root, path, &link_rel, &target, ""));
+        return Err(symlink_error(root, roots, root_name, path, &link_rel, &target, ""));
     }
     if !is_dir(&stat) {
         return Err(FsError::path(
@@ -893,7 +1085,7 @@ pub fn open_dir(root: &Root, path: Option<&str>) -> Result<OpenedDir, FsError> {
 }
 
 pub fn open_directory(root: &Root, rel: &str) -> Result<File, FsError> {
-    Ok(open_dir(root, Some(rel))?.dir)
+    Ok(open_dir_in(root, None, None, Some(rel))?.dir)
 }
 
 pub fn create_temp(parent: &File, name: &str) -> Result<(File, u64), FsError> {

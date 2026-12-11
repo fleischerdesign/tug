@@ -339,17 +339,22 @@ fn attached_entry(
     sizes: bool,
     budget: &mut SizeBudget,
 ) -> Result<Value, String> {
-    let attached = read_attached(state_dir)?;
+    let attached = workspace::read_attached_any(state_dir)?
+        .ok_or_else(|| format!("STORE_CORRUPT {} has no attached marker", state_dir.display()))?;
     let mut entry = json!({
         "workspaceId": id,
         "root": attached.root,
-        "kind": "attached",
+        "kind": attached.kind,
         "generation": 0,
         "manifestDigest": Manifest::empty().digest,
         "state": "ATTACHED",
         "rootIdentity": attached.root_identity,
         "replicas": [],
     });
+    if let Some((parent, name)) = id.split_once('@') {
+        entry["parentWorkspaceId"] = json!(parent);
+        entry["rootName"] = json!(name);
+    }
     if sizes {
         entry["size"] = root_size(Path::new(&attached.root), budget);
     }
@@ -1232,6 +1237,21 @@ fn remove_attached(
     ) {
         workspace::replay_pending_locked(state_dir, &root)
             .map_err(|error| PoolError::new("INTERNAL", error, false))?;
+    }
+    // Child roots are separate registrations. Remove them first so an interrupted attachment
+    // remove never leaves an orphan root entry behind the attachment's tombstone.
+    for (root_name, _) in workspace::attached_roots(state_dir)
+        .map_err(|error| PoolError::new("STORE_CORRUPT", error, false))?
+    {
+        let child = workspace::attached_root_state(state_dir, &root_name);
+        if child.exists() {
+            fs::remove_dir_all(&child).map_err(|error| {
+                internal(format!(
+                    "could not remove attached root {id}@{root_name} at {}: {error}",
+                    child.display()
+                ))
+            })?;
+        }
     }
     let stamp = stamp();
     let tombstone = state_dir.with_file_name(format!(".remove-{id}@{stamp}"));

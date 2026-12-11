@@ -1519,7 +1519,11 @@ export interface ExecOptions {
   /** Register the root as unmanaged scratch and run without a claim (new agent only). */
   readonly unmanaged?: boolean;
   /** Run in an attached source without a claim or any sync lifecycle. */
-  readonly attached?: { readonly root: string };
+  readonly attached?: {
+    readonly root: string;
+    readonly rootName?: string;
+    readonly roots?: Readonly<Record<string, string>>;
+  };
   /** Affinity key for a self-owned claim. */
   readonly owner?: string;
   /** Preferred replica for a self-owned claim (for example the replica just synced). */
@@ -1620,12 +1624,21 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
   let materialized: MaterializedClaim | undefined;
   try {
     if (attached) {
-      if (client.info.capabilities['workspace.attach'] !== WORKSPACE_ATTACH_VERSION) {
+      const advertised = client.info.capabilities['workspace.attach'];
+      const roots = options.attached!.roots ?? {};
+      if (advertised !== WORKSPACE_ATTACH_VERSION && advertised !== 1) {
         throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; upgrade tug-agent`);
+      }
+      if (advertised === 1 && (Object.keys(roots).length > 0 || options.attached!.rootName !== undefined)) {
+        throw new AgentError(
+          'UNSUPPORTED_CAPABILITY',
+          `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; secondary roots need an upgraded tug-agent`,
+        );
       }
       await client.request('workspace.attach', {
         workspaceId: options.workspaceId,
         root: options.attached!.root,
+        ...(advertised === WORKSPACE_ATTACH_VERSION ? { roots: { ...roots } } : {}),
         register: false,
       });
     } else if (claim === undefined) {
@@ -1693,6 +1706,9 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       env: options.env ?? {},
       timeoutMs: options.timeoutMs,
     };
+    if (attached && options.attached!.rootName !== undefined) {
+      startParams.root = options.attached!.rootName;
+    }
     if (activeClaim !== undefined) {
       startParams.claimId = activeClaim.id;
       const expectedManifest =

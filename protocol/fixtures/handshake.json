@@ -54,7 +54,7 @@
                 "workspace.replicas": 1,
                 "workspace.policy": 2,
                 "workspace.invariant": 1,
-                "workspace.attach": 1,
+                "workspace.attach": 2,
                 "exec": 1,
                 "artifact": 1,
                 "transfer": 1

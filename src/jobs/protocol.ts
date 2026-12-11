@@ -115,6 +115,8 @@ export interface JobRecord {
   readonly target?: 'workspace' | 'scratch' | 'attached';
   readonly attachment?: string;
   readonly attachedRoot?: string;
+  readonly attachedRootName?: string;
+  readonly attachedRoots?: Record<string, string>;
   readonly host: JobHost;
   readonly argv: string[];
   readonly cwd?: string;
@@ -156,6 +158,8 @@ export interface StartRequest {
   readonly target?: 'workspace' | 'scratch' | 'attached';
   readonly attachment?: string;
   readonly attachedRoot?: string;
+  readonly attachedRootName?: string;
+  readonly attachedRoots?: Record<string, string>;
   readonly host: JobHost;
   readonly argv: string[];
   readonly cwd?: string;
@@ -317,6 +321,8 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
     && (value.attachment === undefined || isNonEmptyString(value.attachment))
     && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+    && (value.attachedRootName === undefined || isNonEmptyString(value.attachedRootName))
+    && (value.attachedRoots === undefined || (isRecord(value.attachedRoots) && Object.values(value.attachedRoots).every((root) => typeof root === 'string' && root.length > 0)))
     && (value.target !== 'attached' || (isNonEmptyString(value.attachment) && isNonEmptyString(value.attachedRoot)))
     && isHost(value.host)
     && isStringArray(value.argv)
@@ -349,6 +355,8 @@ export function isJobRecord(value: unknown): value is JobRecord {
 function isAttachedRequest(value: Record<string, unknown>): boolean {
   return isNonEmptyString(value.attachment)
     && isNonEmptyString(value.attachedRoot)
+    && (value.attachedRootName === undefined || isNonEmptyString(value.attachedRootName))
+    && (value.attachedRoots === undefined || (isRecord(value.attachedRoots) && Object.values(value.attachedRoots).every((root) => typeof root === 'string' && root.length > 0)))
     && value.pinId === undefined
     && value.pinExpiresAt === undefined
     && value.expectedGeneration === undefined
@@ -380,6 +388,8 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
     && (value.attachment === undefined || isNonEmptyString(value.attachment))
     && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+    && (value.attachedRootName === undefined || isNonEmptyString(value.attachedRootName))
+    && (value.attachedRoots === undefined || (isRecord(value.attachedRoots) && Object.values(value.attachedRoots).every((root) => typeof root === 'string' && root.length > 0)))
     && (value.target !== 'attached' || isAttachedRequest(value))
     && isHost(value.host)
     && isStringArray(value.argv)

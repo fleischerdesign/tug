@@ -108,6 +108,11 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
   its `Move to` destination, so local-to-remote and remote-to-local moves are mixed.
 - `file:///` and `file://localhost/` paths are local file URLs and route like their filesystem
   path; a `file:` URL naming another host stays local and unmodified. Percent escapes are decoded.
+
+| ID | Statement | Test |
+|---|---|---|
+| ATT-01 | A named secondary root is its own `attached-root` registry entry with its own identity; a set mismatch is `ROOT_MISMATCH {reason:"roots"}`, one replaced root is `ROOT_MISMATCH` only for that root, overlap with any registration is `WORKSPACE_ROOT_CONFLICT`, `add-root`/`remove-root` take the attachment's `attach.lock` non-blocking, and `remove` deletes children before the attachment | `session::tests::attached_root_set_mismatch_and_remove_order_are_refused_and_complete`, `session::tests::attached_secondary_root_identity_and_overlap_are_per_root`, `test/integration/attached-roots.test.js` |
+| ATT-02 | A symlink may cross into another registered root of the same attachment only; the report carries `resolved` and `resolvedRoot` (absent for same-root/primary), each result names host and root, the permission key is `tug:<alias>/<attachment>@<root>/<rel>`, and the wrapper asks again before its single retry | `session::tests::attached_cross_root_chain_and_unregistered_hop_keep_the_resolution_rule`, `test/integration/attached-roots.test.js`, `test/unit/attached-tools-output.test.js` |
 - Mixed-command detection is lexical and best effort: `//` and `/./` are normalized, but `~`,
   `$HOME` and `$PWD` are not expanded because they name the executing host's home or cwd.
 

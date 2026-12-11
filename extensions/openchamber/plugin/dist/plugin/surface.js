@@ -35,7 +35,7 @@ const INVALID_HOST_OPERATION_ALTERNATIVE = 'the host is not allowed for this ope
 const WORKSPACE_ATTACHED_SYNC = 'attached projects have no sync';
 const WORKSPACE_ATTACHED_RECOVER = 'attached projects have no recovery: there is no journal';
 const ATTACHED_STORE_ALTERNATIVE = 'attached projects have no store; run tug_gc against a managed workspace';
-const ATTACHED_CAPABILITY_ALTERNATIVE = 'agent does not provide workspace.attach@1; upgrade tug-agent';
+const ATTACHED_CAPABILITY_ALTERNATIVE = 'agent does not provide workspace.attach@2; upgrade tug-agent';
 const ATTACHED_PATCH_ALTERNATIVE = 'attached patches are not supported; use edit, write or the shell';
 const MANAGED_WRITE_ALTERNATIVE = 'tug_write target="workspace" is only valid for an attached project; managed workspaces use native write plus sync';
 function ok(tool, rootKind, target, hostAllow = '-', capability = '-') {
@@ -152,7 +152,7 @@ export const SURFACE_ROWS = [
     ok('tug_hosts', 'scratch', 'scratch'),
     // ---- native overrides -------------------------------------------------
     // They delegate unchanged outside an attached project. In an attached project the six file and
-    // shell overrides route to the attachment; every remote operation needs workspace.attach@1.
+    // shell overrides route to the attachment; every remote operation needs workspace.attach@2.
     ok('read', 'managed', '-'),
     ok('read', 'attached', '-', '-', 'present'),
     refuse('read', 'attached', '-', '-', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'plugin'),
@@ -182,6 +182,42 @@ export const SURFACE_ROWS = [
     ok('patch', 'managed', '-'),
     refuse('patch', 'attached', '-', '-', '-', 'ROUTE_UNSUPPORTED', ATTACHED_PATCH_ALTERNATIVE, 'route'),
     ok('patch', 'projectless', '-'),
+    // ---- attached secondary roots ----------------------------------------
+    // A session still sees one tree; these rows describe the same native names when the routed
+    // path lives in a registered secondary root. The primary `attached` rows above stay unchanged.
+    refuse('tug_sync', 'attached-root', '-', '-', '-', 'WORKSPACE_ATTACHED', WORKSPACE_ATTACHED_SYNC, 'route'),
+    ok('tug_run', 'attached-root', 'workspace', 'allowed', 'present'),
+    refuse('tug_run', 'attached-root', 'workspace', 'allowed', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    refuse('tug_run', 'attached-root', 'workspace', 'not-allowed', '-', 'INVALID_REQUEST', INVALID_HOST_OPERATION_ALTERNATIVE, 'route'),
+    refuse('tug_recover', 'attached-root', '-', '-', '-', 'WORKSPACE_ATTACHED', WORKSPACE_ATTACHED_RECOVER, 'route'),
+    ok('tug_read', 'attached-root', 'workspace', 'allowed', 'present'),
+    refuse('tug_read', 'attached-root', 'workspace', 'allowed', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    refuse('tug_read', 'attached-root', 'workspace', 'not-allowed', '-', 'HOST_NOT_ALLOWED', HOST_NOT_ALLOWED_ALTERNATIVE, 'route'),
+    ok('tug_write', 'attached-root', 'workspace', 'allowed', 'present'),
+    refuse('tug_write', 'attached-root', 'workspace', 'allowed', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    refuse('tug_write', 'attached-root', 'workspace', 'not-allowed', '-', 'HOST_NOT_ALLOWED', HOST_NOT_ALLOWED_ALTERNATIVE, 'route'),
+    refuse('tug_edit', 'attached-root', '-', '-', '-', 'INVALID_REQUEST', 'tug_edit is scratch-only; use the native edit on the attached root', 'route'),
+    ok('tug_download', 'attached-root', 'workspace', 'allowed', 'present'),
+    refuse('tug_download', 'attached-root', 'workspace', 'allowed', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    refuse('tug_download', 'attached-root', 'workspace', 'not-allowed', '-', 'HOST_NOT_ALLOWED', HOST_NOT_ALLOWED_ALTERNATIVE, 'route'),
+    ok('tug_fetch', 'attached-root', 'workspace', 'allowed', 'present'),
+    refuse('tug_fetch', 'attached-root', 'workspace', 'allowed', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    refuse('tug_fetch', 'attached-root', 'workspace', 'not-allowed', '-', 'HOST_NOT_ALLOWED', HOST_NOT_ALLOWED_ALTERNATIVE, 'route'),
+    refuse('tug_gc', 'attached-root', '-', 'allowed', '-', 'WORKSPACE_UNKNOWN', ATTACHED_STORE_ALTERNATIVE, 'agent'),
+    refuse('tug_gc', 'attached-root', '-', 'not-allowed', '-', 'HOST_NOT_ALLOWED', HOST_NOT_ALLOWED_ALTERNATIVE, 'route'),
+    ok('read', 'attached-root', '-', '-', 'present'),
+    refuse('read', 'attached-root', '-', '-', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    ok('write', 'attached-root', '-', '-', 'present'),
+    refuse('write', 'attached-root', '-', '-', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    ok('edit', 'attached-root', '-', '-', 'present'),
+    refuse('edit', 'attached-root', '-', '-', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    ok('glob', 'attached-root', '-', '-', 'present'),
+    refuse('glob', 'attached-root', '-', '-', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    ok('grep', 'attached-root', '-', '-', 'present'),
+    refuse('grep', 'attached-root', '-', '-', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    ok('shell', 'attached-root', '-', '-', 'present'),
+    refuse('shell', 'attached-root', '-', '-', 'missing', 'UNSUPPORTED_CAPABILITY', ATTACHED_CAPABILITY_ALTERNATIVE, 'route'),
+    refuse('patch', 'attached-root', '-', '-', '-', 'ROUTE_UNSUPPORTED', ATTACHED_PATCH_ALTERNATIVE, 'route'),
 ];
 export const SURFACE_TOOL_NAMES = [
     'tug_status',
@@ -305,9 +341,13 @@ export function attachedSurfaceInstruction(values) {
         attachedTools.length > 0 ? `${attachedTools.join(', ')} with target="workspace" use that remote tree` : '',
         refusals.length > 0 ? `refused: ${refusals.join(', ')}` : '',
         hostCodes.length > 0 ? `a host allowlist can refuse an operation (${hostCodes.join(', ')})` : '',
-        capabilityMissing ? 'remote attached operations need workspace.attach@1; without it they fail with UNSUPPORTED_CAPABILITY' : '',
+        capabilityMissing ? 'remote attached operations need workspace.attach@2; without it they fail with UNSUPPORTED_CAPABILITY' : '',
     ].filter((part) => part !== '').join('; ');
-    return `This project is attached: its files live on ${values.host} at ${values.root}. Relative paths and paths under ${values.directory} mean that remote tree for ${remoteNative.join(', ')}, even if a local file exists. Exceptions stay local: .opencode/, opencode.json(c), AGENTS.md and CLAUDE.md in the project root. Any other absolute path is local to the controller host. shell runs remotely in the project; set workdir outside the project to run locally. One command runs on one host: never mix local and project paths in one command; move files with tug_upload/tug_download. Remote shell has only the declared environment. The remote shell has no PATH unless the project declares env.PATH. No LSP; session undo does not restore remote files. Every result starts with its host. Attached surface: ${surface}.`;
+    const roots = values.roots ?? [];
+    const rootText = roots.length === 0
+        ? ''
+        : ` Secondary roots: ${roots.map((entry) => `${entry.name}=${entry.root} (keys tug:${values.host}/${values.attachment ?? '<attachment>'}@${entry.name}/...)`).join(', ')}.`;
+    return `This project is attached: its files live on ${values.host} at ${values.root}. Relative paths and paths under ${values.directory} mean that remote tree for ${remoteNative.join(', ')}, even if a local file exists. Exceptions stay local: .opencode/, opencode.json(c), AGENTS.md and CLAUDE.md in the project root. Any other absolute path is local to the controller host. shell runs remotely in the project; set workdir outside the project to run locally.${rootText} One command runs on one host: never mix local and project paths in one command; move files with tug_upload/tug_download. Remote shell has only the declared environment. The remote shell has no PATH unless the project declares env.PATH. No LSP; session undo does not restore remote files. Every result starts with its host. Attached surface: ${surface}.`;
 }
 function isNativeTool(tool) {
     return tool === 'read' || tool === 'write' || tool === 'edit' || tool === 'glob'

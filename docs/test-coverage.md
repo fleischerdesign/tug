@@ -233,6 +233,8 @@ same variable with a v0.19.x agent. Both prove refusals, not compatibility.
 | Streaming grep/glob/listing cap, cancel, partial timeout | EXEC-06, FAIL-03 | `test/unit/attached-search.test.js` |
 | Slow flood, 400 s no-timeout command and 600k search | EXEC-06, FAIL-03 | `test/slow/*.test.js` with `TUG_SLOW=1` |
 | Attached background job through the supervisor, reload survival and bounded log reads | JOB-08, JOB-09, JOB-10 | `test/unit/attached-supervisor.test.js`, `test/unit/attached-plugin-supervisor.test.js`, `test/unit/attached-job-registry.test.js`, `test/unit/job-status.test.js`, `test/unit/supervisor.test.js` |
+| Secondary attached roots: separate registrations, per-root identity, set mismatch, overlap, remove order | ATT-01 | `agent/src/session.rs` tests, `test/integration/attached-roots.test.js` |
+| Cross-root symlink resolution, `resolvedRoot`, secondary permission key and one retry | ATT-02 | `agent/src/session.rs` tests, `test/integration/attached-roots.test.js`, `test/unit/attached-tools-output.test.js`, `test/unit/surface.test.js` |
 
 ## Additional references
 

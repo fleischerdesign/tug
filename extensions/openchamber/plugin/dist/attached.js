@@ -24,32 +24,68 @@ export function attachedTarget(host, attachment) {
         host,
         attachment,
         root: configured.root,
+        roots: { ...(configured.roots ?? {}) },
         workspaceId: attachedWorkspaceId(host.alias, attachment),
     };
+}
+/** The absolute remote path of one root; absent means the configured primary root. */
+export function attachedRootPath(target, root) {
+    if (root === undefined)
+        return target.root;
+    const value = target.roots[root];
+    if (value === undefined) {
+        throw new AgentError('INVALID_REQUEST', `attachment ${target.attachment} has no root ${JSON.stringify(root)}`);
+    }
+    return value;
 }
 export async function connectAttached(target, options = {}) {
     return connectHost(target.host, options);
 }
 /** Register (CLI) or open (plugin) the attached workspace. */
 export async function attachWorkspace(client, target, options = {}) {
-    if (client.info.capabilities['workspace.attach'] !== WORKSPACE_ATTACH_VERSION) {
+    const advertised = client.info.capabilities['workspace.attach'];
+    if (advertised !== WORKSPACE_ATTACH_VERSION && advertised !== 1) {
         throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; upgrade tug-agent on ${target.host.alias}`);
     }
+    if (advertised === 1 && Object.keys(target.roots).length > 0) {
+        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; secondary roots need an upgraded tug-agent on ${target.host.alias}`);
+    }
+    const root = options.rootName === undefined ? target.root : attachedRootPath(target, options.rootName);
     return (await client.request('workspace.attach', {
         workspaceId: target.workspaceId,
-        root: target.root,
+        root,
+        ...(advertised === WORKSPACE_ATTACH_VERSION ? { roots: { ...target.roots } } : {}),
+        ...(options.rootName === undefined ? {} : { rootName: options.rootName }),
         ...(options.register === undefined ? {} : { register: options.register }),
         ...(options.acceptDigest === undefined ? {} : { acceptDigest: options.acceptDigest }),
     }));
 }
+/**
+ * Register or re-accept one named secondary root. `root` is the new absolute path; the attachment's
+ * primary registration is checked by the agent and never rewritten here.
+ */
+export async function attachRoot(client, target, rootName, root, acceptDigest) {
+    if (client.info.capabilities['workspace.attach'] !== WORKSPACE_ATTACH_VERSION) {
+        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; secondary roots need an upgraded tug-agent on ${target.host.alias}`);
+    }
+    return (await client.request('workspace.attach', {
+        workspaceId: target.workspaceId,
+        root,
+        rootName,
+        register: true,
+        roots: { ...target.roots },
+        ...(acceptDigest === undefined ? {} : { acceptDigest }),
+    }));
+}
 /** Read one file, following the agent's `resolved` path exactly once. */
-export async function readAttached(client, target, relative, signal) {
-    const attempt = async (path) => {
+export async function readAttached(client, target, relative, options = {}) {
+    const attempt = async (path, root) => {
         const reply = (await client.request('transfer.get', {
             workspaceId: target.workspaceId,
             path,
+            ...(root === undefined ? {} : { root }),
         }));
-        const bytes = await client.collect(reply.streamId, { timeoutMs: 120_000, signal });
+        const bytes = await client.collect(reply.streamId, { timeoutMs: 120_000, signal: options.signal });
         if (bytes.length !== reply.size) {
             throw new AgentError('BLOB_CORRUPT', `${path} arrived with ${bytes.length} of ${reply.size} bytes`, true);
         }
@@ -61,16 +97,19 @@ export async function readAttached(client, target, relative, signal) {
             bytes,
             digest,
             path: reply.path,
+            ...(reply.rootName === undefined ? {} : { rootName: reply.rootName }),
             ...(reply.mode === undefined ? {} : { mode: reply.mode }),
             ...(reply.mtimeMs === undefined ? {} : { mtimeMs: reply.mtimeMs }),
         };
     };
     try {
-        return await attempt(relative);
+        return await attempt(relative, options.root);
     }
     catch (error) {
         if (error instanceof AgentError && error.code === 'PATH_UNSAFE' && typeof error.details.resolved === 'string') {
-            return attempt(error.details.resolved);
+            const root = typeof error.details.resolvedRoot === 'string' ? error.details.resolvedRoot : undefined;
+            await options.onResolved?.(root, error.details.resolved);
+            return attempt(error.details.resolved, root);
         }
         throw error;
     }
@@ -81,10 +120,11 @@ export async function writeAttached(client, target, relative, bytes, options) {
         throw new AgentError('INVALID_REQUEST', 'an attached overwrite requires the digest read before the edit');
     }
     const digest = `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
-    const attempt = async (pathValue) => {
+    const attempt = async (pathValue, root) => {
         const reply = (await client.request('transfer.put', {
             workspaceId: target.workspaceId,
             path: pathValue,
+            ...(root === undefined ? {} : { root }),
             size: bytes.length,
             digest,
             overwrite: options.overwrite,
@@ -95,11 +135,13 @@ export async function writeAttached(client, target, relative, bytes, options) {
         return (await client.upload(reply.streamId, bytes));
     };
     try {
-        return await attempt(relative);
+        return await attempt(relative, options.root);
     }
     catch (error) {
         if (error instanceof AgentError && error.code === 'PATH_UNSAFE' && typeof error.details.resolved === 'string') {
-            return attempt(error.details.resolved);
+            const root = typeof error.details.resolvedRoot === 'string' ? error.details.resolvedRoot : undefined;
+            await options.onResolved?.(root, error.details.resolved);
+            return attempt(error.details.resolved, root);
         }
         throw error;
     }
@@ -164,10 +206,11 @@ export async function probeAttached(client, target) {
         ...(attached.space === undefined ? {} : { space: attached.space }),
     };
 }
-export async function attachRemove(client, target) {
+export async function attachRemove(client, target, rootName) {
     return client.request('workspace.remove', {
         workspaceId: target.workspaceId,
         root: target.root,
+        ...(rootName === undefined ? {} : { rootName }),
         dryRun: false,
     });
 }
@@ -183,7 +226,11 @@ export async function startAttachedExec(client, target, options) {
         ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
         ...(options.env === undefined ? {} : { env: { ...options.env } }),
         ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-        attached: { root: target.root },
+        attached: {
+            root: target.root,
+            ...(options.root === undefined ? {} : { rootName: options.root }),
+            roots: { ...target.roots },
+        },
         ...(options.onStart === undefined ? {} : { onStart: options.onStart }),
         ...(options.onStdout === undefined ? {} : { stdoutSink: options.onStdout }),
         ...(options.onStderr === undefined ? {} : { stderrSink: options.onStderr }),

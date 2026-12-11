@@ -41,6 +41,8 @@ export function workspaceLabel(config: Pick<WorkspaceConfig, 'name' | 'label'>):
 
 export interface AttachmentConfig {
   readonly root: string;
+  /** Named secondary roots of this attachment, by root name. */
+  readonly roots?: Readonly<Record<string, string>>;
 }
 
 export type Attachments = Readonly<Record<string, AttachmentConfig>>;
@@ -67,7 +69,7 @@ interface HostTargetEntry {
   readonly allow?: readonly HostOperation[];
   readonly maxReplicas?: number;
   readonly replicaIdleHours?: number;
-  readonly attachments?: Record<string, { root: string }>;
+  readonly attachments?: Record<string, { root: string; roots?: Record<string, string> }>;
 }
 
 function resolveHost(alias: string, entry: HostTargetEntry, root: string): HostConfig {
@@ -150,7 +152,7 @@ export interface SearchConfig {
 
 export interface HostRegistryCommon {
   readonly tags?: string[];
-  readonly attachments?: Record<string, { root: string }>;
+  readonly attachments?: Record<string, { root: string; roots?: Record<string, string> }>;
   readonly allow?: HostOperation[];
   readonly maxReplicas?: number;
   readonly replicaIdleHours?: number;
@@ -655,7 +657,11 @@ export function saveHostAttachment(
     if (!/^[a-z0-9][a-z0-9._-]*$/.test(attachment)) {
       throw new TugError('config-invalid', `${JSON.stringify(attachment)} is not a valid attachment name`);
     }
-    attachments[attachment] = { root: assertRemoteRoot(root) };
+    const previous = attachments[attachment];
+    attachments[attachment] = {
+      root: assertRemoteRoot(root),
+      ...(previous?.roots === undefined ? {} : { roots: { ...previous.roots } }),
+    };
   }
   const allow = host.allow === undefined
     ? undefined
@@ -1677,19 +1683,79 @@ export function normalizeOnly(value: unknown, where = 'only'): string[] {
   return [...prefixes].sort((left, right) => Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8')));
 }
 
-function readAttachments(value: unknown, where: string): Record<string, { root: string }> | undefined {
+function readAttachments(value: unknown, where: string): Record<string, { root: string; roots?: Record<string, string> }> | undefined {
   if (value === undefined) return undefined;
   const raw = asRecord(value, where);
-  const out: Record<string, { root: string }> = {};
+  const out: Record<string, { root: string; roots?: Record<string, string> }> = {};
   for (const [name, item] of Object.entries(raw)) {
     if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
       throw new TugError('config-invalid', `${where}.${name} is not a valid attachment name`);
     }
     const entry = asRecord(item, `${where}.${name}`);
-    rejectUnknown(entry, new Set(['root']), `${where}.${name}`);
-    out[name] = { root: assertRemoteRoot(requireString(entry, 'root', `${where}.${name}`)) };
+    rejectUnknown(entry, new Set(['root', 'roots']), `${where}.${name}`);
+    const roots = entry.roots === undefined
+      ? undefined
+      : readAttachmentRoots(entry.roots, `${where}.${name}.roots`);
+    out[name] = {
+      root: assertRemoteRoot(requireString(entry, 'root', `${where}.${name}`)),
+      ...(roots === undefined ? {} : { roots }),
+    };
   }
   return out;
+}
+
+function readAttachmentRoots(value: unknown, where: string): Record<string, string> {
+  const raw = asRecord(value, where);
+  const out: Record<string, string> = {};
+  for (const [name, root] of Object.entries(raw)) {
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
+      throw new TugError('config-invalid', `${where}.${name} is not a valid root name`);
+    }
+    if (typeof root !== 'string' || root.length === 0) {
+      throw new TugError('config-invalid', `${where}.${name} must be an absolute path`);
+    }
+    out[name] = assertRemoteRoot(root);
+  }
+  return out;
+}
+
+/** Add, update or remove one named secondary root of an attachment. */
+export function saveHostAttachmentRoot(
+  alias: string,
+  attachment: string,
+  rootName: string,
+  root: string | null,
+  options: LoadConfigOptions = {},
+): void {
+  const paths = configPaths(process.cwd(), options);
+  const registry = readHostRegistry(paths.hostsFile, false);
+  const host = registry.hosts[alias];
+  if (!host) throw new TugError('config-invalid', `unknown host alias ${JSON.stringify(alias)}`);
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(rootName)) {
+    throw new TugError('config-invalid', `${JSON.stringify(rootName)} is not a valid root name`);
+  }
+  const attachments = { ...(host.attachments ?? {}) };
+  const attachmentConfig = attachments[attachment];
+  if (!attachmentConfig) {
+    throw new TugError('config-invalid', `host ${JSON.stringify(alias)} has no attachment ${JSON.stringify(attachment)}`);
+  }
+  const roots = { ...(attachmentConfig.roots ?? {}) };
+  if (root === null) delete roots[rootName];
+  else roots[rootName] = assertRemoteRoot(root);
+  attachments[attachment] = {
+    root: attachmentConfig.root,
+    ...(Object.keys(roots).length === 0 ? {} : { roots }),
+  };
+  const allow = host.allow === undefined
+    ? undefined
+    : host.allow.includes('attach') ? [...host.allow] : [...host.allow, 'attach' as HostOperation];
+  const updated = {
+    ...host,
+    attachments,
+    ...(allow === undefined ? {} : { allow }),
+  };
+  registry.hosts[alias] = updated as HostRegistryEntry;
+  writeJson(paths.hostsFile, registry);
 }
 
 function readAllow(value: unknown, where: string): HostOperation[] | undefined {

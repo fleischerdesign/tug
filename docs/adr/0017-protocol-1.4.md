@@ -62,7 +62,7 @@ wire is excludes-only, as §7.3 of the spec states; an empty `only` keeps that s
 
 Optional and never in a required list:
 
-- `workspace.attach@1` — unchanged in 1.4; `attach@2` is reserved for a later round.
+- `workspace.attach@2` — Slice 4 adds named secondary roots; an agent that advertises only `attach@1` serves the primary root and refuses configured secondary roots with `UNSUPPORTED_CAPABILITY`.
 - Any capability added by a later 0.20.x.
 
 A missing optional capability is `UNSUPPORTED_CAPABILITY` at the point of use ("upgrade
@@ -124,15 +124,13 @@ not a silent downgrade.
 - Protocol 1.4 and the exact minor pin on the agent and the controller.
 - The required capability set, the required versions and the one-spelling rule on both sides.
 - `workspace.policy@2` and `workspace.invariant@1` in the response map, `workspace.replicas@1`.
-- `workspace.attach@1` checked by its unversioned map key.
+- `workspace.attach@2` checked by its unversioned map key.
 - Supervisor protocol 5 with the known set `{4,5}`.
 - The handshake fixture, the 0.19↔0.20 clean-break tests, and the 0.19 previous-binary CI job.
 - Slice 3: matcher v2 with `only`, plan token v3, `only` in claims, transactions, previews,
   background requests and config, and the 0.20 policy surface behind `workspace.policy@2`.
-
-## What later slices implement
-
-- Slice 4: the remaining structural moves and any `attach@2` work.
+- Slice 4: `workspace.attach@2` with named secondary attached roots, per-root identity and
+  resolution, the `attachment@root` permission key, and the human add/accept/remove-root CLI.
 
 ## Consequences
 

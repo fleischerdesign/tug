@@ -62,7 +62,7 @@ export const REQUIRED_CAPABILITIES = [
   { name: 'workspace.invariant', version: 1 },
 ] as const;
 /** The one optional capability a 1.4 controller checks before an attached operation. */
-export const WORKSPACE_ATTACH_VERSION = 1;
+export const WORKSPACE_ATTACH_VERSION = 2;
 
 export class AgentClient {
   private readonly transport: AgentTransport;

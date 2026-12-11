@@ -71,18 +71,27 @@ the global registry when no default is set.
 
 ```sh
 tug attach add <host> <attachment> <absolute-remote-root> [--digest <consent>]
+tug attach add-root <host> <attachment> <root-name> <absolute-remote-root>
+tug attach accept-root <host> <attachment> <root-name> --digest <consent>
+tug attach remove-root <host> <attachment> <root-name>
 tug attach list
 tug attach accept <host> <attachment> --digest <consent>
 tug attach remove <host> <attachment>
 tug init --attach <host>:<attachment>
 ```
 
-`tug attach add` writes the named tree to the host registry and registers it on the agent.
-`accept` re-accepts an `Unverifiable`/`Replaced` root identity with the consent digest the agent
-returned. `remove` deletes the agent's `attached.json` state directory and the registry name; it
-never touches the remote root. `tug init --attach` binds the current empty project directory to
-the tree and writes a project with `source:{kind:"attached"}`. These commands are human-only; no
-model-facing tool key exists for them.
+`tug attach add` writes the primary tree to the host registry and registers it on the agent.
+`add-root` confirms only one named secondary root and requires the primary identity to compare
+`Same`/`Renumbered`; it takes the attachment's `attach.lock` exclusively and reports
+`WORKSPACE_BUSY` while an exec or transfer runs. `accept-root` re-accepts an
+`Unverifiable`/`Replaced` secondary identity with the consent digest for that root. `remove-root`
+deletes only the secondary state entry. `remove` deletes every secondary entry first, then the
+attachment; neither form touches a remote root. `remove` and `add-root` also refuse overlap with
+any managed, scratch or attached registration as `WORKSPACE_ROOT_CONFLICT`. `list` prints the
+primary and each secondary as `<alias>:<attachment> <root>` and
+`<alias>:<attachment>@<root-name> <root>`. `tug init --attach` binds the current empty project
+directory to the tree and writes a project with `source:{kind:"attached"}`. These commands are
+human-only; no model-facing tool key exists for them.
 
 ## Run
 

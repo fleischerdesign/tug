@@ -43,7 +43,7 @@ pub const REQUIRED_CAPABILITIES: [(&str, u64); 3] = [
     ("workspace.invariant", 1),
 ];
 /// The optional attached-source capability. It is never part of a required list.
-pub const WORKSPACE_ATTACH_VERSION: u64 = 1;
+pub const WORKSPACE_ATTACH_VERSION: u64 = 2;
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug)]
@@ -132,7 +132,8 @@ enum UploadKind {
 /// The attached branch of an upload: the root descriptor, the target pair and the metadata that
 /// must be re-checked at publish time. The temp file lives next to the target.
 struct AttachedUpload {
-    root: crate::fsat::Root,
+    roots: crate::fsat::RootSet,
+    root_name: Option<String>,
     parent: File,
     state: PathBuf,
     stream: u32,
@@ -591,7 +592,55 @@ impl Session {
                 "acceptDigest is only valid with register:true (the human CLI)",
             );
         }
-        match workspace::attach_workspace(id, root, register, accept_digest) {
+        let root_name = request.params.get("rootName").and_then(Value::as_str);
+        let roots = match request.params.get("roots") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(entries)) => {
+                let mut roots = std::collections::BTreeMap::new();
+                for (name, value) in entries {
+                    let Some(path) = value.as_str() else {
+                        return usage_error(request, "roots values must be absolute paths");
+                    };
+                    roots.insert(name.clone(), path.to_string());
+                }
+                Some(roots)
+            }
+            Some(_) => return usage_error(request, "roots must be an object of root names"),
+        };
+        if let Some(name) = root_name {
+            if !register {
+                return usage_error(request, "rootName is only valid with register:true");
+            }
+            match workspace::attach_secondary_root(id, name, root, accept_digest) {
+                Ok(state) => {
+                    let base = workspace::state_root().join(id);
+                    let mut result = json!({
+                        "workspaceId": id,
+                        "rootName": name,
+                        "root": state.root,
+                        "kind": "attached-root",
+                        "state": "ATTACHED",
+                        "rootIdentity": state.root_identity,
+                        "roots": workspace::attached_roots_json(&base),
+                    });
+                    if let Some(space) = workspace::free_space(std::path::Path::new(&state.root))
+                        .map(|(free, total)| json!({"freeBytes": free, "totalBytes": total}))
+                    {
+                        result["space"] = space;
+                    }
+                    return Action::Reply(rpc::response(&request.id, result));
+                }
+                Err(error) => {
+                    return Action::Reply(match error.data {
+                        Some(data) => {
+                            rpc::error_data(&request.id, error.code, &error.message, false, data)
+                        }
+                        None => rpc::error(&request.id, error.code, &error.message, false),
+                    })
+                }
+            }
+        }
+        match workspace::attach_workspace(id, root, register, accept_digest, roots.as_ref()) {
             Ok(workspace) => {
                 let attached = workspace::read_attached(&workspace.state).ok().flatten();
                 let space = workspace::free_space(&workspace.root)
@@ -603,6 +652,10 @@ impl Session {
                     "state": "ATTACHED",
                     "rootIdentity": attached.and_then(|value| value.root_identity),
                 });
+                let roots = workspace::attached_roots_json(&workspace.state);
+                if !roots.is_empty() {
+                    result["roots"] = json!(roots);
+                }
                 if let Some(space) = space {
                     result["space"] = space;
                 }
@@ -620,6 +673,41 @@ impl Session {
         let Some(id) = request.params.get("workspaceId").and_then(Value::as_str) else {
             return usage_error(request, "workspaceId is required");
         };
+        if let Some((base, name)) = id.split_once('@') {
+            let state = if workspace::validate_workspace_id(base).is_ok()
+                && workspace::validate_root_name(name).is_ok()
+            {
+                workspace::attached_root_state(&workspace::state_root().join(base), name)
+            } else {
+                return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
+            };
+            let Some(attached) = workspace::read_attached_root(&state).ok().flatten() else {
+                return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
+            };
+            let current = crate::fsat::identity_at_path(std::path::Path::new(&attached.root));
+            let identity = match (&attached.root_identity, current) {
+                (_, None) => "missing",
+                (Some(recorded), Some(actual)) => match recorded.compare(&actual) {
+                    crate::workspace::RootComparison::Same => "same",
+                    crate::workspace::RootComparison::Renumbered => "renumbered",
+                    crate::workspace::RootComparison::Unverifiable => "unverifiable",
+                    crate::workspace::RootComparison::Replaced => "replaced",
+                },
+                (None, Some(_)) => "unverifiable",
+            };
+            return Action::Reply(rpc::response(&request.id, json!({
+                "workspaceId": id,
+                "rootName": name,
+                "root": attached.root,
+                "kind": "attached-root",
+                "state": "ATTACHED",
+                "generation": 0,
+                "manifestDigest": crate::model::Manifest::empty().digest,
+                "rootIdentity": attached.root_identity,
+                "identity": identity,
+                "recovery": false,
+            })));
+        }
         if self.registry.get(id).is_none() {
             return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
         }
@@ -919,6 +1007,17 @@ impl Session {
             .get("expectUnknown")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if let Some(name) = request.params.get("rootName").and_then(Value::as_str) {
+            return match workspace::remove_secondary_root(id, name, dry_run) {
+                Ok(value) => Action::Reply(rpc::response(&request.id, value)),
+                Err(error) => Action::Reply(match error.data {
+                    Some(data) => {
+                        rpc::error_data(&request.id, error.code, &error.message, false, data)
+                    }
+                    None => rpc::error(&request.id, error.code, &error.message, false),
+                }),
+            };
+        }
         match crate::admin::remove(id, root, dry_run, expect_unknown) {
             Ok(value) => Action::Reply(rpc::response(&request.id, value)),
             Err(error) => Action::Reply(pool_error_response(&request.id, error)),
@@ -2274,6 +2373,7 @@ impl Session {
         };
         if workspace::is_attached(&workspace.state) {
             let workspace = workspace.clone();
+            let root_name = request.params.get("root").and_then(Value::as_str);
             return self.attached_transfer_put(
                 request,
                 &workspace,
@@ -2284,7 +2384,11 @@ impl Session {
                 expected_digest,
                 mode,
                 create_parents,
+                root_name,
             );
+        }
+        if request.params.get("root").is_some() {
+            return usage_error(request, "root is only valid for an attached workspace");
         }
         if expected_digest.is_some() || mode.is_some() || create_parents {
             return usage_error(
@@ -2373,6 +2477,59 @@ impl Session {
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
     }
 
+    /// Every valid root of the attachment, with the requested root checked explicitly. A broken
+    /// secondary root is omitted so operations on other roots keep working; requesting it is a
+    /// `ROOT_MISMATCH`.
+    fn attached_root_set(
+        workspace: &crate::workspace::Workspace,
+        root_name: Option<&str>,
+    ) -> Result<crate::fsat::RootSet, crate::fsat::FsError> {
+        let primary = crate::fsat::Root::open_checked(
+            &workspace.root,
+            &workspace.state,
+            workspace.root_identity.as_ref(),
+        )
+        .map_err(|error| {
+            crate::fsat::FsError::with_data("ROOT_MISMATCH", error.message, error.data)
+        })?;
+        let mut mounts = vec![crate::fsat::RootMount {
+            name: None,
+            root: primary,
+        }];
+        let roots = crate::workspace::attached_roots(&workspace.state)
+            .map_err(|error| crate::fsat::FsError::new("STORE_CORRUPT", error))?;
+        for (name, state) in roots {
+            let requested = root_name == Some(name.as_str());
+            match crate::fsat::Root::open_checked(
+                std::path::Path::new(&state.root),
+                &workspace.state,
+                state.root_identity.as_ref(),
+            ) {
+                Ok(root) => mounts.push(crate::fsat::RootMount {
+                    name: Some(name),
+                    root,
+                }),
+                Err(error) if requested => {
+                    return Err(crate::fsat::FsError::with_data(
+                        "ROOT_MISMATCH",
+                        error.message,
+                        error.data,
+                    ))
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(name) = root_name {
+            if !mounts.iter().any(|mount| mount.name.as_deref() == Some(name)) {
+                return Err(crate::fsat::FsError::new(
+                    "INVALID_REQUEST",
+                    format!("attached root {name:?} is not registered"),
+                ));
+            }
+        }
+        Ok(crate::fsat::RootSet { mounts })
+    }
+
     #[allow(clippy::too_many_arguments)] // The wire request has these fields; splitting it only moves the list.
     fn attached_transfer_put(
         &mut self,
@@ -2385,6 +2542,7 @@ impl Session {
         expected_digest: Option<&str>,
         mode: Option<u32>,
         create_parents: bool,
+        root_name: Option<&str>,
     ) -> Action {
         if overwrite && expected_digest.is_none() {
             return usage_error(
@@ -2392,27 +2550,22 @@ impl Session {
                 "overwrite:true on an attached workspace requires expectedDigest",
             );
         }
-        let root = match crate::fsat::Root::open_checked(
-            &workspace.root,
-            &workspace.state,
-            workspace.root_identity.as_ref(),
-        ) {
-            Ok(root) => root,
-            Err(error) => {
-                return Action::Reply(rpc::error_data(
-                    &request.id,
-                    "ROOT_MISMATCH",
-                    &error.message,
-                    false,
-                    error.data,
-                ))
-            }
+        let roots = match Self::attached_root_set(workspace, root_name) {
+            Ok(roots) => roots,
+            Err(error) => return fs_error_action(&request.id, error),
         };
+        let root = roots.named(root_name).expect("checked root is present");
         let attach_lock = match crate::fsat::acquire_attach_shared(&workspace.state) {
             Ok(lock) => lock,
             Err(error) => return fs_error_action(&request.id, error),
         };
-        let mut target = match crate::fsat::write_target(&root, path, create_parents) {
+        let mut target = match crate::fsat::write_target_in(
+            root,
+            Some(&roots),
+            root_name,
+            path,
+            create_parents,
+        ) {
             Ok(target) => target,
             Err(error) => return fs_error_action(&request.id, error),
         };
@@ -2461,6 +2614,7 @@ impl Session {
         let pending = workspace::PendingWrite {
             parent: target.parent_rel.clone(),
             name: target.name.clone(),
+            root: root_name.map(ToString::to_string),
             temp: Some(temp_name.clone()),
             ino: None,
             dev: None,
@@ -2493,7 +2647,8 @@ impl Session {
             let _ = workspace::clear_pending(&workspace.state, &self.journal_key, stream);
             return Action::Reply(rpc::error(&request.id, "INTERNAL", &error, false));
         }
-        let temporary = PathBuf::from(&workspace.root)
+        let temporary = root
+            .path
             .join(&target.parent_rel)
             .join(&temp_name);
         self.uploads.insert(
@@ -2506,7 +2661,7 @@ impl Session {
                 next_seq: 0,
                 hasher: Sha256::new(),
                 temporary,
-                target: PathBuf::from(&workspace.root).join(path),
+                target: root.path.join(path),
                 file,
                 overwrite,
                 result_path: path.to_string(),
@@ -2514,7 +2669,8 @@ impl Session {
                 _claim_lock: None,
                 _attach_lock: Some(attach_lock),
                 attached: Some(AttachedUpload {
-                    root,
+                    roots,
+                    root_name: root_name.map(ToString::to_string),
                     parent: target.parent,
                     state: workspace.state.clone(),
                     stream,
@@ -2537,31 +2693,21 @@ impl Session {
         request: &Request,
         workspace: &crate::workspace::Workspace,
         path: &str,
+        root_name: Option<&str>,
     ) -> Action {
         if request.params.get("replicaId").is_some() {
             return usage_error(request, "replicaId is not valid for an attached workspace");
         }
-        let root = match crate::fsat::Root::open_checked(
-            &workspace.root,
-            &workspace.state,
-            workspace.root_identity.as_ref(),
-        ) {
-            Ok(root) => root,
-            Err(error) => {
-                return Action::Reply(rpc::error_data(
-                    &request.id,
-                    "ROOT_MISMATCH",
-                    &error.message,
-                    false,
-                    error.data,
-                ))
-            }
+        let roots = match Self::attached_root_set(workspace, root_name) {
+            Ok(roots) => roots,
+            Err(error) => return fs_error_action(&request.id, error),
         };
+        let root = roots.named(root_name).expect("checked root is present");
         let attach_lock = match crate::fsat::acquire_attach_shared(&workspace.state) {
             Ok(lock) => lock,
             Err(error) => return fs_error_action(&request.id, error),
         };
-        let mut read = match crate::fsat::read_file(&root, path) {
+        let mut read = match crate::fsat::read_file_in(root, Some(&roots), root_name, path) {
             Ok(read) => read,
             Err(error) => return fs_error_action(&request.id, error),
         };
@@ -2596,17 +2742,18 @@ impl Session {
             }
             buffer.end();
         });
-        Action::Reply(rpc::response(
-            &request.id,
-            json!({
-                "streamId": stream,
-                "size": size,
-                "digest": digest,
-                "path": path,
-                "mode": mode,
-                "mtimeMs": mtime_ms,
-            }),
-        ))
+        let mut value = json!({
+            "streamId": stream,
+            "size": size,
+            "digest": digest,
+            "path": path,
+            "mode": mode,
+            "mtimeMs": mtime_ms,
+        });
+        if let Some(name) = root_name {
+            value["rootName"] = json!(name);
+        }
+        Action::Reply(rpc::response(&request.id, value))
     }
 
     fn transfer_get(&mut self, request: &Request) -> Action {
@@ -2626,7 +2773,11 @@ impl Session {
         };
         if workspace::is_attached(&workspace.state) {
             let workspace = workspace.clone();
-            return self.attached_transfer_get(request, &workspace, path);
+            let root_name = request.params.get("root").and_then(Value::as_str);
+            return self.attached_transfer_get(request, &workspace, path, root_name);
+        }
+        if request.params.get("root").is_some() {
+            return usage_error(request, "root is only valid for an attached workspace");
         }
         let replica_id = request
             .params
@@ -2911,14 +3062,26 @@ impl Session {
         let mut keep_pending = false;
         let result: Result<Value, crate::fsat::FsError> = (|| {
             let _write_lock = crate::fsat::acquire_write_lock(&attached.state)?;
-            if !attached.root.path_matches_fd() {
+            let root = attached
+                .roots
+                .named(attached.root_name.as_deref())
+                .ok_or_else(|| {
+                    crate::fsat::FsError::new("INTERNAL", "attached upload lost its root")
+                })?;
+            if !root.path_matches_fd() {
                 return Err(crate::fsat::FsError::with_data(
                     "ROOT_MISMATCH",
                     "the attached root changed while the write was in flight",
-                    json!({"root": attached.root.path}),
+                    json!({"root": root.path}),
                 ));
             }
-            let mut target = crate::fsat::write_target(&attached.root, &path, false)?;
+            let mut target = crate::fsat::write_target_in(
+                root,
+                Some(&attached.roots),
+                attached.root_name.as_deref(),
+                &path,
+                false,
+            )?;
             let parent_before = crate::fsat::fstat_tuple(&attached.parent)?;
             let parent_now = crate::fsat::fstat_tuple(&target.parent)?;
             if parent_before.dev != parent_now.dev || parent_before.ino != parent_now.ino {
@@ -3037,6 +3200,9 @@ impl Session {
                 "path": path,
                 "mode": format!("{:04o}", target_mode),
             });
+            if let Some(name) = &attached.root_name {
+                value["rootName"] = json!(name);
+            }
             if let Some(previous) = previous_digest {
                 value["previousDigest"] = json!(previous);
             }
@@ -3522,26 +3688,16 @@ impl Session {
         &mut self,
         request: &Request,
         workspace: &crate::workspace::Workspace,
+        root_name: Option<&str>,
     ) -> Action {
         if request.params.get("claimId").is_some() {
             return usage_error(request, "an attached workspace does not take a claimId");
         }
-        let root = match crate::fsat::Root::open_checked(
-            &workspace.root,
-            &workspace.state,
-            workspace.root_identity.as_ref(),
-        ) {
-            Ok(root) => root,
-            Err(error) => {
-                return Action::Reply(rpc::error_data(
-                    &request.id,
-                    "ROOT_MISMATCH",
-                    &error.message,
-                    false,
-                    error.data,
-                ))
-            }
+        let roots = match Self::attached_root_set(workspace, root_name) {
+            Ok(roots) => roots,
+            Err(error) => return fs_error_action(&request.id, error),
         };
+        let root = roots.named(root_name).expect("checked root is present");
         let Some(argv) = request.params.get("argv").and_then(Value::as_array) else {
             return usage_error(request, "argv is required");
         };
@@ -3569,7 +3725,12 @@ impl Session {
                 }
             }
         }
-        let opened = match crate::fsat::open_dir(&root, cwd.as_deref()) {
+        let opened = match crate::fsat::open_dir_in(
+            root,
+            Some(&roots),
+            root_name,
+            cwd.as_deref(),
+        ) {
             Ok(opened) => opened,
             Err(error) => return fs_error_action(&request.id, error),
         };
@@ -3618,16 +3779,17 @@ impl Session {
                 let _ = exec::persist(&workspace.state, &record);
                 self.scratch_locks.insert(job_id.clone(), attach_lock);
                 self.jobs.insert(job_id.clone(), Arc::new(job));
-                Action::Reply(rpc::response(
-                    &request.id,
-                    json!({
-                        "jobId": job_id,
-                        "state": record.state,
-                        "stdoutStream": stdout_stream,
-                        "stderrStream": stderr_stream,
-                        "repaired": 0,
-                    }),
-                ))
+                let mut value = json!({
+                    "jobId": job_id,
+                    "state": record.state,
+                    "stdoutStream": stdout_stream,
+                    "stderrStream": stderr_stream,
+                    "repaired": 0,
+                });
+                if let Some(name) = root_name {
+                    value["rootName"] = json!(name);
+                }
+                Action::Reply(rpc::response(&request.id, value))
             }
             Err(error) => Action::Reply(error_response(&request.id, &error)),
         }
@@ -3653,7 +3815,11 @@ impl Session {
             ));
         };
         if workspace::is_attached(&workspace.state) {
-            return self.attached_exec_start(request, &workspace);
+            let root_name = request.params.get("root").and_then(Value::as_str);
+            return self.attached_exec_start(request, &workspace, root_name);
+        }
+        if request.params.get("root").is_some() {
+            return usage_error(request, "root is only valid for an attached workspace");
         }
         let (claim_id, mut replica) = if let Some(claim) = explicit_claim {
             let Some(binding) = self.claims.get(claim) else {
@@ -4479,7 +4645,7 @@ mod tests {
             &mut session,
             r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
                 "protocol":{"major":1,"minor":4},
-                "capabilities":["workspace.replicas@1","workspace.policy@2","workspace.invariant@1","workspace.attach@1"]}}"#,
+                "capabilities":["workspace.replicas@1","workspace.policy@2","workspace.invariant@1","workspace.attach@2"]}}"#,
         );
         let capabilities = response["result"]["capabilities"]
             .as_object()
@@ -4487,7 +4653,7 @@ mod tests {
         assert_eq!(capabilities["workspace.replicas"], 1);
         assert_eq!(capabilities["workspace.policy"], 2);
         assert_eq!(capabilities["workspace.invariant"], 1);
-        assert_eq!(capabilities["workspace.attach"], 1);
+        assert_eq!(capabilities["workspace.attach"], 2);
         assert!(
             capabilities.keys().all(|name| !name.contains('@')),
             "the response map carries unversioned names only: {capabilities:?}"
@@ -4500,7 +4666,7 @@ mod tests {
         for capability in [
             "workspace.policy@1",
             "workspace.invariant@2",
-            "workspace.attach@2",
+            "workspace.attach@3",
             "workspace.policy",
             "workspace.policy@two",
         ] {
@@ -4681,6 +4847,250 @@ mod tests {
         );
         assert!(!workspace::state_root().join("attached-a").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attached_secondary_roots_register_route_and_remove_independently() {
+        let (mut session, _guard) = test_session("attached-roots");
+        init(&mut session);
+        let primary = attached_root("roots-primary");
+        let secondary = attached_root("roots-secondary");
+        fs::write(secondary.join("file.txt"), b"out").unwrap();
+        let id = "attached-roots";
+        let first = attach_value(&mut session, id, &primary, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let added = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"root","method":"workspace.attach","params":{
+                "workspaceId":id,"root":secondary.to_string_lossy(),"rootName":"out","register":true}}),
+        );
+        assert_eq!(added["result"]["kind"], "attached-root", "{added}");
+        assert!(added["result"]["rootIdentity"]["ino"].as_u64().is_some(), "{added}");
+
+        let status = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"s","method":"workspace.status","params":{"workspaceId":id}}),
+        );
+        assert_eq!(status["result"]["roots"][0]["rootName"], "out", "{status}");
+        let listed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"l","method":"workspace.list","params":{}}),
+        );
+        assert!(listed["result"]["workspaces"].as_array().unwrap().iter().any(|entry| {
+            entry["workspaceId"] == format!("{id}@out") && entry["kind"] == "attached-root"
+        }), "{listed}");
+
+        // A symlink from the primary root into the secondary root reports the final root and path.
+        std::os::unix::fs::symlink(secondary.join("file.txt"), primary.join("link.txt")).unwrap();
+        let unsafe_path = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"g","method":"transfer.get","params":{
+                "workspaceId":id,"path":"link.txt"}}),
+        );
+        assert_eq!(unsafe_path["error"]["code"], "PATH_UNSAFE", "{unsafe_path}");
+        assert_eq!(unsafe_path["error"]["data"]["resolvedRoot"], "out", "{unsafe_path}");
+        assert_eq!(unsafe_path["error"]["data"]["resolved"], "file.txt", "{unsafe_path}");
+        let read = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"transfer.get","params":{
+                "workspaceId":id,"path":"file.txt","root":"out"}}),
+        );
+        assert!(read["result"]["streamId"].as_u64().is_some(), "{read}");
+        assert_eq!(read["result"]["rootName"], "out", "{read}");
+
+        let exec = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                "workspaceId":id,"root":"out","argv":["/bin/sh","-c","cat file.txt"]}}),
+        );
+        assert!(exec["result"]["jobId"].is_string(), "{exec}");
+        assert_eq!(exec["result"]["rootName"], "out", "{exec}");
+        let job = exec["result"]["jobId"].as_str().unwrap().to_string();
+        let _ = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"exec.cancel","params":{"jobId":job,"graceMs":2000}}),
+        );
+        wait_terminal(&mut session, &job);
+
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&secondary);
+    }
+
+    #[test]
+    fn attached_secondary_root_identity_and_overlap_are_per_root() {
+        let (mut session, _guard) = test_session("attached-root-guard");
+        init(&mut session);
+        let primary = attached_root("root-guard-primary");
+        let secondary = attached_root("root-guard-secondary");
+        let id = "attached-root-guard";
+        let first = attach_value(&mut session, id, &primary, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let inside = primary.join("inside");
+        fs::create_dir_all(&inside).unwrap();
+        let overlap = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.attach","params":{
+                "workspaceId":id,"root":inside.to_string_lossy(),"rootName":"inside","register":true}}),
+        );
+        assert_eq!(overlap["error"]["code"], "WORKSPACE_ROOT_CONFLICT", "{overlap}");
+        let added = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"a","method":"workspace.attach","params":{
+                "workspaceId":id,"root":secondary.to_string_lossy(),"rootName":"out","register":true}}),
+        );
+        assert!(added.get("result").is_some(), "{added}");
+        // A managed root inside a secondary root is refused by the ordinary reservation.
+        let nested = secondary.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let conflict = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"m","method":"workspace.open","params":{
+                "workspaceId":"managed-inside-root","root":nested.to_string_lossy(),"adopt":true}}),
+        );
+        assert_eq!(conflict["error"]["code"], "WORKSPACE_ROOT_CONFLICT", "{conflict}");
+        let base = workspace::state_root().join(id);
+        let child = crate::workspace::attached_root_state(&base, "out");
+        let mut state = crate::workspace::read_attached_root(&child).unwrap().unwrap();
+        state.root_identity = Some(crate::workspace::RootIdentity {
+            dev: 1,
+            ino: 2,
+            birth_ns: Some(1),
+        });
+        crate::workspace::write_attached(&child, &state).unwrap();
+        let refused = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"transfer.get","params":{
+                "workspaceId":id,"path":"file.txt","root":"out"}}),
+        );
+        assert_eq!(refused["error"]["code"], "ROOT_MISMATCH", "{refused}");
+        let primary_read = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"workspace.status","params":{"workspaceId":id}}),
+        );
+        assert_eq!(primary_read["result"]["identity"], "same", "{primary_read}");
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"rm","method":"workspace.remove","params":{
+                "workspaceId":id,"rootName":"out","dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert!(secondary.exists(), "remove-root deleted the root");
+        assert!(!workspace::state_root().join(format!("{id}@out")).exists());
+        assert!(workspace::state_root().join(id).exists());
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&secondary);
+    }
+
+    #[test]
+    fn attached_root_set_mismatch_and_remove_order_are_refused_and_complete() {
+        let (mut session, _guard) = test_session("attached-root-set");
+        init(&mut session);
+        let primary = attached_root("root-set-primary");
+        let secondary = attached_root("root-set-secondary");
+        let id = "attached-root-set";
+        let first = attach_value(&mut session, id, &primary, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let added = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"a","method":"workspace.attach","params":{
+                "workspaceId":id,"root":secondary.to_string_lossy(),"rootName":"out","register":true}}),
+        );
+        assert!(added.get("result").is_some(), "{added}");
+        let mismatch = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"m","method":"workspace.attach","params":{
+                "workspaceId":id,"root":primary.to_string_lossy(),
+                "roots":{"out":secondary.to_string_lossy(),"other":secondary.to_string_lossy()}}}),
+        );
+        assert_eq!(mismatch["error"]["code"], "ROOT_MISMATCH", "{mismatch}");
+        assert_eq!(mismatch["error"]["data"]["reason"], "roots", "{mismatch}");
+        let matched = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"ok","method":"workspace.attach","params":{
+                "workspaceId":id,"root":primary.to_string_lossy(),
+                "roots":{"out":secondary.to_string_lossy()},"register":false}}),
+        );
+        assert!(matched.get("result").is_some(), "{matched}");
+
+        let busy = {
+            let base = workspace::state_root().join(id);
+            let _shared = crate::fsat::acquire_attach_shared(&base).unwrap();
+            call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"b","method":"workspace.attach","params":{
+                    "workspaceId":id,"root":attached_root("root-set-busy").to_string_lossy(),
+                    "rootName":"busy","register":true}}),
+            )
+        };
+        assert_eq!(busy["error"]["code"], "WORKSPACE_BUSY", "{busy}");
+
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"rm","method":"workspace.remove","params":{
+                "workspaceId":id,"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert!(!workspace::state_root().join(id).exists());
+        assert!(!workspace::state_root().join(format!("{id}@out")).exists());
+        assert!(primary.exists(), "remove deleted the primary root");
+        assert!(secondary.exists(), "remove deleted the secondary root");
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&secondary);
+    }
+
+    #[test]
+    fn attached_cross_root_chain_and_unregistered_hop_keep_the_resolution_rule() {
+        let (mut session, _guard) = test_session("attached-root-chain");
+        init(&mut session);
+        let primary = attached_root("root-chain-primary");
+        let first = attached_root("root-chain-first");
+        let second = attached_root("root-chain-second");
+        fs::write(second.join("target.txt"), b"target").unwrap();
+        let id = "attached-root-chain";
+        assert!(attach_value(&mut session, id, &primary, true, None).get("result").is_some());
+        assert!(call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"a","method":"workspace.attach","params":{
+                "workspaceId":id,"root":first.to_string_lossy(),"rootName":"first","register":true}}),
+        ).get("result").is_some());
+        assert!(call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"workspace.attach","params":{
+                "workspaceId":id,"root":second.to_string_lossy(),"rootName":"second","register":true}}),
+        ).get("result").is_some());
+        // primary/link -> first/link2 -> second/target.txt; each hop is registered.
+        std::os::unix::fs::symlink(first.join("link2"), primary.join("link")).unwrap();
+        std::os::unix::fs::symlink(second.join("target.txt"), first.join("link2")).unwrap();
+        let resolved = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"transfer.get","params":{
+                "workspaceId":id,"path":"link"}}),
+        );
+        assert_eq!(resolved["error"]["code"], "PATH_UNSAFE", "{resolved}");
+        assert_eq!(resolved["error"]["data"]["resolvedRoot"], "second", "{resolved}");
+        assert_eq!(resolved["error"]["data"]["resolved"], "target.txt", "{resolved}");
+        // A hop to a path outside every registered root has no resolution.
+        std::os::unix::fs::symlink("/etc/hostname", primary.join("outside")).unwrap();
+        let outside = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"transfer.get","params":{
+                "workspaceId":id,"path":"outside"}}),
+        );
+        assert_eq!(outside["error"]["code"], "PATH_UNSAFE", "{outside}");
+        assert!(outside["error"]["data"].get("resolved").is_none(), "{outside}");
+        // A same-root resolution never carries resolvedRoot.
+        std::os::unix::fs::symlink(primary.join("inside.txt"), primary.join("same")).unwrap();
+        fs::write(primary.join("inside.txt"), b"inside").unwrap();
+        let same = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"s","method":"transfer.get","params":{
+                "workspaceId":id,"path":"same"}}),
+        );
+        assert_eq!(same["error"]["data"]["resolved"], "inside.txt", "{same}");
+        assert!(same["error"]["data"].get("resolvedRoot").is_none(), "{same}");
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&first);
+        let _ = fs::remove_dir_all(&second);
     }
 
     #[test]
@@ -5202,6 +5612,7 @@ mod tests {
             &workspace::PendingWrite {
                 parent: ".".into(),
                 name: "file.txt".into(),
+                root: None,
                 temp: Some(".tug-upload-old".into()),
                 ino: Some(metadata.ino()),
                 dev: Some(metadata.dev()),
@@ -5241,6 +5652,7 @@ mod tests {
             &workspace::PendingWrite {
                 parent: ".".into(),
                 name: "file.txt".into(),
+                root: None,
                 temp: Some(".tug-upload-linked".into()),
                 ino: Some(metadata.ino()),
                 dev: Some(metadata.dev()),
@@ -5332,6 +5744,7 @@ mod tests {
             &workspace::PendingWrite {
                 parent: ".".into(),
                 name: "file.txt".into(),
+                root: None,
                 temp: Some(".tug-upload-remove".into()),
                 ino: Some(metadata.ino()),
                 dev: Some(metadata.dev()),
@@ -5498,6 +5911,7 @@ mod tests {
             &workspace::PendingWrite {
                 parent: ".".into(),
                 name: "file.txt".into(),
+                root: None,
                 temp: Some(".tug-upload-crash".into()),
                 ino: Some(metadata.ino()),
                 dev: Some(metadata.dev()),

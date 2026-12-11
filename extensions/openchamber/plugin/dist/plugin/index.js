@@ -28,7 +28,7 @@ import { installAttachedTools } from './attached-tools.js';
 import { ROUTING_OK } from './native-contract.js';
 import { evaluateSurface, surfaceStatus, surfaceSummary, } from './surface.js';
 import { writeRoutingStatus } from './routing-status.js';
-import { attachWorkspace, attachedTarget, connectAttached, execAttached, probeAttached, readAttached, writeAttached } from '../attached.js';
+import { attachWorkspace, attachedRootPath, attachedTarget, connectAttached, execAttached, probeAttached, readAttached, writeAttached } from '../attached.js';
 import { renderOutput } from '../protocol/output.js';
 const string = { type: 'string' };
 const boolean = { type: 'boolean' };
@@ -708,6 +708,12 @@ export default {
                         required: ['dev', 'ino'],
                     },
                     identity: { type: ['string', 'null'], enum: ['same', 'renumbered', 'unverifiable', 'replaced', 'missing', null] },
+                    roots: { type: 'array', items: schema({
+                            rootName: string,
+                            root: string,
+                            rootIdentity: { type: ['object', 'null'] },
+                            identity: string,
+                        }, ['rootName', 'root', 'identity']) },
                     space: {
                         type: ['object', 'null'],
                         properties: { freeBytes: { type: 'number' }, totalBytes: { type: 'number' } },
@@ -780,6 +786,7 @@ export default {
                             root: probe.root,
                             rootIdentity: probe.rootIdentity ?? null,
                             identity: probe.identity ?? null,
+                            ...(probe.roots === undefined || probe.roots.length === 0 ? {} : { roots: probe.roots }),
                             routing: attachedRouting,
                             surface: surfaceStatus(),
                             ...(probe.space === undefined ? {} : { space: probe.space }),
@@ -1242,6 +1249,7 @@ export default {
                                     target: 'attached',
                                     attachment: attached.target.attachment,
                                     attachedRoot: attached.target.root,
+                                    attachedRoots: { ...attached.target.roots },
                                     workspaceId: attached.target.workspaceId,
                                     sessionID: sessionIDOf(context),
                                     ...connectionOptionsFor(attached.host.transport, agentPath()),
@@ -1734,6 +1742,7 @@ export default {
                     host: string,
                     target,
                     path: string,
+                    root: string,
                     offset: { type: 'number', minimum: 1 },
                     limit: { type: 'number', minimum: 1 },
                     replicaId: { type: 'number', minimum: 0 },
@@ -1743,6 +1752,7 @@ export default {
                     target: string,
                     host: string,
                     path: string,
+                    root: { type: ['string', 'null'] },
                     replicaId: { type: ['number', 'null'] },
                     size: { type: 'number' },
                     digest: string,
@@ -1778,6 +1788,7 @@ export default {
                         throw new AgentError('INVALID_REQUEST', 'replicaId must be a non-negative integer');
                     }
                     const replicaId = typeof input.replicaId === 'number' ? input.replicaId : undefined;
+                    const rootName = typeof input.root === 'string' ? input.root : undefined;
                     const config = await workspaceOfTarget(ctx, context, selected, 'tug_read');
                     const readRoot = surfaceRootOf(config, selected);
                     const host = hostOf(config, input, 'transfer', {
@@ -1785,21 +1796,38 @@ export default {
                         rootKind: readRoot,
                         target: selected,
                     });
+                    const attached = selected === 'workspace' ? attachedOf(config) : null;
+                    if (rootName !== undefined && attached === null) {
+                        throw new AgentError('INVALID_REQUEST', 'root is only valid for an attached project');
+                    }
+                    const selectedRoot = attached === null ? host.root : attachedRootPath(attached.target, rootName);
                     const endpoint = endpointIdentity(host.transport);
-                    await assertPermission(ctx, context, 'tug.read', [
-                        `${host.alias}@${endpoint}:${host.root}:${remotePath}:replica:${replicaId ?? 'auto'}`,
-                    ], {
+                    const readResource = (root, path) => `${host.alias}@${endpoint}:${root}:${path}:replica:${replicaId ?? 'auto'}`;
+                    await assertPermission(ctx, context, 'tug.read', [readResource(selectedRoot, remotePath)], {
                         workspace: workspaceLabel(config),
                         target: selected,
                         host: host.alias,
                         path: remotePath,
                         replicaId: replicaId ?? null,
+                        ...(rootName === undefined ? {} : { root: rootName }),
                     });
                     if (selected === 'workspace') {
-                        const attached = attachedOf(config);
                         if (attached) {
                             return withAttached(attached.target, async (client) => {
-                                const file = await readAttached(client, attached.target, remotePath, context?.signal);
+                                const ask = (root, path) => assertPermission(ctx, context, 'tug.read', [readResource(attachedRootPath(attached.target, root), path)], {
+                                    workspace: workspaceLabel(config),
+                                    target: selected,
+                                    host: attached.host.alias,
+                                    path,
+                                    replicaId: null,
+                                    ...(root === undefined ? {} : { root }),
+                                });
+                                const file = await readAttached(client, attached.target, remotePath, {
+                                    ...(rootName === undefined ? {} : { root: rootName }),
+                                    ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                                    onResolved: async (root, path) => ask(root, path),
+                                });
+                                const finalRoot = file.rootName ?? rootName;
                                 let decoded;
                                 try {
                                     decoded = decodeText(file.bytes);
@@ -1815,7 +1843,8 @@ export default {
                                     workspace: workspaceLabel(config),
                                     target: selected,
                                     host: attached.host.alias,
-                                    path: remotePath,
+                                    path: file.path,
+                                    ...(finalRoot === undefined ? {} : { root: finalRoot }),
                                     replicaId: null,
                                     size: file.bytes.length,
                                     digest: file.digest,
@@ -1885,6 +1914,7 @@ export default {
                     host: string,
                     target,
                     path: string,
+                    root: string,
                     content: string,
                     overwrite: boolean,
                 }, ['host', 'path', 'content']),
@@ -1893,6 +1923,7 @@ export default {
                     target: string,
                     host: string,
                     path: string,
+                    root: { type: ['string', 'null'] },
                     bytes: { type: 'number' },
                     digest: string,
                     lines: { type: 'number' },
@@ -1925,13 +1956,18 @@ export default {
                     const lines = countTextLines(content);
                     const overwrite = input.overwrite === true;
                     const selected = targetOf(input) ?? 'scratch';
+                    const rootName = typeof input.root === 'string' ? input.root : undefined;
                     const config = await workspaceOfTarget(ctx, context, selected, 'tug_write');
                     const host = hostOf(config, input, 'transfer');
+                    const attached = selected === 'workspace' ? attachedOf(config) : null;
+                    if (rootName !== undefined && attached === null) {
+                        throw new AgentError('INVALID_REQUEST', 'root is only valid for an attached project');
+                    }
+                    const selectedRoot = attached === null ? host.root : attachedRootPath(attached.target, rootName);
                     const endpoint = endpointIdentity(host.transport);
                     const preview = content.slice(0, PERMISSION_PREVIEW_CHARS);
-                    await assertPermission(ctx, context, 'tug.write', [
-                        `${host.alias}@${endpoint}:${host.root}:${remotePath}`,
-                    ], {
+                    const writeResource = (root, path = remotePath) => `${host.alias}@${endpoint}:${root}:${path}`;
+                    await assertPermission(ctx, context, 'tug.write', [writeResource(selectedRoot)], {
                         workspace: workspaceLabel(config),
                         target: selected,
                         host: host.alias,
@@ -1944,7 +1980,6 @@ export default {
                         previewTruncated: content.length > PERMISSION_PREVIEW_CHARS,
                     });
                     if (selected === 'workspace') {
-                        const attached = attachedOf(config);
                         if (!attached) {
                             assertSurface('tug_write', {
                                 rootKind: 'managed',
@@ -1954,9 +1989,20 @@ export default {
                             });
                             throw new AgentError('INVALID_REQUEST', 'tug_write target="workspace" is only valid for an attached project; managed workspaces use native write plus sync');
                         }
+                        const ask = (root, path) => assertPermission(ctx, context, 'tug.write', [writeResource(attachedRootPath(attached.target, root), path)], {
+                            workspace: workspaceLabel(config),
+                            target: selected,
+                            host: attached.host.alias,
+                            path,
+                            ...(root === undefined ? {} : { root }),
+                        });
                         const existing = await withAttached(attached.target, async (client) => {
                             try {
-                                return await readAttached(client, attached.target, remotePath, context?.signal);
+                                return await readAttached(client, attached.target, remotePath, {
+                                    ...(rootName === undefined ? {} : { root: rootName }),
+                                    ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                                    onResolved: ask,
+                                });
                             }
                             catch (error) {
                                 if (error instanceof AgentError && error.code === 'NOT_FOUND')
@@ -1966,17 +2012,23 @@ export default {
                         });
                         if (existing !== null && !overwrite)
                             throw new AgentError('DEST_EXISTS', remotePath);
-                        const written = await withAttached(attached.target, (client) => writeAttached(client, attached.target, remotePath, bytes, {
+                        const finalRoot = existing?.rootName ?? rootName;
+                        const finalRelative = existing?.path ?? remotePath;
+                        const written = await withAttached(attached.target, (client) => writeAttached(client, attached.target, finalRelative, bytes, {
                             overwrite: existing !== null,
                             ...(existing === null ? {} : { expectedDigest: existing.digest, mode: existing.mode }),
                             createParents: true,
-                            signal: context?.signal,
+                            ...(finalRoot === undefined ? {} : { root: finalRoot }),
+                            ...(context?.signal === undefined ? {} : { signal: context.signal }),
+                            onResolved: ask,
                         }));
+                        const writtenRoot = written.rootName ?? finalRoot;
                         return jsonResult({
                             workspace: workspaceLabel(config),
                             target: selected,
                             host: attached.host.alias,
-                            path: remotePath,
+                            path: written.path,
+                            ...(writtenRoot === undefined ? {} : { root: writtenRoot }),
                             bytes: written.size,
                             digest: written.digest,
                             lines,
@@ -2404,6 +2456,8 @@ export default {
                 target: 'attached',
                 attachment: background.session.target.attachment,
                 attachedRoot: background.session.target.root,
+                ...(background.root === undefined ? {} : { attachedRootName: background.root }),
+                attachedRoots: { ...background.session.target.roots },
                 workspaceId: background.session.target.workspaceId,
                 sessionID: sessionIDOf(background.context),
                 ...connectionOptionsFor(background.session.host.transport, agentPath()),
