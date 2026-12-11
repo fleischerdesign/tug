@@ -89,6 +89,9 @@ export class SupervisedJobRegistry {
 
   async start(input: StartJobInput): Promise<StoredJob | null> {
     if (!input.sessionID) throw new AgentError('INVALID_REQUEST', 'a session is required for background jobs');
+    if (input.target === 'attached' && (input.attachment === undefined || input.attachedRoot === undefined || input.workspaceId === undefined)) {
+      throw new AgentError('INVALID_REQUEST', 'an attached background job needs attachment, attachedRoot and workspaceId');
+    }
     const live = this.live();
     if (live !== null && live.protocol !== SUPERVISOR_PROTOCOL) {
       this.requestForeignDrain(live);
@@ -105,9 +108,11 @@ export class SupervisedJobRegistry {
       version: 1,
       jobId,
       sessionID: input.sessionID,
-      workspace: input.config.name,
+      workspace: input.workspaceId ?? input.config.name,
       directory: this.ctx.location?.directory ?? input.config.dir,
       ...(input.target === undefined ? {} : { target: input.target }),
+      ...(input.attachment === undefined ? {} : { attachment: input.attachment }),
+      ...(input.attachedRoot === undefined ? {} : { attachedRoot: input.attachedRoot }),
       host: jobHostOf(input.host),
       argv: [...input.argv],
       ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
@@ -528,6 +533,8 @@ export class SupervisedJobRegistry {
       workspace: record.workspace,
       directory: record.directory,
       ...(record.target === undefined ? {} : { target: record.target }),
+      ...(record.attachment === undefined ? {} : { attachment: record.attachment }),
+      ...(record.attachedRoot === undefined ? {} : { attachedRoot: record.attachedRoot }),
       host: record.host.alias,
       argv: [...record.argv],
       state: record.state,

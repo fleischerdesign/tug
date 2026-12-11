@@ -7,7 +7,8 @@ function fakeClient(collects, pollsBeforeTerminal = 0) {
   return {
     collects,
     info: { capabilities: { 'workspace.attach@1': 1 } },
-    async request(method) {
+    async request(method, params) {
+      if (method === 'workspace.attach') return { workspaceId: params.workspaceId, root: params.root, kind: 'attached', state: 'ATTACHED' };
       if (method === 'exec.start') return { jobId: 'job-timeout', stdoutStream: 1, stderrStream: 2 };
       if (method === 'exec.status') {
         polls += 1;

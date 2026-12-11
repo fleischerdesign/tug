@@ -275,6 +275,9 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | JOB-05 | Closing the agent session kills the remote process group | `test/integration/protocol.test.js` |
 | JOB-06 | Without the service the plugin falls back to the runtime-bound path | `test/unit/supervised.test.js` |
 | JOB-07 | The spool is `0700`/`0600` and carries no environment in job records | `test/unit/job-store.test.js` |
+| JOB-08 | An attached background job runs through the detached supervisor with `target:"attached"`, the attach workspace id, no claim, pin, sync, expected or replica fields; its status, bounded log read and cancel are the supervisor paths | `test/unit/attached-supervisor.test.js`, `test/unit/attached-job-registry.test.js`, `test/unit/supervisor.test.js` |
+| JOB-09 | An attached background job survives a plugin/extension registry reload while the detached supervisor lives; a supervisor restart marks it `interrupted`, and an OpenChamber server restart kills it. There is no reattach protocol | `test/unit/attached-supervisor.test.js`, `docs/design.md` |
+| JOB-10 | A controller log read takes `stream`, `offset` and `limit` (at most 64 KiB), decodes a UTF-8 boundary safely, and reports `nextOffset`, `eof` and the file's total bytes while the existing status fields stay intact | `test/unit/job-status.test.js`, `test/unit/supervised.test.js` |
 
 ## Replica pool, claims and store
 

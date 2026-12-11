@@ -96,6 +96,40 @@ describe('attached routing never falls back across hosts', () => {
     }
   });
 
+  test('an attached background run refuses without the supervisor and never falls back', async () => {
+    const directory = fs.mkdtempSync(path.join(root, 'background-'));
+    const configDir = fs.mkdtempSync(path.join(root, 'background-config-'));
+    writeProject(configDir, directory, JSON.stringify({
+      version: 1,
+      name: 'attached',
+      env: {},
+      shell: 'bash',
+      source: { kind: 'attached', host: 'worker', attachment: 'aosp' },
+    }));
+    const previousConfig = process.env.TUG_CONFIG_DIR;
+    const previousState = process.env.TUG_STATE_DIR;
+    const previousSupervisor = process.env.TUG_SUPERVISOR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    process.env.TUG_STATE_DIR = fs.mkdtempSync(path.join(root, 'background-state-'));
+    process.env.TUG_SUPERVISOR = 'off';
+    const { calls, cleanup, tools } = await harness(directory, async () => ({ location: { directory } }));
+    try {
+      await assert.rejects(
+        () => tools.get('tug_run').execute({ argv: ['true'], background: true }, context),
+        (error) => error.code === 'SUPERVISOR_UNAVAILABLE' && error.retryable === true,
+      );
+      assert.equal(calls.length, 0, 'no attached client or in-process job was started');
+    } finally {
+      await cleanup();
+      if (previousConfig === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = previousConfig;
+      if (previousState === undefined) delete process.env.TUG_STATE_DIR;
+      else process.env.TUG_STATE_DIR = previousState;
+      if (previousSupervisor === undefined) delete process.env.TUG_SUPERVISOR;
+      else process.env.TUG_SUPERVISOR = previousSupervisor;
+    }
+  });
+
   test('a session.get failure is rethrown for an attached project, not routed to native', async () => {
     const directory = fs.mkdtempSync(path.join(root, 'session-failure-'));
     const configDir = fs.mkdtempSync(path.join(root, 'session-failure-config-'));

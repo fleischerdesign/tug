@@ -1496,6 +1496,8 @@ export interface ExecOptions {
   readonly expectedManifestDigest?: string;
   /** Register the root as unmanaged scratch and run without a claim (new agent only). */
   readonly unmanaged?: boolean;
+  /** Run in an attached source without a claim or any sync lifecycle. */
+  readonly attached?: { readonly root: string };
   /** Affinity key for a self-owned claim. */
   readonly owner?: string;
   /** Preferred replica for a self-owned claim (for example the replica just synced). */
@@ -1518,6 +1520,8 @@ export interface ExecOptions {
   /** Supervisor log sink; bytes are written as they arrive, never retained here. */
   readonly stdoutSink?: (chunk: Buffer) => void;
   readonly stderrSink?: (chunk: Buffer) => void;
+  /** Called after exec.start accepts the job, before any output can arrive. */
+  readonly onStart?: (jobId: string) => void;
 }
 
 export interface ExecProgress {
@@ -1587,12 +1591,22 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
     phase: 'starting', stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
   });
   const suppliedClaim = options.claim !== undefined;
+  const attached = options.attached !== undefined;
   let claim = options.claim;
   let ownClaim = false;
   let unmanaged = false;
   let materialized: MaterializedClaim | undefined;
   try {
-    if (claim === undefined) {
+    if (attached) {
+      if (client.info.capabilities['workspace.attach@1'] !== 1) {
+        throw new AgentError('UNSUPPORTED_CAPABILITY', 'agent does not provide workspace.attach@1; upgrade tug-agent');
+      }
+      await client.request('workspace.attach', {
+        workspaceId: options.workspaceId,
+        root: options.attached!.root,
+        register: false,
+      });
+    } else if (claim === undefined) {
       if (options.unmanaged === true) {
         await openWorkspaceUnmanaged(client, options.workspaceId, options.root, options.signal);
         unmanaged = true;
@@ -1644,7 +1658,7 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       }
       materialized = await ensureReplica(client, activeClaim, desiredDigest, options.syncPolicy);
     }
-    if (options.assertOwnership !== undefined && !options.assertOwnership()) {
+    if (!attached && options.assertOwnership !== undefined && !options.assertOwnership()) {
       throw new AgentError('CANCELLED', 'the owner lost its lock before the remote start');
     }
     throwIfAborted(options.signal);
@@ -1665,11 +1679,12 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       startParams.expectedGeneration = suppliedClaim
         ? materialized?.generation ?? options.expectedGeneration ?? activeClaim.generation
         : materialized?.generation ?? activeClaim.generation;
-    } else if (!unmanaged && options.expectedGeneration !== undefined) {
+    } else if (!attached && !unmanaged && options.expectedGeneration !== undefined) {
       startParams.expectedGeneration = options.expectedGeneration;
     }
 
     const start = (await timed(options.timings, 'execStartRtt', () => client.request('exec.start', startParams))) as StartExecResult;
+    options.onStart?.(start.jobId);
 
     if (options.signal?.aborted) {
       try { await client.request('exec.cancel', { jobId: start.jobId, graceMs: 2000 }); } catch { /* connection gone */ }

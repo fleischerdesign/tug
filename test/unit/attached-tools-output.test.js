@@ -180,6 +180,24 @@ async function harness(project, client, declared) {
   const cleanup = await installAttachedTools(ctx, {
     connect: async () => client,
     assertPermission: async (...args) => { permissions.push(args); },
+    startBackground: async ({ session, argv }) => ({
+      key: 'attached:job-1',
+      jobId: 'job-1',
+      sessionID: 'ses_attached_tools',
+      workspace: session.config.name,
+      directory: session.directory,
+      target: 'attached',
+      host: session.host.alias,
+      argv: [...argv],
+      state: 'running',
+      supervised: true,
+      notificationID: 'attached:job-1',
+      startedAt: Date.now(),
+      stdoutBytes: 0,
+      stderrBytes: 0,
+      stdoutTail: '',
+      stderrTail: '',
+    }),
   });
   return { tools: natives, local, permissions, cleanup };
 }

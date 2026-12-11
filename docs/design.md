@@ -288,6 +288,11 @@ outside the project. One command runs on exactly one host.
 
 
 
+- An attached background job uses the same detached supervisor with `target:"attached"` and the
+  attach workspace id. It carries the attachment name and root, never a claim, pin, sync, expected
+  generation or replica field. The supervisor survives a plugin or extension reload; a supervisor
+  restart marks the job `interrupted` because the agent cancels on connection loss (SPEC §8), and a
+  server restart kills it. There is no reattach protocol.
 - Execution runs under a claim on one replica; a second replica runs the same command in parallel
   without waiting for a workspace-wide lease. Foreground output is captured as an exact 32 KiB head
   plus a 96 KiB tail per stream, with a visible omitted-byte marker and UTF-8-safe boundaries; the

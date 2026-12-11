@@ -24,7 +24,11 @@ interface ActiveJob {
 export interface StartJobInput {
   config: WorkspaceConfig;
   host: HostConfig;
-  target?: 'workspace' | 'scratch';
+  target?: 'workspace' | 'scratch' | 'attached';
+  /** Agent workspace id when it differs from the project config name (attached sources). */
+  workspaceId?: string;
+  attachment?: string;
+  attachedRoot?: string;
   sessionID: string;
   argv: string[];
   cwd?: string;
@@ -152,6 +156,10 @@ export class InProcessJobRegistry {
 
   async start(input: StartJobInput): Promise<StoredJob> {
     if (!input.sessionID) throw new AgentError('INVALID_REQUEST', 'a session is required for background jobs');
+    if (input.target === 'attached') {
+      throw new AgentError('INVALID_REQUEST', 'attached background jobs require the detached supervisor');
+    }
+    const workspaceId = input.workspaceId ?? input.config.name;
     const startup = new AbortController();
     const onAbort = () => startup.abort();
     input.startupSignal?.addEventListener('abort', onAbort, { once: true });
@@ -161,7 +169,7 @@ export class InProcessJobRegistry {
     let handle: ExecHandle;
     try {
       handle = await this.executor.start(client, {
-        workspaceId: input.config.name,
+        workspaceId,
         root: input.host.root,
         argv: input.argv,
         cwd: input.cwd,
@@ -185,13 +193,13 @@ export class InProcessJobRegistry {
     }
     input.startupSignal?.removeEventListener('abort', onAbort);
 
-    const key = jobKey(input.config.name, input.host.alias, handle.jobId);
+    const key = jobKey(workspaceId, input.host.alias, handle.jobId);
     const record: StoredJob = {
       key,
       jobId: handle.jobId,
       ...(handle.replicaId === undefined ? {} : { replicaId: handle.replicaId }),
       sessionID: input.sessionID,
-      workspace: input.config.name,
+      workspace: workspaceId,
       directory: this.ctx.location?.directory ?? input.config.dir,
       ...(input.target === undefined ? {} : { target: input.target }),
       host: input.host.alias,

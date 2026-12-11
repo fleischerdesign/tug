@@ -3,9 +3,9 @@
 import crypto from 'node:crypto';
 import type { AgentClient } from './protocol/client.js';
 import { AgentError } from './protocol/errors.js';
-import { connectHost, type ConnectOptions } from './protocol/operations.js';
+import { connectHost, startExecCommand, type ConnectOptions } from './protocol/operations.js';
 import type { HostConfig, WorkspaceConfig } from './config.js';
-import { BoundedCapture, tee, type CapturedOutput } from './protocol/output.js';
+import type { CapturedOutput } from './protocol/output.js';
 
 /** Which status path a project takes: attached or the managed/scratch status. */
 export function statusKind(config: Pick<WorkspaceConfig, 'attached'>, scratch: boolean): 'attached' | 'managed' {
@@ -290,105 +290,33 @@ export interface AttachedExecHandle {
   cancel(graceMs?: number): Promise<void>;
 }
 
-const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
-
-function delay(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new AgentError('CANCELLED', 'operation cancelled'));
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new AgentError('CANCELLED', 'operation cancelled'));
-    };
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-}
-
 /**
- * Start one command in the attached root and return a handle. There is no claim and no replica.
- *
- * Without `timeoutMs` there is no controller wall clock: only `signal` and connection loss end the
- * wait. With `timeoutMs`, the agent owns the deadline and the controller waits for its grace.
+ * Start one command in the attached root. The shared `startExecCommand` stream/status/cancel
+ * implementation does the work; this wrapper only adapts names and streaming callbacks.
  */
 export async function startAttachedExec(
   client: AgentClient,
   target: AttachedTarget,
   options: AttachedExecOptions,
 ): Promise<AttachedExecHandle> {
-  const start = (await client.request('exec.start', {
+  const handle = await startExecCommand(client, {
     workspaceId: target.workspaceId,
-    argv: options.argv,
+    root: target.root,
+    argv: [...options.argv],
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.env === undefined ? {} : { env: { ...options.env } }),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-  })) as { jobId: string; stdoutStream: number; stderrStream: number };
-  options.onStart?.(start.jobId);
-  const stdoutCapture = new BoundedCapture();
-  const stderrCapture = new BoundedCapture();
-  const stdoutTee = tee(
-    (chunk) => stdoutCapture.push(chunk),
-    ...(options.onStdout === undefined ? [] : [options.onStdout]),
-  );
-  const stderrTee = tee(
-    (chunk) => stderrCapture.push(chunk),
-    ...(options.onStderr === undefined ? [] : [options.onStderr]),
-  );
-  const timeout = options.timeoutMs === undefined ? null : options.timeoutMs + 60_000;
-  const stdout = client.collect(start.stdoutStream, {
-    initialCredit: 8 * 1024 * 1024,
-    timeoutMs: timeout,
-    signal: options.signal,
-    sink: stdoutTee,
+    attached: { root: target.root },
+    ...(options.onStart === undefined ? {} : { onStart: options.onStart }),
+    ...(options.onStdout === undefined ? {} : { stdoutSink: options.onStdout }),
+    ...(options.onStderr === undefined ? {} : { stderrSink: options.onStderr }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
   });
-  const stderr = client.collect(start.stderrStream, {
-    initialCredit: 8 * 1024 * 1024,
-    timeoutMs: timeout,
-    signal: options.signal,
-    sink: stderrTee,
-  });
-
-  const cancel = async (graceMs = 2000): Promise<void> => {
-    await client.request('exec.cancel', { jobId: start.jobId, graceMs }, 5000);
+  return {
+    jobId: handle.jobId,
+    result: handle.result,
+    cancel: (graceMs?: number) => handle.cancel(graceMs),
   };
-
-  const result = (async (): Promise<AttachedExecResult> => {
-    try {
-      await Promise.all([stdout, stderr]);
-      let record = (await client.request('exec.status', { jobId: start.jobId })) as {
-        state: string;
-        exitCode: number | null;
-        signal: number | null;
-      };
-      const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs + 60_000;
-      while (!TERMINAL.has(record.state)) {
-        if (deadline !== undefined && Date.now() >= deadline) break;
-        await delay(100, options.signal);
-        record = (await client.request('exec.status', { jobId: start.jobId })) as typeof record;
-      }
-      if (!TERMINAL.has(record.state)) {
-        throw new AgentError('OPERATION_UNKNOWN', `attached job ${start.jobId} did not finish`, true);
-      }
-      return {
-        jobId: start.jobId,
-        state: record.state,
-        exitCode: record.exitCode,
-        signal: record.signal,
-        stdout: stdoutCapture.finish(),
-        stderr: stderrCapture.finish(),
-      };
-    } catch (error) {
-      try { await cancel(); } catch { /* connection gone */ }
-      throw error;
-    }
-  })();
-
-  return { jobId: start.jobId, result, cancel };
 }
 
 /** Run one command in the attached root and wait for its bounded result. */

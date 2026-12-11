@@ -22,8 +22,7 @@ import {
 } from '../attached.js';
 import { applyEdit, decodeText, encodeText } from '../remote-text.js';
 import { renderOutput } from '../protocol/output.js';
-import { startAttachedJob } from './attached-jobs.js';
-import type { PluginContext, ToolContext, ToolResult } from './types.js';
+import type { PluginContext, StoredJob, ToolContext, ToolResult } from './types.js';
 import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, rewriteGlobPattern, routePatch, routePath } from './route.js';
 
 const FILE_CONTENT_LIMIT = 64 * 1024;
@@ -40,10 +39,21 @@ interface NativeTool {
   execute: (input: any, context?: any) => Promise<any>;
 }
 
+export interface AttachedBackgroundInput {
+  readonly session: AttachedSession;
+  readonly context?: ToolContext;
+  readonly argv: readonly string[];
+  readonly cwd?: string;
+  readonly env: Readonly<Record<string, string>>;
+  readonly timeoutMs?: number;
+}
+
 export interface AttachedToolRuntime {
   agentPath?: string;
   /** Test seam: replace the attached connection factory. The OpenCode runtime passes no options. */
   connect?: typeof connectAttached;
+  /** Start one attached background job through the detached supervisor. */
+  startBackground?: (input: AttachedBackgroundInput) => Promise<StoredJob>;
   /** Test seam: shorten the search wall clock. */
   searchTimeoutMs?: number;
   assertPermission: (
@@ -834,16 +844,12 @@ export async function installAttachedTools(
         if (typeof sessionID !== 'string' || sessionID.length === 0) {
           throw new AgentError('INVALID_REQUEST', 'an attached background shell requires a session id');
         }
-        const connect = runtime.connect ?? connectAttached;
-        const client = await connect(session.target, runtime.agentPath === undefined ? {} : { agentPath: runtime.agentPath });
-        await attachWorkspace(client, session.target, { register: false });
-        const record = await startAttachedJob({
-          client,
-          workspaceId: session.target.workspaceId,
-          workspace: session.config.name,
-          directory: session.directory,
-          host: session.host.alias,
-          sessionID,
+        if (runtime.startBackground === undefined) {
+          throw new AgentError('SUPERVISOR_UNAVAILABLE', 'the attached background job path is not configured; retry after the plugin reloads', true);
+        }
+        const record = await runtime.startBackground({
+          session,
+          context,
           argv: [session.config.shell, '-c', command],
           ...(cwd === undefined ? {} : { cwd }),
           env: session.config.env,

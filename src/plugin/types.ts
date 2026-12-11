@@ -66,7 +66,9 @@ export interface StoredJob {
   sessionID: string;
   workspace: string;
   directory: string;
-  target?: 'workspace' | 'scratch';
+  target?: 'workspace' | 'scratch' | 'attached';
+  attachment?: string;
+  attachedRoot?: string;
   host: string;
   argv: string[];
   state: string;

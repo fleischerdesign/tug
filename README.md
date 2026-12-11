@@ -181,7 +181,9 @@ list. That path provides the sixteen tools and the CLI, but not the OpenChamber 
 
 `tug_run` accepts `background: true`. The tool returns a `jobId`, the agent can end its turn, and
 the plugin resumes the same session through OpenCode's official `session.synthetic` API when the job
-finishes. The supervisor writes the full stdout/stderr to `<stateRoot>/logs/<jobId>.stdout|.stderr`
+finishes. Attached background jobs use the same detached supervisor; they survive a plugin or
+extension reload while the supervisor lives, are marked `interrupted` after a supervisor restart,
+and are killed by a server restart. The supervisor writes the full stdout/stderr to `<stateRoot>/logs/<jobId>.stdout|.stderr`
 (1 GiB per stream, 4 GiB store budget, overridable with `TUG_JOB_LOG_BUDGET_BYTES`) and
 `tug_job_status` reads it with
 `stream`, `offset` and `limit` (at most 64 KiB per call). `tug_jobs` lists the session's jobs; `tug_job_status` and

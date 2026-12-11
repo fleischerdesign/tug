@@ -362,7 +362,7 @@ export class SupervisorCore {
    * actual pool. An admission wait cannot outlive the pin protection window.
    */
   private admissionBlocked(record: JobRecord, request: StartRequest): boolean {
-    if (record.target === 'scratch') return false;
+    if (record.target === 'scratch' || record.target === 'attached') return false;
     const limit = request.maxReplicas ?? DEFAULT_MAX_REPLICAS;
     const key = this.jobKey(record);
     if (this.keyLoad(key) < limit) {
@@ -454,6 +454,7 @@ export class SupervisorCore {
         current.stdoutTail = update.stdoutTail;
         current.stderrTail = update.stderrTail;
       };
+      const attached = record.target === 'attached';
       handle = await this.executor.start(client, {
         workspaceId: record.workspace,
         root: record.host.root,
@@ -461,15 +462,19 @@ export class SupervisorCore {
         ...(record.cwd === undefined ? {} : { cwd: record.cwd }),
         env: request.env,
         ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
-        ...(request.expectedGeneration === undefined ? {} : { expectedGeneration: request.expectedGeneration }),
-        ...(request.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: request.expectedManifestDigest }),
-        owner: request.owner ?? `supervisor:${this.supervisor.instance}`,
-        ...(request.preferReplica === undefined ? {} : { preferReplica: request.preferReplica }),
-        ...(request.maxReplicas === undefined ? {} : { maxReplicas: request.maxReplicas }),
-        ...(request.idleMs === undefined ? {} : { idleMs: request.idleMs }),
-        ...(request.syncPolicy === undefined ? {} : { syncPolicy: request.syncPolicy }),
-        ...(record.target === 'scratch' ? { unmanaged: true } : {}),
-        assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
+        ...(attached
+          ? { attached: { root: record.attachedRoot ?? '' } }
+          : {
+            ...(request.expectedGeneration === undefined ? {} : { expectedGeneration: request.expectedGeneration }),
+            ...(request.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: request.expectedManifestDigest }),
+            owner: request.owner ?? `supervisor:${this.supervisor.instance}`,
+            ...(request.preferReplica === undefined ? {} : { preferReplica: request.preferReplica }),
+            ...(request.maxReplicas === undefined ? {} : { maxReplicas: request.maxReplicas }),
+            ...(request.idleMs === undefined ? {} : { idleMs: request.idleMs }),
+            ...(request.syncPolicy === undefined ? {} : { syncPolicy: request.syncPolicy }),
+            ...(record.target === 'scratch' ? { unmanaged: true } : {}),
+            assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
+          }),
         onProgress: progress,
         stdoutSink: (chunk) => stdoutSpool.write(chunk),
         stderrSink: (chunk) => stderrSpool.write(chunk),
@@ -733,10 +738,10 @@ export class SupervisorCore {
 
   /** Best effort and never part of the job outcome; the pin expires on its own if this fails. */
   private async releasePin(
-    request: Pick<StartRequest, 'pinId' | 'workspace' | 'host' | 'agentPath' | 'sshEnv' | 'sshPath' | 'helperPath' | 'keyPath'>,
+    request: Pick<StartRequest, 'pinId' | 'target' | 'workspace' | 'host' | 'agentPath' | 'sshEnv' | 'sshPath' | 'helperPath' | 'keyPath'>,
     client?: AgentClient,
   ): Promise<void> {
-    if (request.pinId === undefined) return;
+    if (request.target === 'attached' || request.pinId === undefined) return;
     let owned: AgentClient | undefined;
     try {
       owned = client ?? await this.executor.connect(request.host, startTransportOptions(request));
@@ -771,6 +776,8 @@ export class SupervisorCore {
       workspace: request.workspace,
       directory: request.directory,
       ...(request.target === undefined ? {} : { target: request.target }),
+      ...(request.attachment === undefined ? {} : { attachment: request.attachment }),
+      ...(request.attachedRoot === undefined ? {} : { attachedRoot: request.attachedRoot }),
       host: request.host,
       argv: [...request.argv],
       ...(request.cwd === undefined ? {} : { cwd: request.cwd }),

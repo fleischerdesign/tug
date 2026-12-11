@@ -108,7 +108,9 @@ export interface JobRecord {
   readonly sessionID: string;
   readonly workspace: string;
   readonly directory: string;
-  readonly target?: 'workspace' | 'scratch';
+  readonly target?: 'workspace' | 'scratch' | 'attached';
+  readonly attachment?: string;
+  readonly attachedRoot?: string;
   readonly host: JobHost;
   readonly argv: string[];
   readonly cwd?: string;
@@ -147,7 +149,9 @@ export interface StartRequest {
   readonly sessionID: string;
   readonly workspace: string;
   readonly directory: string;
-  readonly target?: 'workspace' | 'scratch';
+  readonly target?: 'workspace' | 'scratch' | 'attached';
+  readonly attachment?: string;
+  readonly attachedRoot?: string;
   readonly host: JobHost;
   readonly argv: string[];
   readonly cwd?: string;
@@ -301,7 +305,10 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && isNonEmptyString(value.sessionID)
     && isNonEmptyString(value.workspace)
     && isNonEmptyString(value.directory)
-    && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch')
+    && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
+    && (value.attachment === undefined || isNonEmptyString(value.attachment))
+    && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+    && (value.target !== 'attached' || (isNonEmptyString(value.attachment) && isNonEmptyString(value.attachedRoot)))
     && isHost(value.host)
     && isStringArray(value.argv)
     && typeof value.state === 'string'
@@ -330,6 +337,20 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && (value.waiting === undefined || isWaiting(value.waiting));
 }
 
+function isAttachedRequest(value: Record<string, unknown>): boolean {
+  return isNonEmptyString(value.attachment)
+    && isNonEmptyString(value.attachedRoot)
+    && value.pinId === undefined
+    && value.pinExpiresAt === undefined
+    && value.expectedGeneration === undefined
+    && value.expectedManifestDigest === undefined
+    && value.preferReplica === undefined
+    && value.maxReplicas === undefined
+    && value.idleMs === undefined
+    && value.syncPolicy === undefined
+    && value.owner === undefined;
+}
+
 function isLogState(value: unknown): value is JobLogState {
   return value === 'complete' || value === 'capped' || value === 'error';
 }
@@ -347,7 +368,10 @@ export function isStartRequest(value: unknown): value is StartRequest {
     && isNonEmptyString(value.sessionID)
     && isNonEmptyString(value.workspace)
     && isNonEmptyString(value.directory)
-    && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch')
+    && (value.target === undefined || value.target === 'workspace' || value.target === 'scratch' || value.target === 'attached')
+    && (value.attachment === undefined || isNonEmptyString(value.attachment))
+    && (value.attachedRoot === undefined || isNonEmptyString(value.attachedRoot))
+    && (value.target !== 'attached' || isAttachedRequest(value))
     && isHost(value.host)
     && isStringArray(value.argv)
     && (value.cwd === undefined || typeof value.cwd === 'string')

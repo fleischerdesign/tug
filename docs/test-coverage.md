@@ -225,6 +225,7 @@ not compatibility.
 | No attached controller deadline; timeout + 60 s grace | EXEC-03, EXEC-04, EXEC-07 | `test/unit/attached-exec-timeout.test.js` |
 | Streaming grep/glob/listing cap, cancel, partial timeout | EXEC-06, FAIL-03 | `test/unit/attached-search.test.js` |
 | Slow flood, 400 s no-timeout command and 600k search | EXEC-06, FAIL-03 | `test/slow/*.test.js` with `TUG_SLOW=1` |
+| Attached background job through the supervisor, reload survival and bounded log reads | JOB-08, JOB-09, JOB-10 | `test/unit/attached-supervisor.test.js`, `test/unit/attached-job-registry.test.js`, `test/unit/job-status.test.js`, `test/unit/supervisor.test.js` |
 
 ## Additional references
 

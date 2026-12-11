@@ -8,7 +8,7 @@ import { SupervisorCore } from '../../dist/supervisor/core.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 import { acquireLock } from '../../dist/supervisor/main.js';
 import { currentBootTime } from '../../dist/jobs/health.js';
-import { SUPERVISOR_PROTOCOL } from '../../dist/jobs/protocol.js';
+import { SUPERVISOR_PROTOCOL, isJobRecord, isStartRequest } from '../../dist/jobs/protocol.js';
 
 const roots = [];
 after(() => {
@@ -100,6 +100,47 @@ function fakeExecutor(jobId, pending, writes = undefined) {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
+describe('attached job protocol', () => {
+  test('round-trips an attached request and record; the records stay version 1', () => {
+    const attachedRequest = request('job-aaaaaaaaaaaaaaaaaaaaaaaa', {
+      target: 'attached',
+      attachment: 'aosp',
+      attachedRoot: '/srv/aosp',
+    });
+    assert.equal(isStartRequest(attachedRequest), true);
+    const job = record('job-bbbbbbbbbbbbbbbbbbbbbbbb', {
+      target: 'attached',
+      attachment: 'aosp',
+      attachedRoot: '/srv/aosp',
+    });
+    assert.equal(isJobRecord(job), true);
+    assert.equal(job.version, 1);
+  });
+
+  test('refuses missing attachment/root and every forbidden claim field', () => {
+    const base = request('job-cccccccccccccccccccccccc', {
+      target: 'attached',
+      attachment: 'aosp',
+      attachedRoot: '/srv/aosp',
+    });
+    assert.equal(isStartRequest({ ...base, attachment: undefined }), false);
+    assert.equal(isStartRequest({ ...base, attachedRoot: undefined }), false);
+    for (const [field, value] of [
+      ['pinId', 'pin-1'],
+      ['pinExpiresAt', 1],
+      ['expectedGeneration', 1],
+      ['expectedManifestDigest', 'sha256:abcd'],
+      ['preferReplica', 1],
+      ['maxReplicas', 2],
+      ['idleMs', 1000],
+      ['syncPolicy', { excludes: [] }],
+      ['owner', 'session:test'],
+    ]) {
+      assert.equal(isStartRequest({ ...base, [field]: value }), false, field);
+    }
+  });
+});
+
 describe('detached supervisor core', () => {
   test('claims a request, runs it, and records the terminal result', async () => {
     const store = new JobStore(root());
@@ -180,6 +221,51 @@ describe('detached supervisor core', () => {
     assert.equal(done.stdoutBytes, 5);
     assert.equal(fs.readFileSync(store.logPath(jobId, 'stdout'), 'utf8'), 'hello');
     assert.equal(fs.readFileSync(store.logPath(jobId, 'stderr'), 'utf8'), 'oops');
+  });
+
+  test('runs an attached request without a claim, pin, owner or sync fields', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const pending = deferred();
+    const { calls, executor } = fakeExecutor('remote-attached', pending);
+    const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
+    const jobId = 'job-eeeeeeeeeeeeeeeeeeeeeeee';
+    store.createRequest(request(jobId, {
+      target: 'attached',
+      attachment: 'aosp',
+      attachedRoot: '/srv/aosp',
+      argv: ['true'],
+    }));
+    await core.tick();
+    await settle();
+    assert.equal(calls.start, 1);
+    assert.deepEqual(calls.options.attached, { root: '/srv/aosp' });
+    assert.equal(calls.options.owner, undefined);
+    assert.equal(calls.options.expectedGeneration, undefined);
+    assert.equal(calls.options.expectedManifestDigest, undefined);
+    assert.equal(calls.options.syncPolicy, undefined);
+    assert.equal(calls.options.maxReplicas, undefined);
+    assert.equal(calls.options.preferReplica, undefined);
+    assert.equal(calls.options.unmanaged, undefined);
+    assert.deepEqual(calls.requests.filter(([method]) => method === 'store.unpin'), []);
+
+    const running = store.readJob(jobId);
+    assert.equal(running.target, 'attached');
+    assert.equal(running.attachment, 'aosp');
+    assert.equal(running.attachedRoot, '/srv/aosp');
+    pending.resolve({
+      jobId: 'remote-attached',
+      state: 'succeeded',
+      exitCode: 0,
+      signal: null,
+      stdout: { head: 'attached', tail: '', totalBytes: 8, omittedBytes: 0 },
+      stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
+    });
+    await settle();
+    const done = store.readJob(jobId);
+    assert.equal(done.state, 'succeeded');
+    assert.equal(done.stdoutBytes, 8);
+    assert.equal(done.stdoutTail, 'attached');
   });
 
   test('a cancel marker stops a running job and writes the cancelled state', async () => {
