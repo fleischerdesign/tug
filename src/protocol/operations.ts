@@ -1893,42 +1893,48 @@ export interface DownloadOptions {
 }
 
 /**
- * Reject symlinks in every existing component of a local path and return the
- * path the I/O will actually open. This is deliberately stricter than
- * realpath: a symlink may never redirect a transfer outside the approved path.
+ * Resolve a local path to the real path the OS will open. The nearest existing ancestor goes
+ * through `realpathSync` (so platform aliases such as macOS `/var` -> `/private/var` resolve),
+ * and the missing components are appended. A dangling symlink on the way is `PATH_UNSAFE`.
  */
-function assertNoSymlinkComponents(absolute: string): void {
-  const parsed = path.parse(absolute);
-  const relative = absolute.slice(parsed.root.length);
-  let current = parsed.root;
-  for (const component of relative.split(path.sep)) {
-    if (component === '') continue;
-    current = path.join(current, component);
-    let metadata: fs.Stats;
+function canonicalizeLocalLenient(absolute: string): string {
+  let current = absolute;
+  const missing: string[] = [];
+  for (;;) {
     try {
-      metadata = fs.lstatSync(current);
+      fs.lstatSync(current);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-      throw error;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ENOENT') {
+        const parent = path.dirname(current);
+        if (parent === current) {
+          throw new AgentError('PATH_UNSAFE', `${absolute} cannot be resolved`);
+        }
+        missing.unshift(path.basename(current));
+        current = parent;
+        continue;
+      }
+      throw new AgentError('PATH_UNSAFE', `${absolute} has an unresolvable component at ${current}`);
     }
-    if (metadata.isSymbolicLink()) {
-      throw new AgentError('PATH_UNSAFE', `${absolute} contains a symlink at ${current}`);
+    let resolved: string;
+    try {
+      resolved = fs.realpathSync(current);
+    } catch {
+      throw new AgentError('PATH_UNSAFE', `${absolute} contains a dangling symlink at ${current}`);
     }
-    if (current !== absolute && !metadata.isDirectory()) {
-      throw new AgentError('PATH_UNSAFE', `${absolute} has a non-directory parent at ${current}`);
-    }
+    return missing.length === 0 ? resolved : path.join(resolved, ...missing);
   }
 }
 
 /** Canonical local source for an upload; the returned path is the one opened. */
 export function canonicalTransferSource(file: string): string {
   const absolute = path.resolve(file);
-  assertNoSymlinkComponents(absolute);
-  const metadata = fs.lstatSync(absolute);
+  const source = canonicalizeLocalLenient(absolute);
+  const metadata = fs.lstatSync(source);
   if (!metadata.isFile()) {
     throw new AgentError('PATH_UNSAFE', `local file ${absolute} must be a regular file`);
   }
-  return absolute;
+  return source;
 }
 
 /** Identity of the exact source object that was approved and will be opened. */
@@ -1949,15 +1955,21 @@ export function transferTargetIdentity(file: string): { path: string; dev: numbe
   }
 }
 
-/** Resolve a local write target without following any symlink component. */
+/**
+ * Resolve a local write target. The parent is realpath-resolved leniently; the final component
+ * keeps its own name and must not be a symlink, so a redirect there is refused before approval.
+ */
 export function canonicalTransferTarget(file: string, createParent = true): string {
   const absolute = path.resolve(file);
-  assertNoSymlinkComponents(absolute);
+  const parent = canonicalizeLocalLenient(path.dirname(absolute));
+  const target = path.join(parent, path.basename(absolute));
   let metadata: fs.Stats | undefined;
   try {
-    metadata = fs.lstatSync(absolute);
+    metadata = fs.lstatSync(target);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new AgentError('PATH_UNSAFE', `destination ${absolute} has an unresolvable parent`);
+    }
   }
   if (metadata?.isSymbolicLink()) {
     throw new AgentError('PATH_UNSAFE', `destination ${absolute} is a symlink`);
@@ -1965,10 +1977,8 @@ export function canonicalTransferTarget(file: string, createParent = true): stri
   if (metadata && !metadata.isFile()) {
     throw new AgentError('PATH_UNSAFE', `destination ${absolute} is not a regular file`);
   }
-  if (createParent) fs.mkdirSync(path.dirname(absolute), { recursive: true });
-  // Re-check after mkdir: a concurrently introduced symlink must not slip in.
-  assertNoSymlinkComponents(path.dirname(absolute));
-  return absolute;
+  if (createParent) fs.mkdirSync(parent, { recursive: true });
+  return target;
 }
 
 async function sha256Fd(fd: number): Promise<string> {
@@ -2413,28 +2423,7 @@ export function artifactTarget(dest: string, artifact: string): string {
 
 /** Resolve existing symlinks and reject dangling links before a local artifact write. */
 export function canonicalArtifactTarget(dest: string, artifact: string): string {
-  const target = artifactTarget(dest, artifact);
-  let current = target;
-  const missing: string[] = [];
-  for (;;) {
-    try {
-      fs.lstatSync(current);
-      break;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      const parent = path.dirname(current);
-      if (parent === current) throw new AgentError('PATH_UNSAFE', `cannot resolve ${target}`);
-      missing.unshift(path.basename(current));
-      current = parent;
-    }
-  }
-  let real: string;
-  try {
-    real = fs.realpathSync(current);
-  } catch {
-    throw new AgentError('PATH_UNSAFE', `artifact target contains a dangling symlink: ${current}`);
-  }
-  return path.join(real, ...missing);
+  return canonicalTransferTarget(artifactTarget(dest, artifact), false);
 }
 
 export async function fetchArtifact(client: AgentClient, options: FetchOptions): Promise<FetchResult> {

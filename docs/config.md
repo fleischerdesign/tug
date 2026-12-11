@@ -437,6 +437,15 @@ controller use the only replica. With more than one replica and no id the read i
 `REPLICA_REQUIRED` and the replica list instead of silently reading replica 0. A transfer into a replica root is outside the sync manifest and therefore not
 tracked by the next workspace sync.
 
+On the local side a transfer path is authorized and opened by its real path: a symlinked parent,
+including the OS's own `/var` and `/tmp` aliases, resolves to the canonical directory, and the
+permission descriptor, `expectedTarget` and the file actually opened all use that canonical path.
+A source symlink resolves to the canonical regular file; a symlink at the final **destination**
+component is still `PATH_UNSAFE`. The parent `dev`/`ino` binding and the pre-write recheck remain
+the protection against a redirect between approval and write, and they now bind the real parent.
+The remote rules above are unchanged: the agent still refuses a remote path that traverses or ends
+in a symlink.
+
 The workspace's `status`, `sync plan`, `sync inspect`/recovery inspection and `fetch` paths are
 read-only. A plan is a read-only preview, works even before the first apply, and never writes a
 transaction journal. On a host without a replica these paths report that it does not exist; they

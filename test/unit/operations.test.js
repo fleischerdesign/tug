@@ -7,8 +7,9 @@ import { after, describe, test } from 'node:test';
 import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, DOWNLOAD_IDLE_TIMEOUT_MS, DOWNLOAD_TOTAL_TIMEOUT_MS, downloadFile, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, openWorkspaceUnmanaged, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, resetScratchRootWarningsForTest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
 import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 import { AgentError } from '../../dist/protocol/errors.js';
+import { canonicalPath } from '../helpers/paths.js';
 
-const base = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-operations-'));
+const base = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-operations-')));
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
 describe('admin request timeouts', () => {
@@ -477,17 +478,30 @@ describe('admin workspace operations', () => {
 });
 
 describe('transfer path policy', () => {
-  test('rejects a symlinked source and a symlinked destination parent', () => {
+  test('resolves a symlinked source and destination parent, and refuses a symlinked leaf', () => {
     const real = path.join(base, 'real-file.txt');
     const link = path.join(base, 'link-file.txt');
     fs.writeFileSync(real, 'payload');
     fs.symlinkSync(real, link);
-    assert.throws(() => canonicalTransferSource(link), /symlink/);
+    const source = canonicalTransferSource(link);
+    assert.equal(source, real);
+    assert.notEqual(source, link);
+
     const outside = path.join(base, 'outside-dir');
     fs.mkdirSync(outside, { recursive: true });
     const parent = path.join(base, 'linked-parent');
     fs.symlinkSync(outside, parent);
-    assert.throws(() => canonicalTransferTarget(path.join(parent, 'out.txt')), /symlink/);
+    const target = canonicalTransferTarget(path.join(parent, 'out.txt'));
+    assert.equal(target, path.join(outside, 'out.txt'));
+    // The resolved path, not the lexical one, is what the caller writes.
+    fs.writeFileSync(target, 'written through the resolved parent');
+    assert.equal(fs.readFileSync(path.join(outside, 'out.txt'), 'utf8'), 'written through the resolved parent');
+
+    const leaf = path.join(base, 'leaf.txt');
+    fs.writeFileSync(leaf, 'leaf');
+    const leafLink = path.join(base, 'leaf-link.txt');
+    fs.symlinkSync(leaf, leafLink);
+    assert.throws(() => canonicalTransferTarget(leafLink), /symlink/);
   });
 });
 

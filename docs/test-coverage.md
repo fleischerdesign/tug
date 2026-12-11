@@ -78,6 +78,7 @@ not compatibility.
 | A sync-less `OWNERSHIP_REQUIRED` is non-grantable and redirects to a sync | EXEC-14 | `test/integration/exec-policy.test.js`, `test/unit/operations.test.js` |
 | Bun/Node scan conformance over both module roots | RUNTIME-01 | `test/integration/runtime-conformance.test.js` |
 | Download inactivity watchdog and absolute budget, digest/size unchanged | XFR-10 | `test/unit/client.test.js` (`stream watchdogs`), `test/unit/operations.test.js` (`downloadFile uses the download watchdogs and still verifies size and digest`) |
+| Local transfer paths resolve to their real path before authorization; final destination symlinks stay refused | XFR-11 | `test/unit/operations.test.js` (`transfer path policy`), `test/unit/plugin.test.js` (canonical source/target descriptors) |
 | Native override routing status, `tug_status.routing` and the status-section warning | CTL-55 | `test/unit/attached-tools-output.test.js` (`attached routing status`), `test/unit/status-view.test.js`, `test/unit/routing-status.test.js`, `test/unit/plugin.test.js` |
 | Latest OpenCode/OpenChamber contract check (daily, dispatch, release) | CTL-56 | `scripts/check-contract.mjs` |
 | Interrupted claim idle accounting | POOL-14 | `agent/src/pool.rs` |
