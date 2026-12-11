@@ -2264,7 +2264,8 @@ fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<(), OpenErro
         };
         if let Ok(stat) = crate::fsat::stat_leaf(&parent, temp) {
             let matches =
-                stat.st_ino == ino && pending.dev.map(|dev| stat.st_dev == dev).unwrap_or(true);
+                stat.st_ino == ino
+                    && pending.dev.map(|dev| crate::fsat::device_number(stat.st_dev) == dev).unwrap_or(true);
             if matches {
                 let _ = crate::fsat::unlink(&parent, temp);
             }
