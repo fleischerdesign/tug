@@ -87,6 +87,14 @@ function tagged(result, session, target, extra = {}) {
 function withNativeOutput(native, result, value) {
     return native.output === undefined ? result : { ...result, output: value };
 }
+/** A remote file is absent both when the leaf is missing and when a parent directory is. */
+function absentFile(error) {
+    if (!(error instanceof AgentError))
+        return false;
+    if (error.code === 'NOT_FOUND')
+        return true;
+    return error.code === 'PATH_UNSAFE' && error.details.reason === 'missing-parent';
+}
 const GLOB_LIMIT_DEFAULT = 100;
 const GLOB_LIMIT_MAX = 1000;
 const GREP_LINE_MAX = 2000;
@@ -380,7 +388,7 @@ export async function installAttachedTools(ctx, runtime) {
             catch (error) {
                 if (error instanceof AgentError && error.code === 'CONTENT_CHANGED')
                     throw error;
-                if (!(error instanceof AgentError) || error.code !== 'NOT_FOUND')
+                if (!absentFile(error))
                     throw error;
                 if (cached !== undefined) {
                     throw new AgentError('CONTENT_CHANGED', 'the attached file disappeared since it was read', false, {
