@@ -123,7 +123,7 @@ describe('invariant core controller', { skip: !available && `agent binary not bu
         owner: 'session:invariant-dirty',
       });
       assert.equal(run.state, 'succeeded', String(run.exec?.stderr));
-      assert.equal(run.exec.stdout.toString('utf8'), 'app\n');
+      assert.equal(run.exec.stdout.head, 'app\n');
       assert.equal(fs.existsSync(path.join(root, 'dirty.txt')), false);
     } finally {
       client.close();

@@ -394,7 +394,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         unmanaged: true,
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.exec.stdout.toString('utf8'), 'scratch-ok');
+      assert.equal(result.exec.stdout.head, 'scratch-ok');
       assert.equal(result.sync, null);
       assert.equal(fs.existsSync(path.join(state, workspaceId, 'state.json')), false);
     } finally {
@@ -425,7 +425,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         unmanaged: true,
       });
       assert.equal(read.state, 'succeeded');
-      assert.equal(read.exec.stdout.toString('utf8'), 'uploaded through scratch\n');
+      assert.equal(read.exec.stdout.head, 'uploaded through scratch\n');
 
       const written = await runWorkspace(client, workspaceConfig(workspaceId, base), hostFor(root), {
         argv: ['sh', '-c', 'printf "from the scratch command\\n" > out.txt'],
@@ -874,7 +874,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
         const result = await handle.result;
         assert.equal(result.state, 'succeeded');
         assert.equal(result.manifestDigest, prepared.sync.manifestDigest);
-        assert.equal(result.stdout.toString('utf8'), 'pinned-run');
+        assert.equal(result.stdout.head, 'pinned-run');
       } finally {
         await unpinManifest(client, { workspaceId, pinId: prepared.pin.pinId });
         await holdOne.release();

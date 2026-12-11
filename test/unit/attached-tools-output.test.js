@@ -133,8 +133,13 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
           throw new Error(`unexpected method ${method}`);
       }
     },
-    async collect(streamId) {
-      return buffers.get(streamId) ?? Buffer.alloc(0);
+    async collect(streamId, options = {}) {
+      const bytes = buffers.get(streamId) ?? Buffer.alloc(0);
+      if (bytes.length > 0) {
+        options.sink?.(bytes);
+        options.onData?.(bytes);
+      }
+      return bytes;
     },
     async upload(streamId, bytes) {
       uploads.push(bytes);

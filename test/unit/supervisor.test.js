@@ -65,7 +65,7 @@ function record(jobId, overrides = {}) {
   };
 }
 
-function fakeExecutor(jobId, pending) {
+function fakeExecutor(jobId, pending, writes = undefined) {
   const calls = { connect: 0, start: 0, cancel: 0, close: 0, clientClose: 0, options: null, requests: [] };
   const client = {
     request: async (method, params) => {
@@ -85,7 +85,15 @@ function fakeExecutor(jobId, pending) {
     calls,
     executor: {
       connect: async () => { calls.connect += 1; return client; },
-      start: async (_client, options) => { calls.start += 1; calls.options = options; return handle; },
+      start: async (_client, options) => {
+        calls.start += 1;
+        calls.options = options;
+        if (writes !== undefined) {
+          options.stdoutSink?.(Buffer.from(writes.stdout ?? ''));
+          options.stderrSink?.(Buffer.from(writes.stderr ?? ''));
+        }
+        return handle;
+      },
     },
   };
 }
@@ -135,8 +143,8 @@ describe('detached supervisor core', () => {
       state: 'succeeded',
       exitCode: 0,
       signal: null,
-      stdout: Buffer.from('hello'),
-      stderr: Buffer.alloc(0),
+      stdout: { head: 'hello', tail: '', totalBytes: 5, omittedBytes: 0 },
+      stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
     });
     await settle();
     const done = store.readJob(jobId);
@@ -145,6 +153,33 @@ describe('detached supervisor core', () => {
     assert.equal(done.stdoutTail, 'hello');
     assert.equal(core.activeCount(), 0);
     assert.ok(calls.close >= 1);
+  });
+
+  test('writes full logs and records their state', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const pending = deferred();
+    const { executor } = fakeExecutor('remote-log', pending, { stdout: 'hello', stderr: 'oops' });
+    const core = new SupervisorCore({ store, instance: 'inst', startedAt: 1, version: 'test', executor });
+    const jobId = 'job-ffffffffffffffffffffffff';
+    store.createRequest(request(jobId, { target: 'scratch' }));
+    await core.tick();
+    await settle();
+    pending.resolve({
+      jobId: 'remote-log',
+      state: 'succeeded',
+      exitCode: 0,
+      signal: null,
+      stdout: { head: 'hello', tail: '', totalBytes: 5, omittedBytes: 0 },
+      stderr: { head: 'oops', tail: '', totalBytes: 4, omittedBytes: 0 },
+    });
+    await settle();
+    const done = store.readJob(jobId);
+    assert.equal(done.stdoutLog, 'complete');
+    assert.equal(done.stderrLog, 'complete');
+    assert.equal(done.stdoutBytes, 5);
+    assert.equal(fs.readFileSync(store.logPath(jobId, 'stdout'), 'utf8'), 'hello');
+    assert.equal(fs.readFileSync(store.logPath(jobId, 'stderr'), 'utf8'), 'oops');
   });
 
   test('a cancel marker stops a running job and writes the cancelled state', async () => {
@@ -163,7 +198,7 @@ describe('detached supervisor core', () => {
     assert.equal(calls.cancel, 1);
     assert.equal(store.readJob(jobId).state, 'cancel-requested');
 
-    pending.resolve({ jobId: 'remote-2', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'remote-2', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await settle();
     assert.equal(store.readJob(jobId).state, 'cancelled');
     assert.equal(store.listCancelIds().length, 0);
@@ -246,8 +281,8 @@ describe('detached supervisor core', () => {
       state: 'succeeded',
       exitCode: 0,
       signal: null,
-      stdout: Buffer.alloc(0),
-      stderr: Buffer.alloc(0),
+      stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
+      stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
     });
     await settle();
     assert.equal(core.idle(), true);
@@ -275,13 +310,13 @@ describe('detached supervisor core', () => {
     assert.equal(sequence, 1);
     assert.equal(store.readJob('job-ffffffffffffffffffffffff').state, 'queued');
 
-    first.resolve({ jobId: 'remote-a', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    first.resolve({ jobId: 'remote-a', state: 'succeeded', exitCode: 0, signal: null, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await settle();
     await core.tick();
     await settle();
     assert.equal(sequence, 2);
     assert.equal(store.readJob('job-ffffffffffffffffffffffff').state, 'running');
-    second.resolve({ jobId: 'remote-b', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    second.resolve({ jobId: 'remote-b', state: 'succeeded', exitCode: 0, signal: null, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await settle();
   });
 
@@ -302,7 +337,7 @@ describe('detached supervisor core', () => {
     await core.shutdown(50);
     assert.equal(calls.cancel, 1);
     assert.equal(store.readJob(jobId).state, 'interrupted');
-    pending.resolve({ jobId: 'remote-3', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'remote-3', state: 'succeeded', exitCode: 0, signal: null, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await settle();
     assert.equal(store.readJob(jobId).state, 'interrupted');
   });
@@ -416,8 +451,8 @@ describe('supervisor pool exhaustion retries', () => {
       state: 'succeeded',
       exitCode: 0,
       signal: null,
-      stdout: Buffer.alloc(0),
-      stderr: Buffer.alloc(0),
+      stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
+      stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
     });
     await settle();
     assert.equal(harness.store.readJob(harness.jobId).state, 'succeeded');
@@ -532,8 +567,8 @@ describe('supervisor replica-capacity admission', () => {
     state: 'succeeded',
     exitCode: 0,
     signal: null,
-    stdout: Buffer.alloc(0),
-    stderr: Buffer.alloc(0),
+    stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
+    stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
   });
 
   test('holds jobs above maxReplicas without blocking another workspace key', async () => {

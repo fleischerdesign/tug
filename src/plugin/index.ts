@@ -61,6 +61,7 @@ import { BackgroundJobs } from './background.js';
 import { installAttachedTools } from './attached-tools.js';
 import { attachedJobList, attachedJobStatus, cancelAttachedJob, cleanupAttachedJobs, startAttachedJob } from './attached-jobs.js';
 import { attachWorkspace, attachedTarget, connectAttached, execAttached, probeAttached, readAttached, writeAttached } from '../attached.js';
+import { renderOutput } from '../protocol/output.js';
 import type { PermissionInput, PluginContext, SessionInfo, StoredJob, ToolContext, ToolDefinition, ToolResult } from './types.js';
 
 const string = { type: 'string' } as const;
@@ -557,8 +558,8 @@ export function runOutput(
     syncPlanToken: sync?.planToken ?? null,
     syncItems: sync?.items ?? [],
     syncTruncated: sync?.changesTruncated ?? false,
-    stdout: exec ? truncated(exec.stdout.toString('utf8')) : '',
-    stderr: exec ? truncated(exec.stderr.toString('utf8')) : '',
+    stdout: exec ? renderOutput(exec.stdout) : '',
+    stderr: exec ? renderOutput(exec.stderr) : '',
     nextStep,
   };
 }
@@ -587,6 +588,8 @@ export function storedJobOutput(record: StoredJob): Record<string, unknown> {
     stderrBytes: record.stderrBytes,
     stdoutTail: record.stdoutTail,
     stderrTail: record.stderrTail,
+    stdoutLog: record.stdoutLog ?? null,
+    stderrLog: record.stderrLog ?? null,
     error: record.error ?? null,
   };
 }
@@ -2201,7 +2204,12 @@ export default {
         name: 'tug_job_status',
         description: 'Show the state and bounded output tail of a background Tug job. The job must belong to this session or to a session below it.',
         options: { codemode: false },
-        input: schema({ jobId: string }, ['jobId']),
+        input: schema({
+          jobId: string,
+          stream: { type: 'string', enum: ['stdout', 'stderr'] },
+          offset: { type: 'number', minimum: 0 },
+          limit: { type: 'number', minimum: 1, maximum: 64 * 1024 },
+        }, ['jobId']),
         output: output({
           workspace: string, target: string, host: string, jobId: string,
           argv: stringArray, commandLabel: string,
@@ -2212,12 +2220,33 @@ export default {
           startedAt: { type: 'number' }, endedAt: { type: ['number', 'null'] },
           stdoutBytes: { type: 'number' }, stderrBytes: { type: 'number' },
           stdoutTail: string, stderrTail: string, error: { type: ['string', 'null'] },
+          stdoutLog: { type: ['string', 'null'] }, stderrLog: { type: ['string', 'null'] },
+          chunk: string, offset: { type: 'number' }, limit: { type: 'number' }, nextOffset: { type: 'number' },
+          eof: boolean, totalBytes: { type: 'number' },
         }, ['workspace', 'target', 'host', 'jobId', 'argv', 'commandLabel', 'replicaId', 'state', 'stateLabel', 'runLabel', 'supervised', 'exitLabel', 'startedAt', 'stdoutBytes', 'stderrBytes']),
         async execute(input, context) {
           if (typeof input.jobId !== 'string') throw new AgentError('INVALID_REQUEST', 'jobId is required');
           const sessionID = sessionIDOf(context);
-          const job = attachedJobStatus(input.jobId, sessionID) ?? await registry.status(input.jobId, sessionID);
+          const attached = attachedJobStatus(input.jobId, sessionID);
+          const job = attached ?? await registry.status(input.jobId, sessionID);
           if (!job) throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
+          if (input.stream !== undefined || input.offset !== undefined || input.limit !== undefined) {
+            if (input.stream !== 'stdout' && input.stream !== 'stderr') {
+              throw new AgentError('INVALID_REQUEST', 'stream must be stdout or stderr');
+            }
+            if (attached !== null || job.supervised !== true) {
+              throw new AgentError('INVALID_REQUEST', 'this job has no controller-side log');
+            }
+            const offset = input.offset === undefined ? 0 : Number(input.offset);
+            const limit = input.limit === undefined ? 64 * 1024 : Number(input.limit);
+            if (!Number.isInteger(offset) || offset < 0) throw new AgentError('INVALID_REQUEST', 'offset must be a non-negative integer');
+            if (!Number.isInteger(limit) || limit < 1 || limit > 64 * 1024) {
+              throw new AgentError('INVALID_REQUEST', 'limit must be an integer between 1 and 65536');
+            }
+            const log = await registry.readLog(input.jobId, sessionID, input.stream, offset, limit);
+            if (log === null) throw new AgentError('JOB_NOT_FOUND', `unknown job ${input.jobId}`);
+            return jsonResult({ ...storedJobOutput(job), ...log });
+          }
           return jsonResult(storedJobOutput(job));
         },
       });
@@ -2226,7 +2255,12 @@ export default {
         name: 'tug_job_cancel',
         description: 'Request cancellation of a background Tug job by id. The job must belong to this session or to a session below it.',
         options: { codemode: false, permission: 'tug.job.cancel' },
-        input: schema({ jobId: string }, ['jobId']),
+        input: schema({
+          jobId: string,
+          stream: { type: 'string', enum: ['stdout', 'stderr'] },
+          offset: { type: 'number', minimum: 0 },
+          limit: { type: 'number', minimum: 1, maximum: 64 * 1024 },
+        }, ['jobId']),
         output: output({
           workspace: string, target: string, host: string, jobId: string,
           argv: stringArray, commandLabel: string,
@@ -2237,6 +2271,7 @@ export default {
           startedAt: { type: 'number' }, endedAt: { type: ['number', 'null'] },
           stdoutBytes: { type: 'number' }, stderrBytes: { type: 'number' },
           stdoutTail: string, stderrTail: string, error: { type: ['string', 'null'] },
+          stdoutLog: { type: ['string', 'null'] }, stderrLog: { type: ['string', 'null'] },
         }, ['workspace', 'target', 'host', 'jobId', 'argv', 'commandLabel', 'replicaId', 'state', 'stateLabel', 'runLabel', 'supervised', 'exitLabel', 'startedAt', 'stdoutBytes', 'stderrBytes']),
         async execute(input, context) {
           if (typeof input.jobId !== 'string') throw new AgentError('INVALID_REQUEST', 'jobId is required');

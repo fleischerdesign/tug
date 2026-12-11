@@ -50,6 +50,7 @@ import {
   syncWorkspace,
   uploadFile,
 } from './protocol/operations.js';
+import { renderOutput } from './protocol/output.js';
 
 interface Parsed {
   command: string;
@@ -955,8 +956,8 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         process.stdout.write(`  ${change.action.padEnd(7)} ${change.path}\n`);
       }
     } else if (result.exec) {
-      process.stdout.write(result.exec.stdout);
-      process.stderr.write(result.exec.stderr);
+      process.stdout.write(renderOutput(result.exec.stdout));
+      process.stderr.write(renderOutput(result.exec.stderr));
       if (result.replicaId !== undefined) process.stderr.write(`replica ${result.replicaId}\n`);
     }
     emitTimings(phaseTimings, scanStats);
@@ -1027,8 +1028,8 @@ async function cmdExec(parsed: Parsed): Promise<void> {
         owner: processOwner(),
         ...hostPolicy(host),
       })).exec!;
-    process.stdout.write(result.stdout);
-    process.stderr.write(result.stderr);
+    process.stdout.write(renderOutput(result.stdout));
+    process.stderr.write(renderOutput(result.stderr));
     if (result.replicaId !== undefined) process.stderr.write(`replica ${result.replicaId}\n`);
     if (flagSet(parsed.flags, 'json')) {
       process.stdout.write(JSON.stringify({

@@ -117,6 +117,46 @@ describe('detached job store', () => {
     assert.ok(store.readJob('job-dddddddddddddddddddddddd'));
   });
 
+  test('reads log chunks by offset and reports eof', () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const jobId = 'job-ffffffffffffffffffffffff';
+    fs.writeFileSync(store.logPath(jobId, 'stdout'), 'abcdefghij', { mode: 0o600 });
+    const first = store.readLog(jobId, 'stdout', 0, 4);
+    assert.deepEqual(first, { chunk: 'abcd', offset: 0, nextOffset: 4, eof: false, totalBytes: 10 });
+    const last = store.readLog(jobId, 'stdout', 8, 4);
+    assert.deepEqual(last, { chunk: 'ij', offset: 8, nextOffset: 10, eof: true, totalBytes: 10 });
+    const past = store.readLog(jobId, 'stdout', 20, 4);
+    assert.equal(past.chunk, '');
+    assert.equal(past.eof, true);
+    assert.equal(past.totalBytes, 10);
+  });
+
+  test('evicts oldest terminal logs to stay under the budget', () => {
+    const store = new JobStore(root(), { logBudgetBytes: 5 });
+    store.ensure();
+    const ids = ['job-111111111111111111111111', 'job-222222222222222222222222', 'job-333333333333333333333333'];
+    ids.forEach((jobId, index) => {
+      store.writeJob(record({ jobId, state: 'succeeded', startedAt: 100 + index, endedAt: 100 + index }));
+      fs.writeFileSync(store.logPath(jobId, 'stdout'), 'abc', { mode: 0o600 });
+    });
+    assert.equal(store.pruneLogs(200, 5), 2);
+    assert.equal(fs.existsSync(store.logPath(ids[0], 'stdout')), false);
+    assert.equal(fs.existsSync(store.logPath(ids[1], 'stdout')), false);
+    assert.equal(fs.readFileSync(store.logPath(ids[2], 'stdout'), 'utf8'), 'abc');
+  });
+
+  test('expired records remove their logs', () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const old = Date.now() - 8 * 24 * 60 * 60 * 1000;
+    const jobId = 'job-444444444444444444444444';
+    store.writeJob(record({ jobId, state: 'succeeded', startedAt: old, endedAt: old, updatedAt: old }));
+    fs.writeFileSync(store.logPath(jobId, 'stderr'), 'gone', { mode: 0o600 });
+    store.prune(Date.now());
+    assert.equal(fs.existsSync(store.logPath(jobId, 'stderr')), false);
+  });
+
   test('ignores malformed records and discovery files', () => {
     const store = new JobStore(root());
     store.ensure();

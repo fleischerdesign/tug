@@ -169,6 +169,13 @@ complete environment of the remote shell: without `env.PATH` the shell has no PA
 shell may substitute its own fallback. `rg` and `find` above are examples; the host must actually
 provide the binaries a clause names.
 
+The attached `grep`, `glob` and directory-listing wrappers parse NUL records while the remote
+command is still running. They stop adding records at cap+1, send `exec.cancel`, and keep draining
+to `stream.end`; the result carries `truncated:true` and `reason:"cap"`. A 16 MiB backstop and the
+existing 60 s search budget do the same and report `reason:"cap"` or `reason:"timeout"`; a timeout
+returns the partial result instead of an error. Results are in traversal order, not the native
+mtime order. A 0 exit is not required after a cancellation.
+
 `tug status` does not report local files shadowed by the attached tree. Paths under D still route
 to the attachment; the omission is reporting-only. The native `patch` tool is refused for remote
 paths; use `write`/`edit` or the shell.

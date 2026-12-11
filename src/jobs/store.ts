@@ -3,6 +3,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { ensurePrivateDir, listJsonFiles, readJsonFile, removeFile, writeJsonAtomic } from './io.js';
 import {
   JOB_RETENTION_MS,
@@ -17,12 +18,19 @@ import {
   type SupervisorDrain,
   type SupervisorLock,
 } from './protocol.js';
+import { DEFAULT_LOG_BUDGET_BYTES, MAX_LOG_READ_BYTES, type OutputStream } from '../protocol/output.js';
 
 const LOG_LIMIT = 2 * 1024 * 1024;
 const LOG_KEEP = 1024 * 1024;
 
 export class JobStore {
-  constructor(readonly root: string) {}
+  readonly logBudgetBytes: number;
+
+  constructor(readonly root: string, options: { logBudgetBytes?: number } = {}) {
+    const configured = Number(process.env.TUG_JOB_LOG_BUDGET_BYTES);
+    this.logBudgetBytes = options.logBudgetBytes
+      ?? (Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_LOG_BUDGET_BYTES);
+  }
 
   private get jobsDir(): string {
     return path.join(this.root, 'jobs');
@@ -56,8 +64,12 @@ export class JobStore {
     return path.join(this.root, 'supervisor.drain.json');
   }
 
-  private get logPath(): string {
+  private get operatorLogPath(): string {
     return path.join(this.root, 'supervisor.log');
+  }
+
+  private get logsDir(): string {
+    return path.join(this.root, 'logs');
   }
 
   ensure(): void {
@@ -67,6 +79,7 @@ export class JobStore {
     ensurePrivateDir(this.claimedDir);
     ensurePrivateDir(this.abortedDir);
     ensurePrivateDir(this.cancelDir);
+    ensurePrivateDir(this.logsDir);
     const staleBefore = Date.now() - 10 * 60 * 1000;
     for (const directory of [this.jobsDir, this.requestsDir, this.claimedDir, this.abortedDir, this.cancelDir]) {
       for (const entry of fs.readdirSync(directory)) {
@@ -290,9 +303,132 @@ export class JobStore {
       const ended = job.endedAt ?? job.startedAt;
       if (ended + JOB_RETENTION_MS >= now) continue;
       removeFile(path.join(this.jobsDir, `${job.jobId}.json`));
+      this.removeLogs(job.jobId);
       removed += 1;
     }
+    this.pruneLogs(now);
     return removed;
+  }
+
+  // ---- job logs -----------------------------------------------------------
+
+  logPath(jobId: string, stream: OutputStream): string {
+    return path.join(this.logsDir, `${jobId}.${stream}`);
+  }
+
+  removeLogs(jobId: string): void {
+    try {
+      removeFile(this.logPath(jobId, 'stdout'));
+      removeFile(this.logPath(jobId, 'stderr'));
+    } catch {
+      // A log that cannot be removed never changes a job's outcome.
+    }
+  }
+
+  /** Current on-disk size of both logs, 0 when absent. */
+  jobLogBytes(jobId: string): number {
+    let bytes = 0;
+    for (const stream of ['stdout', 'stderr'] as const) {
+      try {
+        bytes += fs.statSync(this.logPath(jobId, stream)).size;
+      } catch {
+        // absent
+      }
+    }
+    return bytes;
+  }
+
+  /**
+   * Evict the oldest terminal job logs until the store is under budget. The job record and its
+   * existing tail stay; only the full-log files disappear.
+   */
+  pruneLogs(now = Date.now(), budget = this.logBudgetBytes): number {
+    const terminal = this.listJobs()
+      .filter((job) => isTerminal(job.state))
+      .sort((left, right) => (left.endedAt ?? left.startedAt) - (right.endedAt ?? right.startedAt));
+    let total = 0;
+    const sizes = new Map<string, number>();
+    for (const job of terminal) {
+      const size = this.jobLogBytes(job.jobId);
+      sizes.set(job.jobId, size);
+      total += size;
+    }
+    let removed = 0;
+    for (const job of terminal) {
+      if (total <= budget) break;
+      const size = sizes.get(job.jobId) ?? 0;
+      if (size === 0) continue;
+      this.removeLogs(job.jobId);
+      total -= size;
+      removed += 1;
+    }
+    // Logs without a record are not addressable by any status call.
+    try {
+      const known = new Set(this.listJobs().map((job) => job.jobId));
+      for (const file of fs.readdirSync(this.logsDir)) {
+        const match = /^(job-[a-f0-9]{16,64})\.(stdout|stderr)$/.exec(file);
+        if (match !== null && !known.has(match[1]!)) removeFile(path.join(this.logsDir, file));
+      }
+    } catch {
+      // The directory may not exist yet.
+    }
+    return removed;
+  }
+
+  /** Read at most `limit` bytes of a job log, starting at a UTF-8-safe `offset`. */
+  readLog(
+    jobId: string,
+    stream: OutputStream,
+    offset: number,
+    limit = MAX_LOG_READ_BYTES,
+  ): { chunk: string; offset: number; nextOffset: number; eof: boolean; totalBytes: number } {
+    const file = this.logPath(jobId, stream);
+    let size = 0;
+    try {
+      size = fs.statSync(file).size;
+    } catch {
+      return { chunk: '', offset, nextOffset: offset, eof: true, totalBytes: 0 };
+    }
+    const bounded = Math.min(MAX_LOG_READ_BYTES, Math.max(1, Math.trunc(limit)));
+    const start = Math.max(0, Math.min(offset, size));
+    const readSize = Math.min(bounded + 4, size - start);
+    const buffer = Buffer.alloc(readSize);
+    let bytes = 0;
+    try {
+      const fd = fs.openSync(file, 'r');
+      try {
+        bytes = fs.readSync(fd, buffer, 0, readSize, start);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return { chunk: '', offset, nextOffset: start, eof: true, totalBytes: size };
+    }
+    let value = buffer.subarray(0, bytes);
+    let skipped = 0;
+    while (skipped < value.length && (value[skipped]! & 0xc0) === 0x80) skipped += 1;
+    value = value.subarray(skipped);
+    if (value.length > bounded) value = value.subarray(0, bounded);
+    let lead = -1;
+    for (let index = Math.max(0, value.length - 4); index < value.length; index += 1) {
+      if ((value[index]! & 0xc0) !== 0x80) lead = index;
+    }
+    if (lead >= 0) {
+      const first = value[lead]!;
+      const expected = first < 0x80 ? 1 : first < 0xe0 ? 2 : first < 0xf0 ? 3 : first < 0xf8 ? 4 : 1;
+      if (lead + expected > value.length) value = value.subarray(0, lead);
+    }
+    const decoder = new StringDecoder('utf8');
+    const chunk = decoder.write(value) + decoder.end();
+    const consumed = skipped + value.length;
+    const nextOffset = start + consumed;
+    return {
+      chunk,
+      offset,
+      nextOffset,
+      eof: nextOffset >= size,
+      totalBytes: size,
+    };
   }
 
   // ---- operator log -------------------------------------------------------
@@ -300,14 +436,14 @@ export class JobStore {
   log(message: string): void {
     const line = `[${new Date().toISOString()}] ${message}\n`;
     try {
-      fs.appendFileSync(this.logPath, line, { mode: 0o600 });
-      const stat = fs.statSync(this.logPath);
+      fs.appendFileSync(this.operatorLogPath, line, { mode: 0o600 });
+      const stat = fs.statSync(this.operatorLogPath);
       if (stat.size <= LOG_LIMIT) return;
-      const content = fs.readFileSync(this.logPath);
+      const content = fs.readFileSync(this.operatorLogPath);
       const tail = content.subarray(Math.max(0, content.length - LOG_KEEP));
-      const temporary = `${this.logPath}.tmp-${process.pid}`;
+      const temporary = `${this.operatorLogPath}.tmp-${process.pid}`;
       fs.writeFileSync(temporary, tail, { mode: 0o600 });
-      fs.renameSync(temporary, this.logPath);
+      fs.renameSync(temporary, this.operatorLogPath);
     } catch {
       // Logging must never change a job's outcome.
     }

@@ -2,6 +2,7 @@
 
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import path from 'node:path';
 import type { AgentClient } from '../protocol/client.js';
 import { TugError } from '../errors.js';
@@ -13,17 +14,24 @@ import {
   attachWorkspace,
   connectAttached,
   execAttached,
+  startAttachedExec,
   readAttached,
   writeAttached,
+  type AttachedExecResult,
   type AttachedTarget,
 } from '../attached.js';
 import { applyEdit, decodeText, encodeText } from '../remote-text.js';
+import { renderOutput } from '../protocol/output.js';
 import { startAttachedJob } from './attached-jobs.js';
 import type { PluginContext, ToolContext, ToolResult } from './types.js';
 import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, rewriteGlobPattern, routePatch, routePath } from './route.js';
 
 const FILE_CONTENT_LIMIT = 64 * 1024;
 const SEARCH_CAP = 100;
+const LIST_CAP = 1000;
+const SEARCH_TIMEOUT_MS = 60_000;
+const SEARCH_BYTE_LIMIT = 16 * 1024 * 1024;
+type SearchReason = 'cap' | 'timeout';
 
 interface NativeTool {
   readonly id?: string;
@@ -36,6 +44,8 @@ export interface AttachedToolRuntime {
   agentPath?: string;
   /** Test seam: replace the attached connection factory. The OpenCode runtime passes no options. */
   connect?: typeof connectAttached;
+  /** Test seam: shorten the search wall clock. */
+  searchTimeoutMs?: number;
   assertPermission: (
     ctx: PluginContext,
     context: ToolContext | undefined,
@@ -163,14 +173,13 @@ function nativeDirectoryEntries(values: readonly string[], self: string): string
   return names;
 }
 
-function searchExit(result: { exitCode: number | null; stderr: Buffer; jobId: string }, clause: SearchClause): void {
-  if (result.exitCode === 0) return;
-  if (clause.noMatchExit !== undefined && result.exitCode === clause.noMatchExit) return;
-  const stderr = result.stderr.toString('utf8').trim();
-  throw new AgentError('COMMAND_FAILED', stderr || `search command exited ${result.exitCode}`, false, {
-    exitCode: result.exitCode,
-    ...(stderr === '' ? {} : { stderr }),
-    jobId: result.jobId,
+function searchExit(exitCode: number | null, stderrText: string, clause: SearchClause, jobId: string): void {
+  if (exitCode === 0) return;
+  if (clause.noMatchExit !== undefined && exitCode === clause.noMatchExit) return;
+  throw new AgentError('COMMAND_FAILED', stderrText || `search command exited ${exitCode}`, false, {
+    exitCode,
+    ...(stderrText === '' ? {} : { stderr: stderrText }),
+    jobId,
   });
 }
 
@@ -241,28 +250,194 @@ function editMetadata(relative: string, oldString: string, newString: string): R
   };
 }
 
-function parseGrepOutput(output: string): Array<{ path: string; line: number; text: string }> {
-  const records: Array<{ path: string; line: number; text: string }> = [];
-  let offset = 0;
-  while (offset < output.length) {
-    const nul = output.indexOf('\0', offset);
-    if (nul < 0) break;
-    const file = output.slice(offset, nul);
-    const rest = output.slice(nul + 1);
-    const newline = rest.indexOf('\n');
-    const line = newline < 0 ? rest : rest.slice(0, newline);
-    const colon = line.indexOf(':');
-    const number = Number.parseInt(colon < 0 ? line : line.slice(0, colon), 10);
-    records.push({ path: file, line: Number.isFinite(number) ? number : 1, text: colon < 0 ? '' : line.slice(colon + 1) });
-    offset = nul + 1 + (newline < 0 ? rest.length : newline + 1);
+/** Parse `path\0line:text\n` records as they arrive. */
+class GrepStreamReader {
+  private readonly decoder = new StringDecoder('utf8');
+  private buffer = '';
+  private bytes = 0;
+  private stopped = false;
+
+  constructor(
+    private readonly emit: (record: { path: string; line: number; text: string }) => void,
+    private readonly onStop: (reason: SearchReason) => void,
+  ) {}
+
+  push(chunk: Buffer): void {
+    this.bytes += chunk.length;
+    if (!this.stopped) {
+      this.buffer += this.decoder.write(chunk);
+      this.drain();
+      if (this.bytes > SEARCH_BYTE_LIMIT) this.onStop('cap');
+    }
   }
-  return records;
+
+  stop(): void {
+    this.stopped = true;
+    this.buffer = '';
+  }
+
+  end(): void {
+    if (!this.stopped) {
+      this.buffer += this.decoder.end();
+      this.drain();
+    }
+  }
+
+  private drain(): void {
+    while (!this.stopped) {
+      const nul = this.buffer.indexOf('\0');
+      if (nul < 0) return;
+      const newline = this.buffer.indexOf('\n', nul + 1);
+      if (newline < 0) return;
+      const file = this.buffer.slice(0, nul);
+      const line = this.buffer.slice(nul + 1, newline);
+      this.buffer = this.buffer.slice(newline + 1);
+      const colon = line.indexOf(':');
+      const number = Number.parseInt(colon < 0 ? line : line.slice(0, colon), 10);
+      this.emit({
+        path: file,
+        line: Number.isFinite(number) ? number : 1,
+        text: colon < 0 ? '' : line.slice(colon + 1),
+      });
+    }
+  }
 }
 
-function parsePathOutput(output: string): string[] {
-  return output.split('\0').map((value) => value.replace(/\n$/, '')).filter((value) => value.length > 0);
+/** Parse NUL-delimited path records as they arrive. */
+class PathStreamReader {
+  private readonly decoder = new StringDecoder('utf8');
+  private buffer = '';
+  private bytes = 0;
+  private stopped = false;
+
+  constructor(
+    private readonly emit: (value: string) => void,
+    private readonly onStop: (reason: SearchReason) => void,
+  ) {}
+
+  push(chunk: Buffer): void {
+    this.bytes += chunk.length;
+    if (!this.stopped) {
+      this.buffer += this.decoder.write(chunk);
+      this.drain();
+      if (this.bytes > SEARCH_BYTE_LIMIT) this.onStop('cap');
+    }
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.buffer = '';
+  }
+
+  end(): void {
+    if (!this.stopped) {
+      this.buffer += this.decoder.end();
+      this.drain();
+    }
+  }
+
+  private drain(): void {
+    while (!this.stopped) {
+      const nul = this.buffer.indexOf('\0');
+      if (nul < 0) return;
+      const value = this.buffer.slice(0, nul).replace(/\n$/, '');
+      this.buffer = this.buffer.slice(nul + 1);
+      if (value.length > 0) this.emit(value);
+    }
+  }
 }
 
+interface SearchStreamResult {
+  readonly records: string[];
+  readonly matches: Array<{ path: string; line: number; text: string }>;
+  readonly truncated: boolean;
+  readonly reason?: SearchReason;
+  readonly exitCode?: number | null;
+  readonly stderrText: string;
+}
+
+/** Stream one attached search, cancelling at cap/timeout but draining to stream.end. */
+async function runSearchStream(
+  client: AgentClient,
+  target: AttachedTarget,
+  options: {
+    readonly argv: readonly string[];
+    readonly env?: Readonly<Record<string, string>>;
+    readonly signal?: AbortSignal;
+    readonly cap: number;
+    readonly kind: 'grep' | 'path';
+    readonly timeoutMs?: number;
+  },
+): Promise<SearchStreamResult> {
+  const records: string[] = [];
+  const matches: Array<{ path: string; line: number; text: string }> = [];
+  let reason: SearchReason | undefined;
+  let handle: Awaited<ReturnType<typeof startAttachedExec>> | undefined;
+  let cancelPending = false;
+  let exitCode: number | null | undefined;
+  let stderrText = '';
+  let reader: GrepStreamReader | PathStreamReader | undefined;
+
+  const stop = (why: SearchReason): void => {
+    if (reason !== undefined) return;
+    reason = why;
+    reader?.stop();
+    if (handle !== undefined) void handle.cancel(2000).catch(() => {});
+    else cancelPending = true;
+  };
+  const count = (): void => {
+    if (reason !== undefined) return;
+    const size = options.kind === 'grep' ? matches.length : records.length;
+    if (size > options.cap) stop('cap');
+  };
+  reader = options.kind === 'grep'
+    ? new GrepStreamReader((record) => {
+      if (reason !== undefined) return;
+      matches.push(record);
+      count();
+    }, stop)
+    : new PathStreamReader((value) => {
+      if (reason !== undefined) return;
+      records.push(value);
+      count();
+    }, stop);
+
+  try {
+    handle = await startAttachedExec(client, target, {
+      argv: options.argv,
+      ...(options.env === undefined ? {} : { env: options.env }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      onStdout: (chunk) => reader?.push(chunk),
+    });
+    if (cancelPending) void handle.cancel(2000).catch(() => {});
+    const timer = setTimeout(() => stop('timeout'), options.timeoutMs ?? SEARCH_TIMEOUT_MS);
+    try {
+      const result = await handle.result;
+      reader?.end();
+      exitCode = result.exitCode;
+      stderrText = renderOutput(result.stderr).trim();
+    } catch (error) {
+      reader?.end();
+      if (reason === undefined) throw error;
+      if (error instanceof AgentError && error.code !== 'CANCELLED' && error.code !== 'OPERATION_UNKNOWN') {
+        throw error;
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+    return {
+      records,
+      matches,
+      truncated: reason !== undefined || records.length > options.cap || matches.length > options.cap,
+      ...(reason === undefined ? {} : { reason }),
+      ...(exitCode === undefined ? {} : { exitCode }),
+      stderrText,
+    };
+  } catch (error) {
+    if (handle !== undefined) await handle.cancel(2000).catch(() => {});
+    throw error;
+  }
+}
 function substitute(tokens: readonly string[], values: Record<string, string | undefined>): string[] {
   const out: string[] = [];
   for (const token of tokens) {
@@ -405,12 +580,21 @@ export async function installAttachedTools(
           const list = session.config.search?.list;
           if (list === undefined) throw new AgentError('ROUTE_UNSUPPORTED', 'tug route: use glob to list a directory');
           const argv = searchArgv(list, { path: route.relative });
-          const result = await execAttached(client, session.target, { argv, env: session.config.env, timeoutMs: 60_000, signal: context?.signal });
-          const entries = nativeDirectoryEntries(parsePathOutput(result.stdout.toString('utf8')), route.relative);
+          const search = await runSearchStream(client, session.target, {
+            argv,
+            env: session.config.env,
+            ...(context?.signal === undefined ? {} : { signal: context.signal }),
+            cap: LIST_CAP,
+            kind: 'path',
+            ...(runtime.searchTimeoutMs === undefined ? {} : { timeoutMs: runtime.searchTimeoutMs }),
+          });
+          const names = search.records.slice(0, LIST_CAP);
+          const entries = nativeDirectoryEntries(names, route.relative);
+          const truncated = search.truncated || search.records.length > names.length;
           return tagged(
             withNativeOutput(
               native,
-              { content: result.stdout.toString('utf8').split('\0').filter(Boolean).join('\n') },
+              { content: names.join('\n'), metadata: { truncated, ...(search.reason === undefined ? {} : { reason: search.reason }) } },
               { type: 'directory', entries },
             ),
             session,
@@ -546,16 +730,23 @@ export async function installAttachedTools(
         ...(route.relative === '.' ? {} : { path: route.relative }),
       }, { hidden });
       const client = await clientFor(session, context);
-      const result = await execAttached(client, session.target, { argv, env: session.config.env, timeoutMs: 60_000, signal: context?.signal });
-      searchExit(result, clause);
-      const all = parsePathOutput(result.stdout.toString('utf8'));
+      const search = await runSearchStream(client, session.target, {
+        argv,
+        env: session.config.env,
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+        cap: limit,
+        kind: 'path',
+        ...(runtime.searchTimeoutMs === undefined ? {} : { timeoutMs: runtime.searchTimeoutMs }),
+      });
+      const all = search.records;
       const files = all.slice(0, limit);
       const entries = nativeFileEntries(session, files);
-      const truncated = all.length > files.length;
+      const truncated = search.truncated || all.length > files.length;
+      if (!truncated) searchExit(search.exitCode ?? null, search.stderrText, clause, 'attached');
       return tagged(
         withNativeOutput(
           native,
-          { content: globContent(entries, truncated), metadata: { count: entries.length, truncated } },
+          { content: globContent(entries, truncated), metadata: { count: entries.length, truncated, ...(search.reason === undefined ? {} : { reason: search.reason }) } },
           entries,
         ),
         session,
@@ -582,10 +773,15 @@ export async function installAttachedTools(
         ...(include === undefined ? {} : { include }),
       }, { literal, caseInsensitive });
       const client = await clientFor(session, context);
-      const result = await execAttached(client, session.target, { argv, env: session.config.env, timeoutMs: 60_000, signal: context?.signal });
-      searchExit(result, clause);
-      const parsed = parseGrepOutput(result.stdout.toString('utf8'))
-        .filter((entry) => Number.isInteger(entry.line) && entry.line > 0);
+      const search = await runSearchStream(client, session.target, {
+        argv,
+        env: session.config.env,
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+        cap: SEARCH_CAP,
+        kind: 'grep',
+        ...(runtime.searchTimeoutMs === undefined ? {} : { timeoutMs: runtime.searchTimeoutMs }),
+      });
+      const parsed = search.matches.filter((entry) => Number.isInteger(entry.line) && entry.line > 0);
       const matches = parsed.slice(0, SEARCH_CAP).map((entry): NativeGrepMatch => ({
         entry: { path: projectRelativePath(session.target.root, entry.path), type: 'file' },
         line: entry.line,
@@ -593,11 +789,12 @@ export async function installAttachedTools(
         text: entry.text.length > GREP_LINE_MAX ? `${entry.text.slice(0, GREP_LINE_MAX)}…` : entry.text,
         submatches: [],
       }));
-      const truncated = parsed.length > matches.length;
+      const truncated = search.truncated || parsed.length > matches.length;
+      if (!truncated) searchExit(search.exitCode ?? null, search.stderrText, clause, 'attached');
       return tagged(
         withNativeOutput(
           native,
-          { content: grepContent(matches, truncated), metadata: { matches: matches.length, truncated } },
+          { content: grepContent(matches, truncated), metadata: { matches: matches.length, truncated, ...(search.reason === undefined ? {} : { reason: search.reason }) } },
           matches,
         ),
         session,
@@ -671,8 +868,8 @@ export async function installAttachedTools(
         ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout } : {}),
         signal: context?.signal,
       });
-      const stdout = result.stdout.toString('utf8');
-      const stderr = result.stderr.toString('utf8');
+      const stdout = renderOutput(result.stdout);
+      const stderr = renderOutput(result.stderr);
       const body = stdout + stderr;
       if (result.exitCode !== 0) {
         throw new AgentError('COMMAND_FAILED', body || `command exited ${result.exitCode}`, false, {

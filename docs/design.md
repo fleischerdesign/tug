@@ -289,7 +289,12 @@ outside the project. One command runs on exactly one host.
 
 
 - Execution runs under a claim on one replica; a second replica runs the same command in parallel
-  without waiting for a workspace-wide lease.
+  without waiting for a workspace-wide lease. Foreground output is captured as an exact 32 KiB head
+  plus a 96 KiB tail per stream, with a visible omitted-byte marker and UTF-8-safe boundaries; the
+  full bytes are never retained. The supervisor writes the full stdout/stderr to
+  `<stateRoot>/logs/<jobId>.stdout|.stderr` (1 GiB per stream, 4 GiB store budget, overridable
+  with `TUG_JOB_LOG_BUDGET_BYTES`, oldest terminal logs evicted first) through the same sink, records only `complete|capped|error`, and
+  `tug_job_status` reads bounded chunks by `stream`, `offset` and `limit`.
 - Scratch is registered with `workspace.open {unmanaged:true}`: the root is created private if
   absent but no state directory, manifest or journal exists. `transfer.put`, `transfer.get` and a
   claim-less `exec.start` work there; managed workspaces always require a claim. Scratch upload and

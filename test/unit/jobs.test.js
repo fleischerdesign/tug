@@ -104,7 +104,7 @@ describe('background Tug jobs', () => {
     });
     assert.equal(record.state, 'running');
     assert.equal(record.directory, workspace);
-    pending.resolve({ jobId: 'job-1', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.from('ok'), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-1', state: 'succeeded', exitCode: 0, signal: null, stdout: { head: 'ok', tail: '', totalBytes: 2, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await tick();
     await tick();
     assert.equal(notifications.length, 1);
@@ -223,7 +223,7 @@ describe('background Tug jobs', () => {
     const cancelled = await registry.cancel(record.jobId, 'ses_lead');
     assert.equal(cancelled.state, 'cancel-requested');
     assert.equal(calls.cancel, 1);
-    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await tick();
     await tick();
     assert.equal(notifications.length, 1);
@@ -268,7 +268,7 @@ describe('background Tug jobs', () => {
     assert.equal(notifications.length, 1);
     assert.equal(notifications[0].resume, false);
     assert.equal(notifications[0].metadata.state, 'interrupted');
-    pending.resolve({ jobId: 'job-2', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-2', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await tick();
     assert.equal(notifications.length, 1);
   });
@@ -326,7 +326,7 @@ describe('background Tug jobs', () => {
     });
     assert.equal(record.directory, workspace);
     await registry.cleanup();
-    pending.resolve({ jobId: 'job-location', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-location', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     fs.rmSync(sessionDirectory, { recursive: true, force: true });
   });
 
@@ -348,7 +348,7 @@ describe('background Tug jobs', () => {
       agentPath: 'tug-agent',
     });
     failPersistence = true;
-    pending.resolve({ jobId: 'job-persist', state: 'succeeded', exitCode: 0, signal: null, stdout: Buffer.from('ok'), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-persist', state: 'succeeded', exitCode: 0, signal: null, stdout: { head: 'ok', tail: '', totalBytes: 2, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
     await tick();
     await tick();
     const record = await registry.status('job-persist', 'ses_persist');
@@ -378,6 +378,6 @@ describe('background Tug jobs', () => {
     assert.equal(calls.cancel, 1);
     assert.equal(record.state, 'cancel-requested');
     await registry.cleanup();
-    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+    pending.resolve({ jobId: 'job-3', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
   });
 });

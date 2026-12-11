@@ -100,6 +100,8 @@ export interface JobWaiting {
   readonly holders?: unknown;
 }
 
+export type JobLogState = 'complete' | 'capped' | 'error';
+
 export interface JobRecord {
   readonly version: number;
   readonly jobId: string;
@@ -124,6 +126,9 @@ export interface JobRecord {
   stderrBytes: number;
   stdoutTail: string;
   stderrTail: string;
+  /** Additive: whether the controller-side full log is complete, capped or failed. */
+  stdoutLog?: JobLogState;
+  stderrLog?: JobLogState;
   error?: string;
   /** Manifest pin held by the preparing controller until the supervisor starts the job. */
   pinId?: string;
@@ -306,6 +311,8 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && isInteger(value.stderrBytes)
     && typeof value.stdoutTail === 'string'
     && typeof value.stderrTail === 'string'
+    && (value.stdoutLog === undefined || isLogState(value.stdoutLog))
+    && (value.stderrLog === undefined || isLogState(value.stderrLog))
     && isSupervisor(value.supervisor)
     && (value.cwd === undefined || typeof value.cwd === 'string')
     && (value.remoteJobId === undefined || typeof value.remoteJobId === 'string')
@@ -321,6 +328,10 @@ export function isJobRecord(value: unknown): value is JobRecord {
     && (value.requeueCount === undefined || (isInteger(value.requeueCount) && value.requeueCount >= 0))
     && (value.lastAttemptAt === undefined || isInteger(value.lastAttemptAt))
     && (value.waiting === undefined || isWaiting(value.waiting));
+}
+
+function isLogState(value: unknown): value is JobLogState {
+  return value === 'complete' || value === 'capped' || value === 'error';
 }
 
 function isWaiting(value: unknown): value is JobWaiting {

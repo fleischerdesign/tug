@@ -680,7 +680,7 @@ describe('same-replica and foreground never exclusion', { skip: !available && `a
         argv: ['cat', '.env'], sync: 'never', owner: 'session:fg-never',
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.exec.stdout.toString('utf8'), 'LOCAL');
+      assert.equal(result.exec.stdout.head, 'LOCAL');
       assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), 'LOCAL');
       const manifest = JSON.parse(fs.readFileSync(path.join(agentState, workspaceId, 'manifest.json'), 'utf8'));
       assert.equal(manifest.entries.some((entry) => entry.path === '.env'), false);
@@ -700,7 +700,7 @@ describe('same-replica and foreground never exclusion', { skip: !available && `a
         argv: ['sh', '-c', 'printf empty-ok'], sync: 'never', owner: 'session:empty',
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.exec.stdout.toString('utf8'), 'empty-ok');
+      assert.equal(result.exec.stdout.head, 'empty-ok');
       assert.equal(result.replicaId, 0);
     } finally {
       client.close();

@@ -4,6 +4,7 @@ import { AgentError } from '../protocol/errors.js';
 import { connectHost, startExecCommand, unpinManifest } from '../protocol/operations.js';
 import type { AgentClient } from '../protocol/client.js';
 import type { ExecHandle, ExecOptions, ExecProgress, ExecResult } from '../protocol/operations.js';
+import { DEFAULT_LOG_CAP_BYTES, FileSpool, outputTailText } from '../protocol/output.js';
 import { JobStore } from '../jobs/store.js';
 import {
   DEFAULT_MAX_REPLICAS,
@@ -49,6 +50,8 @@ interface ActiveJob {
   record: JobRecord;
   handle: ExecHandle;
   closed: boolean;
+  stdoutSpool?: FileSpool;
+  stderrSpool?: FileSpool;
 }
 
 const RETRY_WINDOW_MS = 10 * 60 * 1000;
@@ -70,10 +73,6 @@ const defaultExecutor: SupervisorExecutor = {
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message;
   return String(error);
-}
-
-function tailOf(buffer: Buffer): string {
-  return buffer.subarray(Math.max(0, buffer.length - 4096)).toString('utf8');
 }
 
 function delay(ms: number): Promise<void> {
@@ -225,8 +224,12 @@ export class SupervisorCore {
     for (const active of this.active.values()) {
       if (active.closed) continue;
       active.closed = true;
+      const stdoutLog = active.stdoutSpool?.finish();
+      const stderrLog = active.stderrSpool?.finish();
       this.write({
         ...active.record,
+        ...(stdoutLog === undefined ? {} : { stdoutLog }),
+        ...(stderrLog === undefined ? {} : { stderrLog }),
         state: 'interrupted',
         updatedAt: this.now(),
         endedAt: this.now(),
@@ -434,6 +437,8 @@ export class SupervisorCore {
     this.write({ ...record, state: 'starting', updatedAt: now, waiting: undefined });
     let client: AgentClient | undefined;
     let handle: ExecHandle | undefined;
+    const stdoutSpool = new FileSpool(this.store.logPath(record.jobId, 'stdout'), { capBytes: DEFAULT_LOG_CAP_BYTES });
+    const stderrSpool = new FileSpool(this.store.logPath(record.jobId, 'stderr'), { capBytes: DEFAULT_LOG_CAP_BYTES });
     try {
       client = await this.executor.connect(record.host, startTransportOptions(request));
       if (this.stopping || (this.requireLock && !this.store.ownsLock(this.supervisor.instance))) {
@@ -466,6 +471,8 @@ export class SupervisorCore {
         ...(record.target === 'scratch' ? { unmanaged: true } : {}),
         assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
         onProgress: progress,
+        stdoutSink: (chunk) => stdoutSpool.write(chunk),
+        stderrSink: (chunk) => stderrSpool.write(chunk),
       });
       // The job now holds its own claim; the preparatory pin has done its job.
       this.requeueAttempts.delete(record.jobId);
@@ -495,7 +502,7 @@ export class SupervisorCore {
         updatedAt: runningAt,
       };
       this.write(running);
-      const active: ActiveJob = { record: running, handle, closed: false };
+      const active: ActiveJob = { record: running, handle, closed: false, stdoutSpool, stderrSpool };
       this.active.set(record.jobId, active);
       this.pending.delete(record.jobId);
       void handle.result.then(
@@ -504,6 +511,8 @@ export class SupervisorCore {
       );
     } catch (error) {
       this.pending.delete(record.jobId);
+      const stdoutLog = stdoutSpool.finish();
+      const stderrLog = stderrSpool.finish();
       if (handle) handle.close();
       const current = this.store.readJob(record.jobId);
       const attemptAt = this.now();
@@ -553,6 +562,8 @@ export class SupervisorCore {
       if (current !== null && !isTerminal(current.state)) {
         this.write({
           ...current,
+          ...(stdoutLog === undefined ? {} : { stdoutLog }),
+          ...(stderrLog === undefined ? {} : { stderrLog }),
           state: 'failed',
           updatedAt: attemptAt,
           endedAt: attemptAt,
@@ -570,8 +581,12 @@ export class SupervisorCore {
     if (active.closed) return;
     active.closed = true;
     const now = this.now();
+    const stdoutLog = active.stdoutSpool?.finish();
+    const stderrLog = active.stderrSpool?.finish();
     this.write({
       ...active.record,
+      ...(stdoutLog === undefined ? {} : { stdoutLog }),
+      ...(stderrLog === undefined ? {} : { stderrLog }),
       state: result.state,
       ...(result.replicaId === undefined ? {} : { replicaId: result.replicaId }),
       ...(result.generation === undefined ? {} : { generation: result.generation }),
@@ -580,23 +595,28 @@ export class SupervisorCore {
       signal: result.signal,
       endedAt: now,
       updatedAt: now,
-      stdoutBytes: result.stdout.length,
-      stderrBytes: result.stderr.length,
-      stdoutTail: tailOf(result.stdout),
-      stderrTail: tailOf(result.stderr),
+      stdoutBytes: result.stdout.totalBytes,
+      stderrBytes: result.stderr.totalBytes,
+      stdoutTail: outputTailText(result.stdout),
+      stderrTail: outputTailText(result.stderr),
       error: undefined,
     });
     active.handle.close();
     this.active.delete(active.record.jobId);
+    this.store.pruneLogs(now);
     this.pump();
   }
 
   private fail(active: ActiveJob, error: unknown): void {
     if (active.closed) return;
     active.closed = true;
+    const stdoutLog = active.stdoutSpool?.finish();
+    const stderrLog = active.stderrSpool?.finish();
     const state = error instanceof AgentError && error.code === 'OPERATION_UNKNOWN' ? 'unknown' : 'failed';
     this.write({
       ...active.record,
+      ...(stdoutLog === undefined ? {} : { stdoutLog }),
+      ...(stderrLog === undefined ? {} : { stderrLog }),
       state,
       updatedAt: this.now(),
       endedAt: this.now(),
@@ -604,6 +624,7 @@ export class SupervisorCore {
     });
     active.handle.close();
     this.active.delete(active.record.jobId);
+    this.store.pruneLogs(this.now());
     this.pump();
   }
 

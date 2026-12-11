@@ -205,7 +205,7 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
         argv: ['cat', 'keep.txt'], sync: 'never', owner: 'session:digest-never',
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.exec.stdout.toString('utf8'), 'digest content\n');
+      assert.equal(result.exec.stdout.head, 'digest content\n');
       assert.equal(generationOf(workspaceId), generation);
       const full = await syncWorkspace(client, {
         mode: 'apply', workspaceId, source, root, excludes: ['.env'], adopt: true,
@@ -277,7 +277,7 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
         owner: 'session:policy-never',
       });
       assert.equal(result.state, 'succeeded');
-      assert.equal(result.exec.stdout.toString('utf8'), 'still managed\n|LOCAL\n');
+      assert.equal(result.exec.stdout.head, 'still managed\n|LOCAL\n');
       assert.equal(fs.readFileSync(path.join(root, 'keep.txt'), 'utf8'), 'still managed\n');
       assert.equal(fs.readFileSync(path.join(root, 'excluded.txt'), 'utf8'), 'LOCAL\n');
     } finally {
@@ -311,7 +311,7 @@ describe('legacy replica state upgrades', { skip: !available && `agent binary no
           if (variant === 'blob-present') {
             const result = await runWorkspace(client, config, hostFor(root), options);
             assert.equal(result.state, 'succeeded');
-            assert.equal(result.exec.stdout.toString('utf8'), 'good\n');
+            assert.equal(result.exec.stdout.head, 'good\n');
             assert.equal(fs.readFileSync(path.join(root, 'keep.txt'), 'utf8'), 'good\n');
             assert.equal(generationOf(workspaceId), synced.generation);
           } else {

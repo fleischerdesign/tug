@@ -225,8 +225,8 @@ describe('tug.agent.v1 controller', { skip: !available && `agent binary not buil
     });
     assert.equal(result.state, 'failed');
     assert.equal(result.exitCode, 3);
-    assert.equal(result.stdout.toString(), 'hello v1\n');
-    assert.equal(result.stderr.toString(), 'err');
+    assert.equal(result.stdout.head, 'hello v1\n');
+    assert.equal(result.stderr.head, 'err');
   });
 
   test('starts a background exec, reports progress and cancels it through the protocol', async () => {

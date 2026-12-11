@@ -85,6 +85,8 @@ export interface StoredJob {
   stderrBytes: number;
   stdoutTail: string;
   stderrTail: string;
+  stdoutLog?: 'complete' | 'capped' | 'error';
+  stderrLog?: 'complete' | 'capped' | 'error';
   error?: string;
   notified?: boolean;
 }

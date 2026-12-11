@@ -334,7 +334,7 @@ describe('strategy D transitions, resume and repair', { skip: !available && `age
         syncPolicy: { excludes: [] },
       });
       assert.equal(executed.state, 'succeeded', String(executed.stderr));
-      assert.equal(executed.stdout.toString('utf8'), 'payload\n');
+      assert.equal(executed.stdout.head, 'payload\n');
       assert.equal(fs.existsSync(path.join(root, 'bin/out')), false);
     } finally {
       client.close();

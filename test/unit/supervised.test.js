@@ -211,7 +211,7 @@ describe('supervised Tug jobs', () => {
       const cancelled = await registry.cancel(started.jobId, 'ses_test');
       assert.equal(cancelled.state, 'cancel-requested');
       assert.equal(calls.cancel, 1);
-      pending.resolve({ jobId: 'remote-1', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+      pending.resolve({ jobId: 'remote-1', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
       await wait(100);
       assert.equal(notifications.length, 1);
       assert.equal(notifications[0].metadata.state, 'cancelled');
@@ -243,7 +243,7 @@ describe('supervised Tug jobs', () => {
       assert.equal(cancelled.state, 'cancel-requested');
       assert.equal(calls.cancel, 1);
       await assert.rejects(registry.cancel(started.jobId, 'ses_sibling'), /another session/);
-      pending.resolve({ jobId: 'remote-ancestor', state: 'cancelled', exitCode: null, signal: 15, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) });
+      pending.resolve({ jobId: 'remote-ancestor', state: 'cancelled', exitCode: null, signal: 15, stdout: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 }, stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 } });
       await wait(100);
       assert.equal(notifications.length, 1);
       assert.equal(notifications[0].sessionID, 'ses_child');
@@ -440,5 +440,27 @@ describe('supervisor protocol coexistence', () => {
     assert.equal(notifications.length, 0);
     assert.equal(store.readDrain()?.instance, 'sup');
     registry.cleanup();
+  });
+});
+
+
+describe('supervised job log reads', () => {
+  test('reads a bounded chunk and honours offset, limit and eof', async () => {
+    const store = new JobStore(root());
+    store.ensure();
+    const jobId = 'job-999999999999999999999999';
+    store.writeJob(record(jobId, { state: 'succeeded', endedAt: Date.now() }));
+    fs.writeFileSync(store.logPath(jobId, 'stdout'), 'abcdefghij', { mode: 0o600 });
+    const { ctx } = harness(store);
+    const registry = new SupervisedJobRegistry(ctx, { store, pollMs: 10, graceMs: 20 });
+    try {
+      const first = await registry.readLog(jobId, 'ses_test', 'stdout', 0, 4);
+      assert.deepEqual(first, { chunk: 'abcd', offset: 0, nextOffset: 4, eof: false, totalBytes: 10 });
+      const last = await registry.readLog(jobId, 'ses_test', 'stdout', 8, 4);
+      assert.deepEqual(last, { chunk: 'ij', offset: 8, nextOffset: 10, eof: true, totalBytes: 10 });
+      await assert.rejects(registry.readLog(jobId, 'ses_other', 'stdout', 0, 4), /another session/);
+    } finally {
+      registry.cleanup();
+    }
   });
 });

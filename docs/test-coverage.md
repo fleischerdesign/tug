@@ -216,6 +216,16 @@ not compatibility.
 | ART-03, CTL-03 | Artifact refusals, SSH argv unit test |
 | FAIL-04, FAIL-05 | Large-workspace gate, traversal attacks (partial: path validation) |
 
+## Output, logs and search (0.19.0)
+
+| Area | IDs | Test |
+|---|---|---|
+| Bounded head/tail capture, marker and UTF-8 boundary | EXEC-06 | `test/unit/output.test.js`, `test/unit/exec-output.test.js` |
+| Supervisor full logs, log states, retention/budget and bounded reads | JOB-07 | `test/unit/output.test.js`, `test/unit/job-store.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/job-status.test.js` |
+| No attached controller deadline; timeout + 60 s grace | EXEC-03, EXEC-04, EXEC-07 | `test/unit/attached-exec-timeout.test.js` |
+| Streaming grep/glob/listing cap, cancel, partial timeout | EXEC-06, FAIL-03 | `test/unit/attached-search.test.js` |
+| Slow flood, 400 s no-timeout command and 600k search | EXEC-06, FAIL-03 | `test/slow/*.test.js` with `TUG_SLOW=1` |
+
 ## Additional references
 
 These rows complete the ID ledger. They are not hand-counted; `npm run check:ledger` validates that

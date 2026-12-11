@@ -73,6 +73,16 @@ export class BackgroundJobs {
     }
   }
 
+  async readLog(
+    jobId: string,
+    sessionID: string,
+    stream: 'stdout' | 'stderr',
+    offset: number,
+    limit: number,
+  ): Promise<{ chunk: string; offset: number; nextOffset: number; eof: boolean; totalBytes: number } | null> {
+    return this.supervised.readLog(jobId, sessionID, stream, offset, limit);
+  }
+
   async status(jobId: string, sessionID: string): Promise<StoredJob | null> {
     const detached = await this.supervised.status(jobId, sessionID);
     if (detached) return detached;

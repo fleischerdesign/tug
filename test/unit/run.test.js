@@ -54,8 +54,8 @@ const execResult = (state = 'succeeded', exitCode = 0) => ({
   state,
   exitCode,
   signal: null,
-  stdout: Buffer.from('ok\n'),
-  stderr: Buffer.alloc(0),
+  stdout: { head: 'ok\n', tail: '', totalBytes: 3, omittedBytes: 0 },
+  stderr: { head: '', tail: '', totalBytes: 0, omittedBytes: 0 },
 });
 
 describe('host selection', () => {
@@ -102,7 +102,7 @@ describe('agent-first run', () => {
     assert.deepEqual(calls, [['sync', 'apply'], ['exec', ['echo', 'hi']]]);
     assert.equal(result.state, 'succeeded');
     assert.equal(result.sync?.changes, 2);
-    assert.equal(result.exec?.stdout.toString(), 'ok\n');
+    assert.equal(result.exec?.stdout.head, 'ok\n');
   });
 
   test('sync=never skips the workspace scan', async () => {

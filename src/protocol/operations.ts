@@ -16,6 +16,7 @@ import type { ScanCacheStore } from './scan-cache.js';
 import { openTransport, spawnTransport } from './transport.js';
 import type { AgentTransport, HostTransport } from './transport.js';
 import type { PhaseTimingSink, RunPhase } from '../timing.js';
+import { BoundedCapture, tee, type CapturedOutput } from './output.js';
 
 export interface Host {
   readonly transport: HostTransport;
@@ -36,7 +37,6 @@ const MAX_ENTRY_BYTES = 700 * 1024;
 /** Admin calls measure and delete trees synchronously; keep their request timeout above the default. */
 const ADMIN_REQUEST_TIMEOUT_MS = 1_800_000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
-const DEFAULT_EXEC_WAIT_MS = 24 * 60 * 60 * 1000;
 
 /** Protocol 1.3: one connection, one managed-sync contract, no probe or fallback. */
 const REQUIRED_CAPABILITIES = [
@@ -1515,6 +1515,9 @@ export interface ExecOptions {
   readonly onProgress?: (progress: ExecProgress) => void | Promise<void>;
   /** Additive phase timings; never changes behaviour. */
   readonly timings?: PhaseTimingSink;
+  /** Supervisor log sink; bytes are written as they arrive, never retained here. */
+  readonly stdoutSink?: (chunk: Buffer) => void;
+  readonly stderrSink?: (chunk: Buffer) => void;
 }
 
 export interface ExecProgress {
@@ -1532,8 +1535,8 @@ export interface ExecResult {
   readonly state: string;
   readonly exitCode: number | null;
   readonly signal: number | null;
-  readonly stdout: Buffer;
-  readonly stderr: Buffer;
+  readonly stdout: CapturedOutput;
+  readonly stderr: CapturedOutput;
   readonly startedAt?: number;
   readonly endedAt?: number;
   readonly replicaId?: number;
@@ -1695,23 +1698,35 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
       });
     };
 
-    const waitMs = options.timeoutMs ?? DEFAULT_EXEC_WAIT_MS;
+    const stdoutCapture = new BoundedCapture();
+    const stderrCapture = new BoundedCapture();
+    const stdoutTee = tee(
+      (chunk) => stdoutCapture.push(chunk),
+      ...(options.stdoutSink === undefined ? [] : [options.stdoutSink]),
+    );
+    const stderrTee = tee(
+      (chunk) => stderrCapture.push(chunk),
+      ...(options.stderrSink === undefined ? [] : [options.stderrSink]),
+    );
+    const timeoutMs = options.timeoutMs;
     const stdout = client.collect(start.stdoutStream, {
       initialCredit: 8 * 1024 * 1024,
-      timeoutMs: waitMs + 30_000,
-      onData: (chunk) => {
+      timeoutMs: timeoutMs === undefined ? null : timeoutMs + 60_000,
+      sink: (chunk) => {
         stdoutBytes += chunk.length;
         stdoutTail = appendTail(stdoutTail, chunk);
         progress('streaming');
+        stdoutTee(chunk);
       },
     });
     const stderr = client.collect(start.stderrStream, {
       initialCredit: 8 * 1024 * 1024,
-      timeoutMs: waitMs + 30_000,
-      onData: (chunk) => {
+      timeoutMs: timeoutMs === undefined ? null : timeoutMs + 60_000,
+      sink: (chunk) => {
         stderrBytes += chunk.length;
         stderrTail = appendTail(stderrTail, chunk);
         progress('streaming');
+        stderrTee(chunk);
       },
     });
 
@@ -1722,10 +1737,11 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
 
     const result = (async (): Promise<ExecResult> => {
       try {
-        const [out, err] = await Promise.all([stdout, stderr]);
+        await Promise.all([stdout, stderr]);
         let record = (await client.request('exec.status', { jobId: start.jobId })) as ExecRecord;
-        const deadline = Date.now() + waitMs + 60_000;
-        while (!TERMINAL.has(record.state) && Date.now() < deadline) {
+        const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs + 60_000;
+        while (!TERMINAL.has(record.state)) {
+          if (deadline !== undefined && Date.now() >= deadline) break;
           progress('waiting', record.state);
           await delay(100, options.signal);
           record = (await client.request('exec.status', { jobId: start.jobId })) as ExecRecord;
@@ -1739,8 +1755,8 @@ export async function startExecCommand(client: AgentClient, options: ExecOptions
           state: record.state,
           exitCode: record.exitCode,
           signal: record.signal,
-          stdout: out,
-          stderr: err,
+          stdout: stdoutCapture.finish(),
+          stderr: stderrCapture.finish(),
           startedAt: record.startedAt,
           endedAt: record.endedAt,
           ...(activeClaim === undefined ? {} : { replicaId: activeClaim.replicaId }),

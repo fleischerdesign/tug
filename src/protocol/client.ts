@@ -31,7 +31,8 @@ interface IncomingStream {
 
 export interface CollectOptions {
   readonly initialCredit?: number;
-  readonly timeoutMs?: number;
+  /** `null` disables the stream watchdog; only stream.end, connection loss or the signal ends it. */
+  readonly timeoutMs?: number | null;
   /** Called for each received DATA payload. Progress reporting must stay bounded. */
   readonly onData?: (chunk: Buffer) => void;
   /** Consume each payload instead of retaining it. The returned buffer is empty. */
@@ -195,18 +196,20 @@ export class AgentClient {
     return new Promise<Buffer>((resolve, reject) => {
       const signal = options.signal;
       const onAbort = () => {
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
         signal?.removeEventListener('abort', onAbort);
         this.streams.delete(streamId);
         reject(new AgentError('CANCELLED', 'operation cancelled'));
       };
-      const timer = setTimeout(() => {
-        this.streams.delete(streamId);
-        signal?.removeEventListener('abort', onAbort);
-        reject(new AgentError('OPERATION_UNKNOWN', `stream ${streamId} did not end`, true));
-      }, options.timeoutMs ?? 120_000);
+      const timer = options.timeoutMs === null
+        ? undefined
+        : setTimeout(() => {
+          this.streams.delete(streamId);
+          signal?.removeEventListener('abort', onAbort);
+          reject(new AgentError('OPERATION_UNKNOWN', `stream ${streamId} did not end`, true));
+        }, options.timeoutMs ?? 120_000);
       if (signal?.aborted) {
-        clearTimeout(timer);
+        if (timer !== undefined) clearTimeout(timer);
         reject(new AgentError('CANCELLED', 'operation cancelled'));
         return;
       }
@@ -217,8 +220,8 @@ export class AgentClient {
         nextSeq: 0n,
         onData: options.onData,
         ...(options.sink === undefined ? {} : { sink: options.sink }),
-        resolve: (value) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(value); },
-        reject: (error) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(error); },
+        resolve: (value) => { if (timer !== undefined) clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(value); },
+        reject: (error) => { if (timer !== undefined) clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(error); },
       });
       void this.credit(streamId, options.initialCredit ?? DEFAULT_CREDIT).catch(() => {});
     });
