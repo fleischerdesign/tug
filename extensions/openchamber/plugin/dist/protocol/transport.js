@@ -5,7 +5,7 @@ import { isIP } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { TugError } from '../errors.js';
-import { irohBinOverride, sshPathOverride, stateDirOverride } from '../migrate.js';
+import { irohBinOverride, sshPathOverride, stateDirOverride } from '../env.js';
 export const IROH_DEFAULT_RELAY = 'n0';
 export const IROH_CONNECT_TIMEOUT_MS = 10_000;
 export const IROH_NODE_ID = /^[0-9a-fA-F]{64}$/;
@@ -131,6 +131,7 @@ export function sshArgs(host, agentPath) {
         '-o', 'ServerAliveInterval=15',
         '-o', 'ServerAliveCountMax=4',
         '-p', String(host.port),
+        '--',
         host.ssh,
         agentPath,
         'stdio',

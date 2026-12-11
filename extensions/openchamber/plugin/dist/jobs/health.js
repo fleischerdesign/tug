@@ -20,7 +20,7 @@ export function pidAlive(pid) {
         return error.code === 'EPERM';
     }
 }
-/** Any live supervisor this build recognises (protocols 1, 2 or 3). */
+/** Any live supervisor this build recognises (protocol 3 for draining; protocol 4 for work). */
 export function supervisorAlive(record, now = Date.now()) {
     if (!record || !SUPERVISOR_PROTOCOLS.has(record.protocol))
         return false;

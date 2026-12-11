@@ -1,6 +1,6 @@
 /** Detached supervisor entry: lock, heartbeat, request loop and graceful shutdown. */
 import crypto from 'node:crypto';
-import { migrateControllerState } from '../migrate.js';
+import { assertNoRemovedEnvironment } from '../env.js';
 import { JobStore } from '../jobs/store.js';
 import { configuredStateRoot, readServiceHeartbeat } from '../jobs/paths.js';
 import { currentBootTime, lockActive, readLiveSupervisor } from '../jobs/health.js';
@@ -29,7 +29,7 @@ function idleMs() {
     return Number.isFinite(value) && value > 0 ? value : DEFAULT_IDLE_MS;
 }
 export async function runSupervisor() {
-    migrateControllerState();
+    assertNoRemovedEnvironment();
     process.umask(0o077);
     const stateRoot = configuredStateRoot();
     const store = new JobStore(stateRoot);

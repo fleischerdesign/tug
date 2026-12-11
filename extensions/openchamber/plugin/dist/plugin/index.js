@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { hostAllows, createProjectFromRegistry, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
 import { parseDurationMs } from '../duration.js';
-import { agentPathOverride, migrateControllerState } from '../migrate.js';
+import { agentPathOverride, assertNoRemovedEnvironment } from '../env.js';
 import { TugError, friendlyErrorMessage } from '../errors.js';
 import { hostViews, selectHost } from '../hosts.js';
 import { assertRelativePath } from '../paths.js';
@@ -472,7 +472,7 @@ export function storedJobOutput(record) {
 export default {
     id: 'tug',
     async setup(ctx, options = {}) {
-        migrateControllerState();
+        assertNoRemovedEnvironment();
         const scanOptions = scanCacheOptionsFor();
         const connect = options.connect ?? connectHost;
         const connectAttachment = options.connectAttached ?? connectAttached;
@@ -1120,6 +1120,7 @@ export default {
                             if (extra.length > 0) {
                                 throw new AgentError('INVALID_REQUEST', 'attached projects refuse excludes');
                             }
+                            await assertShellPermission(ctx, context, exec, { target: selected, background, sync: syncMode, excludes });
                             if (background) {
                                 const client = await connectAttached(attached.target, { agentPath: agentPath() });
                                 try {

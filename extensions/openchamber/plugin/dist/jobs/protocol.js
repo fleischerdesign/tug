@@ -2,9 +2,9 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { isIrohAddr, isIrohRelay } from '../protocol/transport.js';
-export const SUPERVISOR_PROTOCOL = 3;
-/** Protocol versions this build can recognise and coexist with; only 3 accepts new work. */
-export const SUPERVISOR_PROTOCOLS = new Set([1, 2, SUPERVISOR_PROTOCOL]);
+export const SUPERVISOR_PROTOCOL = 4;
+/** Protocol versions this build can recognise and coexist with; only 4 accepts new work; 3 is drained. */
+export const SUPERVISOR_PROTOCOLS = new Set([3, SUPERVISOR_PROTOCOL]);
 export const JOB_RECORD_VERSION = 1;
 export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 export const HEARTBEAT_STALE_MS = 30_000;
