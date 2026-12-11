@@ -33,7 +33,7 @@ root. Nothing is written to the repository.
 | `hosts.<alias>.port` | integer | SSH only; default 22 |
 | `hosts.<alias>.transport` | object | iroh endpoint; mutually exclusive with `ssh`/`port`, see below |
 | `hosts.<alias>.tags` | string[] | optional capabilities such as `linux`, `gpu`, `large`; lowercase identifiers, at most 20 |
-| `hosts.<alias>.allow` | string[] | optional operations: `workspace`, `scratch`, `transfer`; omitted means all, an explicit empty array denies all |
+| `hosts.<alias>.allow` | string[] | optional operations: `workspace`, `scratch`, `transfer`, `attach`; omitted means all, an explicit empty array denies all |
 | `hosts.<alias>.maxReplicas` | integer | optional pool size, 1–16, default 4; a larger value is a configuration error, never clamped |
 | `hosts.<alias>.replicaIdleHours` | integer | optional idle eviction age for derived replicas, 1–8760, default 168 (7 days) |
 
@@ -120,6 +120,62 @@ The host-registration form of `tug init` accepts either `--ssh`/`--port` or
 `--node`/`--relay`/`--addr`, never both. `--addr` may be repeated; `--workspace-file` remains the
 legacy SSH-only form. The self-init form (`--host <existing alias>` without a target, or
 `--requires`/`--from`/`--excludes`) is described under project identity below.
+
+## Attached sources
+
+A host registry entry may expose named attached trees:
+
+```json
+"hosts": {
+  "worker": {
+    "ssh": "user@worker",
+    "allow": ["workspace", "transfer", "attach"],
+    "attachments": { "aosp": { "root": "/srv/aosp" } }
+  }
+}
+```
+
+The root is absolute and remote. `tug attach add <host> <name> <root>` records it and registers
+the root with the agent; `tug attach accept` re-accepts an identity mismatch with the consent
+digest; `tug attach remove` unregisters the state and the name, never the root.
+
+A project selects one attached tree instead of managed host roots:
+
+```json
+{
+  "version": 1,
+  "name": "aosp",
+  "source": { "kind": "attached", "host": "worker", "attachment": "aosp" },
+  "env": { "PATH": "/usr/bin:/bin" },
+  "shell": "bash",
+  "search": {
+    "grep": { "argv": ["rg", "--null", "--line-number", "--no-heading", "--color=never", "-e", "{pattern}"],
+              "include": ["--glob", "{include}"], "path": ["--", "{path}"], "noMatchExit": 1,
+              "literal": ["-F"], "caseInsensitive": ["-i"] },
+    "glob": { "argv": ["rg", "--files", "--null"], "pattern": ["--glob", "{pattern}"], "path": ["--", "{path}"],
+              "hidden": ["--hidden"] },
+    "list": { "argv": ["find", "{path}", "-maxdepth", "1", "-print0"] }
+  }
+}
+```
+
+An attached project refuses `excludes`, `roots` and `scope`. The local directory D must be empty
+apart from `.opencode/`, `opencode.json`, `opencode.jsonc`, `AGENTS.md` and `CLAUDE.md`, not home
+or `/`, and equal the remote root or be disjoint from it. Search clauses are whole argv elements;
+`{pattern}`, `{path}` and `{include}` are substituted only as complete elements. `literal`,
+`caseInsensitive` and `hidden` carry only tool flags for the matching native option; a wrapper
+refuses the option when the clause does not declare it. There are no built-in tool names: without
+a clause the wrapper tells the model to use the shell.
+
+`tug status` does not report local files shadowed by the attached tree. Paths under D still route
+to the attachment; the omission is reporting-only. The native `patch` tool is refused for remote
+paths; use `write`/`edit` or the shell.
+
+In an attached project `tug_read`, `tug_write`, `tug_download` and `tug_fetch` with
+`target:"workspace"` address the attachment rather than a replica; `tug_run` with
+`target:"workspace"` executes there. `tug_sync` and `tug_recover` are refused. A native `shell`
+with `background:true` starts an attached background job and returns its id; fetch the output with
+`tug_job_status`.
 
 ## Project configuration
 

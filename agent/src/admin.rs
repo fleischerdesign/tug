@@ -12,7 +12,9 @@ use serde_json::{json, Value};
 
 use crate::model::Manifest;
 use crate::pool::{self, PoolError};
-use crate::workspace::{self, Origin, RootComparison, ScratchState, Workspace, WorkspaceState};
+use crate::workspace::{
+    self, AttachedState, Origin, RootComparison, ScratchState, Workspace, WorkspaceState,
+};
 
 fn internal(message: impl Into<String>) -> PoolError {
     PoolError::new("INTERNAL", message, false)
@@ -119,6 +121,16 @@ fn read_scratch(state_dir: &Path) -> Result<ScratchState, String> {
         )
     })?;
     serde_json::from_str(&text).map_err(|error| format!("scratch.json is corrupt: {error}"))
+}
+
+fn read_attached(state_dir: &Path) -> Result<AttachedState, String> {
+    let text = fs::read_to_string(state_dir.join("attached.json")).map_err(|error| {
+        format!(
+            "cannot read {}: {error}",
+            state_dir.join("attached.json").display()
+        )
+    })?;
+    serde_json::from_str(&text).map_err(|error| format!("attached.json is corrupt: {error}"))
 }
 
 fn looks_like_state_dir(state_dir: &Path) -> bool {
@@ -321,6 +333,29 @@ fn scratch_entry(
     Ok(entry)
 }
 
+fn attached_entry(
+    id: &str,
+    state_dir: &Path,
+    sizes: bool,
+    budget: &mut SizeBudget,
+) -> Result<Value, String> {
+    let attached = read_attached(state_dir)?;
+    let mut entry = json!({
+        "workspaceId": id,
+        "root": attached.root,
+        "kind": "attached",
+        "generation": 0,
+        "manifestDigest": Manifest::empty().digest,
+        "state": "ATTACHED",
+        "rootIdentity": attached.root_identity,
+        "replicas": [],
+    });
+    if sizes {
+        entry["size"] = root_size(Path::new(&attached.root), budget);
+    }
+    Ok(entry)
+}
+
 fn unreadable_entry(id: &str, error: String) -> Value {
     json!({
         "workspaceId": id,
@@ -359,11 +394,17 @@ pub fn list(include_retained: bool, sizes: bool) -> Result<Value, PoolError> {
             continue;
         }
         let state_dir = entry.path();
-        let value = if state_dir.join("state.json").exists() {
+        let value = if state_dir.join("attached.json").exists() {
+            attached_entry(&id, &state_dir, sizes, &mut budget)
+                .unwrap_or_else(|error| unreadable_entry(&id, error))
+        } else if state_dir.join("state.json").exists() {
             managed_entry(&id, &state_dir, sizes, &mut budget)
                 .unwrap_or_else(|error| unreadable_entry(&id, error))
         } else if state_dir.join("scratch.json").exists() {
             scratch_entry(&id, &state_dir, sizes, &mut budget)
+                .unwrap_or_else(|error| unreadable_entry(&id, error))
+        } else if state_dir.join("attached.json").exists() {
+            attached_entry(&id, &state_dir, sizes, &mut budget)
                 .unwrap_or_else(|error| unreadable_entry(&id, error))
         } else if looks_like_state_dir(&state_dir) {
             unreadable_entry(
@@ -752,6 +793,7 @@ fn stamp() -> String {
 struct EntryState {
     state: Option<WorkspaceState>,
     scratch: Option<ScratchState>,
+    attached: Option<AttachedState>,
 }
 
 fn read_entry(state_dir: &Path) -> Result<EntryState, PoolError> {
@@ -761,6 +803,7 @@ fn read_entry(state_dir: &Path) -> Result<EntryState, PoolError> {
         Ok(EntryState {
             state: Some(state),
             scratch: None,
+            attached: None,
         })
     } else if state_dir.join("scratch.json").exists() {
         let scratch = read_scratch(state_dir)
@@ -768,11 +811,20 @@ fn read_entry(state_dir: &Path) -> Result<EntryState, PoolError> {
         Ok(EntryState {
             state: None,
             scratch: Some(scratch),
+            attached: None,
+        })
+    } else if state_dir.join("attached.json").exists() {
+        let attached = read_attached(state_dir)
+            .map_err(|error| PoolError::new("STORE_CORRUPT", error, false))?;
+        Ok(EntryState {
+            state: None,
+            scratch: None,
+            attached: Some(attached),
         })
     } else {
         Err(PoolError::new(
             "STORE_CORRUPT",
-            "workspace state directory has no state.json or scratch.json",
+            "workspace state directory has no state.json, scratch.json or attached.json",
             false,
         ))
     }
@@ -783,11 +835,14 @@ fn stored_root_of(state_dir: &Path, entry: &EntryState) -> Result<PathBuf, PoolE
         return Ok(PathBuf::from(&state.root));
     }
     let _ = state_dir;
+    if let Some(attached) = &entry.attached {
+        return Ok(PathBuf::from(&attached.root));
+    }
     match &entry.scratch {
         Some(scratch) => Ok(PathBuf::from(&scratch.root)),
         None => Err(PoolError::new(
             "STORE_CORRUPT",
-            "workspace state directory has no state.json or scratch.json",
+            "workspace state directory has no state.json, scratch.json or attached.json",
             false,
         )),
     }
@@ -1114,6 +1169,90 @@ pub fn evict(
     }
 }
 
+/// Remove an attached registration. Tug stages and deletes only its own state directory; the
+/// attached root is never touched. A running exec or transfer holds `attach.lock` shared, so the
+/// exclusive non-blocking guard reports `WORKSPACE_BUSY`.
+fn remove_attached(
+    id: &str,
+    state_dir: &Path,
+    requested: Option<&Path>,
+    dry_run: bool,
+) -> Result<Value, PoolError> {
+    workspace::validate_workspace_id(id).map_err(PoolError::from_message)?;
+    let attached =
+        read_attached(state_dir).map_err(|error| PoolError::new("STORE_CORRUPT", error, false))?;
+    if let Some(root) = requested {
+        if !workspace::root_path_matches(&attached.root, root) {
+            return Err(PoolError::new(
+                "ROOT_MISMATCH",
+                format!(
+                    "attached workspace {id} is registered at {} not {}",
+                    attached.root,
+                    Path::new(root).display()
+                ),
+                false,
+            )
+            .with_data(json!({"workspaceId": id, "root": root, "registered": attached.root})));
+        }
+    }
+    let _lock = workspace::registry_lock().map_err(internal)?;
+    if !state_dir.join("attached.json").exists() {
+        return Ok(unknown_removal(id, state_dir, dry_run));
+    }
+    let lock = match crate::fsat::acquire_attach_exclusive(state_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Err(PoolError::new(
+            "WORKSPACE_BUSY",
+            "an attached exec or transfer is running",
+            true,
+        )
+        .with_data(
+            json!({"holders": [{"replicaId": 0, "lock": workspace::attach_lock_path(state_dir)}]}),
+        )),
+        Err(error) => return Err(PoolError::new(error.code, error.message, error.retryable)),
+    };
+    if dry_run {
+        drop(lock);
+        return Ok(json!({
+            "workspaceId": id,
+            "dryRun": true,
+            "removed": false,
+            "rootKept": true,
+            "stateDir": state_dir,
+            "deletedBytes": dir_size(state_dir),
+            "replicas": [],
+        }));
+    }
+    let stamp = stamp();
+    let tombstone = state_dir.with_file_name(format!(".remove-{id}@{stamp}"));
+    if let Err(error) = fs::rename(state_dir, &tombstone) {
+        return Err(internal(format!(
+            "could not stage attached workspace {id}: {error}"
+        )));
+    }
+    drop(lock);
+    let deleted_bytes = dir_size(&tombstone);
+    let response = json!({
+        "workspaceId": id,
+        "dryRun": false,
+        "removed": true,
+        "rootKept": true,
+        "stateDir": state_dir,
+        "deletedBytes": deleted_bytes,
+        "replicas": [],
+    });
+    drop(_lock);
+    if let Err(error) = fs::remove_dir_all(&tombstone) {
+        return Err(internal(format!(
+            "staged attached workspace {id} remains at {}: {error}",
+            tombstone.display()
+        )));
+    }
+    Ok(response)
+}
+
+/// Remove an attached registration. Only the state directory is staged; the attached root is
+/// never renamed or deleted. The shared `attach.lock` is the live-operation guard.
 /// Remove one workspace. `root` is optional: a registered workspace supplies its stored root, and
 /// an unregistered id is only asked to collect its crash tombstone. `dryRun` is the default at the
 /// call site; this function mutates only when it is explicitly false.
@@ -1144,12 +1283,17 @@ pub fn remove(
         }
         None => None,
     };
+    if state_dir.join("attached.json").exists() {
+        return remove_attached(id, &state_dir, requested.as_deref(), dry_run);
+    }
     if expect_unknown {
         // The caller planned against an id the list did not contain. Refuse under the registry
         // lock if a registration appeared since then, on the dry run as well as the apply.
         let registered = {
             let _lock = workspace::registry_lock().map_err(internal)?;
-            state_dir.join("state.json").exists() || state_dir.join("scratch.json").exists()
+            state_dir.join("state.json").exists()
+                || state_dir.join("scratch.json").exists()
+                || state_dir.join("attached.json").exists()
         };
         if registered {
             return Err(PoolError::new(

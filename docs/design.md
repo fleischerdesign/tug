@@ -67,6 +67,16 @@ scope itself is stored in the project file.
 | I9 | Unknown outcomes are reported, never guessed | `JobState::Unknown`, `OPERATION_UNKNOWN` |
 | I10 | A replica establishes its invariant before a command runs | one verify/repair/sweep path shared by commit, invariant no-op and exec |
 | I11 | Ownership is a name, not an inode | byte-exact managed path; inode only guards a planned delete and the root |
+| A1 | Tug never creates, deletes, renames or evicts an attached root, or any path not named by a write, except its own journaled temp files | attached registration; transfer/exec; remove stages only the state directory |
+| A2 | Every attached operation acts on a root fd whose identity matched the registration; a write re-checks path <-> fd before publishing | `Root::open_checked`, `write.lock` |
+| A3 | The agent never traverses or replaces a symlink; file tools follow an agent-reported, root-contained resolution once | `fsat` walk; `PATH_UNSAFE.resolved` |
+| A4 | An attached overwrite publishes only on the expected digest, an unchanged stat tuple and preservable metadata; otherwise nothing changes | attached `transfer.put` |
+| A5 | Tug writes to one attached root are linearizable | `write.lock` |
+| A6 | Only a human registers, re-accepts or detaches an attached root | `tug attach add/accept/remove` |
+| A7 | Under the native names a session sees exactly one tree: its project's source | plugin route in `src/plugin/route.ts` |
+
+A1–A7 are attached-specific. Managed and scratch roots keep their existing `safe_join` and
+`safe_directory` walk in 0.18.0; the attached descriptor walk does not replace them.
 
 ## 4. Components
 
@@ -267,6 +277,16 @@ Pool exhaustion is never retried; the error carries `details.holders`. A pre-1.3
 at handshake; there is no fallback to `workspace.lease`.
 
 ## 7. Execution
+
+### Attached source
+
+An attached workspace uses the same `exec.start` with no claim. The agent opens the root and the
+`cwd` by fd, changes the child directory with `fchdir`, sets `PWD` to the root-relative `cwd`,
+keeps `attach.lock` shared until the job is terminal and passes only the declared environment.
+The controller wrapper routes native `shell` by `workdir`; a local command needs a `workdir`
+outside the project. One command runs on exactly one host.
+
+
 
 - Execution runs under a claim on one replica; a second replica runs the same command in parallel
   without waiting for a workspace-wide lease.

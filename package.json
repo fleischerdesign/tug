@@ -1,7 +1,7 @@
 {
   "name": "@fleischerdesign/tug",
-  "version": "0.17.1",
-  "description": "Replicate a workspace to a remote machine and run one command there — for OpenCode and OpenChamber agents.",
+  "version": "0.18.0",
+  "description": "Replicate a workspace to a remote machine and run one command there \u2014 for OpenCode and OpenChamber agents.",
   "license": "MIT",
   "type": "module",
   "engines": {

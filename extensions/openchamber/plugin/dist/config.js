@@ -16,9 +16,9 @@ import { endpointFields, endpointIdentity, normalizeIrohAddr, normalizeIrohNodeI
 const LEGACY_KEYS = new Set(['name', 'hosts', 'excludes', 'env', 'shell']);
 const LEGACY_HOST_KEYS = new Set(['ssh', 'port', 'root', 'tags', 'maxReplicas', 'replicaIdleHours']);
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
-const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours']);
+const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours', 'attachments']);
 const IROH_KEYS = new Set(['kind', 'nodeId', 'relay', 'addrs']);
-const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'env', 'shell']);
+const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'env', 'shell', 'source', 'search']);
 const DEFAULTS_KEYS = new Set(['version', 'directory']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh']);
 const CONFIG_VERSION = 1;
@@ -45,6 +45,7 @@ function resolveHost(alias, entry, root) {
         root,
         tags: entry.tags ?? [],
         ...(entry.allow === undefined ? {} : { allow: entry.allow }),
+        ...(entry.attachments === undefined ? {} : { attachments: entry.attachments }),
         maxReplicas: entry.maxReplicas ?? DEFAULT_MAX_REPLICAS,
         replicaIdleHours: entry.replicaIdleHours ?? DEFAULT_REPLICA_IDLE_HOURS,
     };
@@ -52,7 +53,7 @@ function resolveHost(alias, entry, root) {
 export function hostAllows(host, operation) {
     return host.allow === undefined || host.allow.includes(operation);
 }
-const HOST_OPERATIONS = ['workspace', 'scratch', 'transfer'];
+const HOST_OPERATIONS = ['workspace', 'scratch', 'transfer', 'attach'];
 export function defaultRemoteRoot(name, rootBase = '~/.cache/tug') {
     return `${rootBase.replace(/\/+$/, '')}/${name}`;
 }
@@ -384,6 +385,36 @@ export function loadConfigDocuments(cwd = process.cwd(), options = {}) {
         revision: configRevision(paths),
     };
 }
+/** Add, update or remove one named attachment in the shared host registry. */
+export function saveHostAttachment(alias, attachment, root, options = {}) {
+    const paths = configPaths(process.cwd(), options);
+    const registry = readHostRegistry(paths.hostsFile, false);
+    const host = registry.hosts[alias];
+    if (!host)
+        throw new TugError('config-invalid', `unknown host alias ${JSON.stringify(alias)}`);
+    const attachments = { ...(host.attachments ?? {}) };
+    if (root === null) {
+        delete attachments[attachment];
+    }
+    else {
+        if (!/^[a-z0-9][a-z0-9._-]*$/.test(attachment)) {
+            throw new TugError('config-invalid', `${JSON.stringify(attachment)} is not a valid attachment name`);
+        }
+        attachments[attachment] = { root: assertRemoteRoot(root) };
+    }
+    const allow = host.allow === undefined
+        ? undefined
+        : host.allow.includes('attach') ? [...host.allow] : [...host.allow, 'attach'];
+    const updated = {
+        ...host,
+        ...(Object.keys(attachments).length === 0 ? {} : { attachments }),
+        ...(allow === undefined ? {} : { allow }),
+    };
+    if (Object.keys(attachments).length === 0)
+        delete updated.attachments;
+    registry.hosts[alias] = updated;
+    writeJson(paths.hostsFile, registry);
+}
 export function saveConfigDocuments(cwd, hosts, project, options = {}) {
     const paths = configPaths(cwd, options);
     if (options.expectedRevision !== undefined && options.expectedRevision !== configRevision(paths)) {
@@ -415,6 +446,57 @@ export function saveConfigDocuments(cwd, hosts, project, options = {}) {
         revision: configRevision(paths),
     };
 }
+/** `tug init --attach <host>:<attachment>`: bind an empty local project directory to a remote tree. */
+export function initAttachedProject(cwd, options) {
+    const paths = configPaths(cwd, options);
+    const registry = readHostRegistry(paths.hostsFile, false);
+    const alias = assertAlias(options.host);
+    const entry = registry.hosts[alias];
+    if (!entry)
+        throw new TugError('config-invalid', `unknown host alias ${JSON.stringify(alias)}`, { file: paths.hostsFile });
+    if (entry.allow !== undefined && !entry.allow.includes('attach')) {
+        throw new TugError('config-invalid', `host ${JSON.stringify(alias)} does not allow attach`, { file: paths.hostsFile });
+    }
+    const attachment = entry.attachments?.[options.attachment];
+    if (!attachment)
+        throw new TugError('config-invalid', `host ${JSON.stringify(alias)} has no attachment ${JSON.stringify(options.attachment)}`, { file: paths.hostsFile });
+    const directory = path.resolve(paths.workspaceRoot);
+    if (directory === '/' || directory === path.resolve(os.homedir())) {
+        throw new TugError('config-invalid', 'the attached project directory must not be the filesystem root or the home directory');
+    }
+    const entries = fs.readdirSync(directory).filter((name) => !new Set(['.opencode', 'opencode.json', 'opencode.jsonc', 'AGENTS.md', 'CLAUDE.md']).has(name));
+    if (entries.length > 0) {
+        throw new TugError('config-invalid', `the attached project directory must be empty apart from metadata; found ${entries.slice(0, 5).join(', ')}`, { directory });
+    }
+    const remote = path.resolve(attachment.root);
+    const disjoint = directory !== remote
+        && !directory.startsWith(`${remote}/`)
+        && !remote.startsWith(`${directory}/`);
+    if (directory !== remote && !disjoint) {
+        throw new TugError('config-invalid', 'the local project directory must equal the attached root or be disjoint from it', { directory, remote });
+    }
+    if (fs.existsSync(paths.projectFile) && options.force !== true) {
+        throw new TugError('config-invalid', `a Tug project already exists at ${paths.projectFile}`, { hint: 'pass --force to replace it with an attached binding' });
+    }
+    const project = {
+        version: CONFIG_VERSION,
+        name: defaultWorkspaceName(directory),
+        env: {},
+        shell: 'bash',
+        source: { kind: 'attached', host: alias, attachment: options.attachment },
+    };
+    writeJson(paths.projectFile, project);
+    return {
+        ...paths,
+        hosts: registry,
+        project,
+        legacy: false,
+        configMissing: false,
+        configSource: 'file',
+        revision: configRevision(paths),
+    };
+}
+/** Register the local project directory as an attached source. */
 export function initProjectConfig(cwd, options) {
     const paths = configPaths(cwd, options);
     const alias = assertAlias(options.alias);
@@ -833,6 +915,7 @@ function assertNoCrossProjectRemoval(paths, next) {
         }
     }
 }
+/** Human-only: add or remove one named attachment on a registry host. */
 export function loadHostRegistry(file) {
     return readHostRegistry(file, false);
 }
@@ -861,6 +944,41 @@ function checkoutWorkspaceName(paths) {
 function loadSplitConfig(paths) {
     const registry = readHostRegistry(paths.hostsFile, false);
     const project = readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot));
+    if (project.source) {
+        const source = project.source;
+        const entry = registry.hosts[source.host];
+        if (!entry) {
+            throw new TugError('config-invalid', `project.source names unknown host ${JSON.stringify(source.host)}`, {
+                file: paths.projectFile,
+            });
+        }
+        if (!hostAllows({ allow: entry.allow }, 'attach')) {
+            throw new TugError('config-invalid', `host ${JSON.stringify(source.host)} does not allow attach`, {
+                file: paths.hostsFile,
+            });
+        }
+        const attachment = entry.attachments?.[source.attachment];
+        if (!attachment) {
+            throw new TugError('config-invalid', `host ${JSON.stringify(source.host)} has no attachment ${JSON.stringify(source.attachment)}`, {
+                file: paths.hostsFile,
+            });
+        }
+        const host = resolveHost(source.host, entry, attachment.root);
+        return {
+            name: project.name,
+            label: project.name,
+            dir: paths.workspaceRoot,
+            file: paths.projectFile,
+            hosts: { [source.host]: host },
+            excludes: [],
+            env: project.env,
+            shell: project.shell,
+            projectId: paths.projectId,
+            source: 'project',
+            attached: { host: source.host, attachment: source.attachment, root: attachment.root },
+            ...(project.search === undefined ? {} : { search: project.search }),
+        };
+    }
     validateProjectSelection(project, registry, paths);
     const scoped = project.scope === 'checkout';
     const workspaceName = scoped ? checkoutWorkspaceName(paths) : project.name;
@@ -1021,6 +1139,7 @@ function parseHostRegistry(value, file) {
 function resolveRegistryCommon(entry, where) {
     const tags = readTags(entry.tags, `${where}.tags`);
     const allow = readAllow(entry.allow, `${where}.allow`);
+    const attachments = readAttachments(entry.attachments, `${where}.attachments`);
     const maxReplicas = entry.maxReplicas === undefined
         ? undefined
         : requireMaxReplicas(entry.maxReplicas, `${where}.maxReplicas`);
@@ -1032,6 +1151,7 @@ function resolveRegistryCommon(entry, where) {
         // An explicit empty array denies every operation; an absent key keeps the
         // compatibility default of allowing all operations.
         ...(allow === undefined ? {} : { allow }),
+        ...(attachments === undefined ? {} : { attachments }),
         ...(maxReplicas === undefined ? {} : { maxReplicas }),
         ...(replicaIdleHours === undefined ? {} : { replicaIdleHours }),
     };
@@ -1115,6 +1235,30 @@ function parseProjectConfig(value, file, nameFallback) {
             roots[alias] = assertRemoteRoot(requireString({ root }, 'root', 'project.roots'));
         }
     }
+    let source;
+    if (top.source !== undefined) {
+        const raw = asRecord(top.source, 'project.source');
+        rejectUnknown(raw, new Set(['kind', 'host', 'attachment']), 'project.source');
+        if (raw.kind !== 'attached') {
+            throw new TugError('config-invalid', 'project.source.kind must be "attached"');
+        }
+        const host = requireString(raw, 'host', 'project.source');
+        assertAlias(host);
+        const attachment = requireString(raw, 'attachment', 'project.source');
+        if (!/^[a-z0-9][a-z0-9._-]*$/.test(attachment)) {
+            throw new TugError('config-invalid', 'project.source.attachment is not a valid attachment name');
+        }
+        if (top.scope !== undefined) {
+            throw new TugError('config-invalid', 'an attached project refuses scope');
+        }
+        if (Array.isArray(top.excludes) && top.excludes.length > 0) {
+            throw new TugError('config-invalid', 'an attached project refuses excludes');
+        }
+        if (top.roots !== undefined && typeof top.roots === 'object' && top.roots !== null && Object.keys(top.roots).length > 0) {
+            throw new TugError('config-invalid', 'an attached project refuses roots');
+        }
+        source = { kind: 'attached', host, attachment };
+    }
     return {
         version,
         name,
@@ -1126,6 +1270,8 @@ function parseProjectConfig(value, file, nameFallback) {
         excludes: readExcludes(top),
         env: readEnv(top),
         shell: readShell(top),
+        ...(source === undefined ? {} : { source }),
+        ...(top.search === undefined ? {} : { search: readSearch(top.search, 'project.search') }),
     };
 }
 function validateProjectSelection(project, registry, paths) {
@@ -1277,6 +1423,21 @@ function writeJson(file, value) {
 function readExcludes(top) {
     return top.excludes === undefined ? [] : requireStringArray(top.excludes, 'excludes');
 }
+function readAttachments(value, where) {
+    if (value === undefined)
+        return undefined;
+    const raw = asRecord(value, where);
+    const out = {};
+    for (const [name, item] of Object.entries(raw)) {
+        if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
+            throw new TugError('config-invalid', `${where}.${name} is not a valid attachment name`);
+        }
+        const entry = asRecord(item, `${where}.${name}`);
+        rejectUnknown(entry, new Set(['root']), `${where}.${name}`);
+        out[name] = { root: assertRemoteRoot(requireString(entry, 'root', `${where}.${name}`)) };
+    }
+    return out;
+}
 function readAllow(value, where) {
     if (value === undefined)
         return undefined;
@@ -1330,6 +1491,72 @@ function readShell(top) {
         throw new TugError('config-invalid', `shell ${JSON.stringify(shellValue)} must be one of ${[...SHELLS].join(', ')}`);
     }
     return shellValue;
+}
+function readSearch(value, where) {
+    const raw = asRecord(value, where);
+    rejectUnknown(raw, new Set(['grep', 'glob', 'list']), where);
+    const out = {};
+    for (const name of ['grep', 'glob', 'list']) {
+        if (raw[name] === undefined)
+            continue;
+        const clause = asRecord(raw[name], `${where}.${name}`);
+        rejectUnknown(clause, new Set(['argv', 'pattern', 'path', 'include', 'literal', 'caseInsensitive', 'hidden', 'noMatchExit']), `${where}.${name}`);
+        const argv = readArgv(clause.argv, `${where}.${name}.argv`);
+        if (argv.length === 0)
+            throw new TugError('config-invalid', `${where}.${name}.argv must not be empty`);
+        for (const token of argv) {
+            if (/\{(pattern|path|include)\}/.test(token) && token !== '{pattern}' && token !== '{path}' && token !== '{include}') {
+                throw new TugError('config-invalid', `${where}.${name}.argv token ${JSON.stringify(token)} must be exactly {pattern}, {path} or {include}`);
+            }
+        }
+        const readClause = (key) => {
+            if (clause[key] === undefined)
+                return undefined;
+            const tokens = readArgv(clause[key], `${where}.${name}.${key}`);
+            for (const token of tokens) {
+                if (/\{(pattern|path|include)\}/.test(token) && token !== `{${key}}`) {
+                    throw new TugError('config-invalid', `${where}.${name}.${key} token ${JSON.stringify(token)} is not a whole {${key}} element`);
+                }
+            }
+            return tokens;
+        };
+        const pattern = readClause('pattern');
+        const path = readClause('path');
+        const include = readClause('include');
+        const flagClause = (key) => {
+            if (clause[key] === undefined)
+                return undefined;
+            const tokens = readArgv(clause[key], `${where}.${name}.${key}`);
+            for (const token of tokens) {
+                if (/\{(pattern|path|include)\}/.test(token)) {
+                    throw new TugError('config-invalid', `${where}.${name}.${key} token ${JSON.stringify(token)} must not carry a placeholder`);
+                }
+            }
+            return tokens;
+        };
+        const literal = flagClause('literal');
+        const caseInsensitive = flagClause('caseInsensitive');
+        const hidden = flagClause('hidden');
+        let noMatchExit;
+        if (clause.noMatchExit !== undefined) {
+            if (!Number.isInteger(clause.noMatchExit) || clause.noMatchExit < 0 || clause.noMatchExit > 255) {
+                throw new TugError('config-invalid', `${where}.${name}.noMatchExit must be an integer 0..255`);
+            }
+            noMatchExit = clause.noMatchExit;
+        }
+        out[name] = { argv, ...(pattern === undefined ? {} : { pattern }), ...(path === undefined ? {} : { path }), ...(include === undefined ? {} : { include }), ...(literal === undefined ? {} : { literal }), ...(caseInsensitive === undefined ? {} : { caseInsensitive }), ...(hidden === undefined ? {} : { hidden }), ...(noMatchExit === undefined ? {} : { noMatchExit }) };
+    }
+    return out;
+}
+function readArgv(value, where) {
+    if (!Array.isArray(value))
+        throw new TugError('config-invalid', `${where} must be an array`);
+    return value.map((entry, index) => {
+        if (typeof entry !== 'string' || entry.includes('\0')) {
+            throw new TugError('config-invalid', `${where}[${index}] must be a string without NUL`);
+        }
+        return entry;
+    });
 }
 function requireConfigVersion(value, where) {
     if (value !== CONFIG_VERSION) {

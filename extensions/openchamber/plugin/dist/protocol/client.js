@@ -39,6 +39,16 @@ export class AgentClient {
             }
             catch { /* already gone */ }
         });
+        this.transport.stdin.on('close', () => {
+            if (this.closed)
+                return;
+            this.closed = true;
+            this.failAll(new AgentError('INVALID_FRAME', 'agent closed the connection'));
+            try {
+                this.transport.kill();
+            }
+            catch { /* already gone */ }
+        });
         this.transport.stderr.on('data', (chunk) => {
             if (process.env.TUG_DEBUG)
                 process.stderr.write(chunk);
@@ -246,20 +256,26 @@ export class AgentClient {
         }
     }
     async writeData(streamId, seq, chunk) {
+        if (this.closed)
+            throw new AgentError('INVALID_FRAME', 'agent connection is closed');
         const accepted = this.transport.stdin.write(encodeData(streamId, seq, chunk));
         if (accepted)
             return;
         await new Promise((resolve, reject) => {
-            const onDrain = () => {
-                this.transport.stdin.removeListener('error', onError);
-                resolve();
-            };
-            const onError = (error) => {
+            const cleanup = () => {
                 this.transport.stdin.removeListener('drain', onDrain);
-                reject(error);
+                this.transport.stdin.removeListener('error', onError);
+                this.transport.stdin.removeListener('close', onClose);
+            };
+            const onDrain = () => { cleanup(); resolve(); };
+            const onError = (error) => { cleanup(); reject(error); };
+            const onClose = () => {
+                cleanup();
+                reject(new AgentError('INVALID_FRAME', 'agent closed the connection'));
             };
             this.transport.stdin.once('drain', onDrain);
             this.transport.stdin.once('error', onError);
+            this.transport.stdin.once('close', onClose);
         });
     }
     close() {

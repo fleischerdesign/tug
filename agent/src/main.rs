@@ -6,6 +6,7 @@
 mod admin;
 mod exec;
 mod frame;
+mod fsat;
 mod identity;
 mod migrate;
 mod model;

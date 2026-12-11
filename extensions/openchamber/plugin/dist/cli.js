@@ -9,6 +9,8 @@ import { WORKSPACE_FILE, agentPathOverride, migrateControllerState } from './mig
 import { TUG_VERSION } from './version.js';
 import { hostViews, selectHost } from './hosts.js';
 import { runWorkspace } from './run.js';
+import { attachRemove, attachWorkspace, attachedTarget, connectAttached } from './attached.js';
+import { initAttachedProject, saveHostAttachment } from './config.js';
 import { processOwner } from './protocol/claim.js';
 import { inspectProcesses, unavailableProcessReport } from './processes.js';
 import { scratchConfig } from './scratch.js';
@@ -47,6 +49,7 @@ export async function main(argv) {
             case 'upload': return await cmdUpload(parsed);
             case 'download': return await cmdDownload(parsed);
             case 'hosts': return cmdHosts(parsed);
+            case 'attach': return await cmdAttach(parsed);
             case 'workspaces': return await cmdWorkspaces(parsed);
             default: throw new TugError('usage', `unknown command ${parsed.command}`);
         }
@@ -251,6 +254,22 @@ function tagsOf(flags) {
     return [...new Set(value.split(',').map((tag) => tag.trim()).filter(Boolean))];
 }
 async function cmdInit(parsed) {
+    const attachValue = parsed.flags.get('attach');
+    if (typeof attachValue === 'string') {
+        const separator = attachValue.indexOf(':');
+        if (separator <= 0 || separator === attachValue.length - 1) {
+            throw new TugError('usage', '--attach needs <host>:<attachment>');
+        }
+        const configDir = parsed.flags.get('config-dir');
+        const documents = initAttachedProject(process.cwd(), {
+            host: attachValue.slice(0, separator),
+            attachment: attachValue.slice(separator + 1),
+            ...(typeof configDir === 'string' ? { configDir } : {}),
+            force: flagSet(parsed.flags, 'force'),
+        });
+        process.stdout.write(`wrote ${documents.projectFile}\n`);
+        return;
+    }
     const host = parsed.flags.get('host');
     const ssh = parsed.flags.get('ssh');
     const node = parsed.flags.get('node');
@@ -382,6 +401,76 @@ async function cmdInit(parsed) {
     });
     process.stdout.write(`wrote ${documents.hostsFile}\n`);
     process.stdout.write(`wrote ${documents.projectFile}\n`);
+}
+async function cmdAttach(parsed) {
+    const subcommand = parsed.positional[0];
+    const configDir = parsed.flags.get('config-dir');
+    const options = { ...(typeof configDir === 'string' ? { configDir } : {}) };
+    if (subcommand === undefined || subcommand === 'list') {
+        const config = loadHostsOnlyConfig(process.cwd(), options);
+        for (const [alias, host] of Object.entries(config.hosts)) {
+            for (const [name, attachment] of Object.entries(host.attachments ?? {})) {
+                process.stdout.write(`${alias}:${name} ${attachment.root}\n`);
+            }
+        }
+        return;
+    }
+    const alias = parsed.positional[1];
+    const attachment = parsed.positional[2];
+    if (typeof alias !== 'string' || alias.length === 0)
+        throw new TugError('usage', 'attach needs <host>');
+    if (typeof attachment !== 'string' || attachment.length === 0)
+        throw new TugError('usage', 'attach needs <attachment>');
+    const config = loadHostsOnlyConfig(process.cwd(), options);
+    const host = config.hosts[alias];
+    if (!host)
+        throw new TugError('usage', `unknown host ${alias}`);
+    if (subcommand === 'add') {
+        const root = parsed.positional[3];
+        if (typeof root !== 'string' || root.length === 0)
+            throw new TugError('usage', 'attach add needs a remote root');
+        saveHostAttachment(alias, attachment, root, options);
+        const updated = loadHostsOnlyConfig(process.cwd(), options).hosts[alias];
+        const target = attachedTarget(updated, attachment);
+        const client = await connectAttached(target, connectOptions(updated, parsed.flags));
+        try {
+            const result = await attachWorkspace(client, target, { register: true });
+            process.stdout.write(`attached ${alias}:${attachment} at ${result.root}\n`);
+        }
+        finally {
+            client.close();
+        }
+        return;
+    }
+    if (subcommand === 'accept') {
+        const digest = parsed.flags.get('digest');
+        if (typeof digest !== 'string' || digest.length === 0)
+            throw new TugError('usage', 'attach accept needs --digest <consentDigest>');
+        const target = attachedTarget(host, attachment);
+        const client = await connectAttached(target, connectOptions(host, parsed.flags));
+        try {
+            const result = await attachWorkspace(client, target, { register: true, acceptDigest: digest });
+            process.stdout.write(`accepted ${alias}:${attachment} at ${result.root}\n`);
+        }
+        finally {
+            client.close();
+        }
+        return;
+    }
+    if (subcommand === 'remove') {
+        const target = attachedTarget(host, attachment);
+        const client = await connectAttached(target, connectOptions(host, parsed.flags));
+        try {
+            await attachRemove(client, target);
+        }
+        finally {
+            client.close();
+        }
+        saveHostAttachment(alias, attachment, null, options);
+        process.stdout.write(`removed ${alias}:${attachment}\n`);
+        return;
+    }
+    throw new TugError('usage', 'attach supports list, add, accept and remove');
 }
 async function cmdDoctor(parsed) {
     const config = configOf(parsed.flags);
@@ -1289,12 +1378,14 @@ function printHelp() {
         '  tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...',
         '             [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]',
         '  tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--force]',
+        '  tug init --attach <host>:<attachment> [--force]  bind this empty directory to an attached tree',
         '               selects from the existing host registry; a fresh project needs --excludes (or --from)',
         '               writes $XDG_CONFIG_HOME/tug/ (use --workspace-file for a repository workspace file)',
         '  tug default [<project-dir>] [--clear] [--json]',
         '               set/show the workspace used by projectless chats',
         '  tug doctor [--host <alias>] [--agent-path PATH]',
         '  tug hosts [--tag a,b] [--json]',
+        '  tug attach list | add <host> <attachment> <root> | accept <host> <attachment> --digest <consent> | remove <host> <attachment>',
         '  tug status --host <alias> [--processes] [--json]',
         '               --processes scans /proc and reports processes in replicas without a held claim',
         '  tug recover --host <alias> [--abort] [--accept-root sha256:...] [--json]',

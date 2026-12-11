@@ -1,0 +1,56 @@
+# 0016 — Attached source trees
+
+Status: accepted (0.18.0). Amends ADR-0015.
+
+## Context
+
+ADR-0015 gave the model `tug_read`, `tug_write` and `tug_edit` for scratch and managed
+replicas. AOSP work needs a different shape: the source tree stays on one node, the controller
+must not copy it, and the model should keep using the native `read`, `write`, `edit`, `glob`,
+`grep` and `shell` names it already knows.
+
+## Decision
+
+An attached workspace is a third root kind beside managed and scratch. It is built from the
+existing single-file `transfer.get`/`transfer.put` and `exec` methods plus a new optional
+`workspace.attach@1` method. There is no directory, search, delete, rename or symlink protocol
+method and no second transport.
+
+The agent records `attached.json` under its own state directory. It never creates, owns, moves or
+deletes the attached root. Every attached operation opens the root directory and checks its
+identity from the descriptor. Attached paths are walked one component at a time with
+`openat(..., O_NOFOLLOW)`; a symlink is reported as `PATH_UNSAFE` with its target and, when it
+stays inside the root, a root-relative `resolved` path. The controller follows `resolved` exactly
+once and never follows a local copy of a remote path. This descriptor walk, and invariants A1–A7
+in `docs/design.md`, are attached-specific. Managed and scratch roots keep their existing
+`safe_join`/`safe_directory` walk and their behavior is unchanged in 0.18.0.
+
+`transfer.put` gains `expectedDigest`, `mode` and `createParents` for attached roots. An attached
+overwrite requires the digest the caller read; it is published only while the stat tuple and
+metadata still match. Hardlinks, foreign owners, special modes and non-preservable xattrs are
+refused. Writes to one root are linearizable through `write.lock`; `attach.lock` keeps a running
+exec or transfer alive against removal.
+
+The plugin keeps the native tool names and delegates unchanged in every non-attached session.
+For an attached session it routes each call with the pure function in `src/plugin/route.ts`:
+paths under D or R go to Tug, everything else goes to the captured native executor. There is no
+fallback to the other host and no configuration for the route. `.opencode/**`, `opencode.json`,
+`opencode.jsonc`, `AGENTS.md` and `CLAUDE.md` stay local metadata. `shell` routes by `workdir`;
+the project shell and declared environment are used for the remote command.
+
+Search does not hardcode a tool. `search.grep`, `search.glob` and `search.list` in the
+human-edited project configuration provide whole-argv clauses; no clause means the model is told
+to use the shell.
+
+## Consequences
+
+- The agent and controller stay protocol 1.3. An older agent refuses `workspace.attach` with
+  `UNSUPPORTED_CAPABILITY`; there is no fallback and one connection attempt.
+- Managed and scratch behavior is unchanged. The new transfer parameters are refused on those
+  kinds.
+- LSP, file watching, snapshot undo, worktrees and local file explorers do not exist for an
+  attached project. Session revert does not restore remote files. These are documented
+  limitations, not silent failures.
+- `tug status` does not list local files shadowed by the attachment. The route still sends those
+  paths to the remote tree; this is a reporting limitation, not a routing fallback.
+- `patch` remains local-only; remote patches are refused until a later slice.

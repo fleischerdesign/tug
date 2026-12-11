@@ -82,6 +82,27 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | ART-03 | Symlinks and non-files are refused | `artifact.open` code path (unit planned) |
 | ART-04 | Protocol 1.3 has no artifact read under an exclusive claim: the same connection's claim makes `transfer.get`/`artifact.open` `WORKSPACE_BUSY`, and a read succeeds after release; collecting artifacts inside the claim is deferred to a later protocol round | `test/integration/artifact-claim.test.js` |
 
+## Attached source
+
+- A path under D or R is remote even when a local copy exists. A missing remote file is
+  `NOT_FOUND`; it is never retried locally.
+- `D/.opencode/../src` normalizes to `D/src` and routes remote. `D/x/.opencode` is remote;
+  `D2` beside `D` is local. `path == D` or `R` is the project root.
+- Metadata exceptions stay local: `.opencode/**`, `opencode.json`, `opencode.jsonc`, `AGENTS.md`
+  and `CLAUDE.md` in the project root. A remote file with the same name is reachable only through
+  the shell.
+- A symlink is never traversed or replaced. The agent returns `PATH_UNSAFE` with the target and,
+  when the chain stays inside the root, `resolved`; the wrapper follows that once for read, write
+  or edit. A new file under the project is written remotely with parents created `0755`.
+- `shell` routes by `workdir`; absent means D and remote. A local command must name a `workdir`
+  outside the project. One command runs on one host; `D2` beside `D` is not a mixed-path match.
+- A remote command that starts while another writes the same path gets no coherence guarantee;
+  `CONTENT_CHANGED` reports the read digest that no longer matches. Tug-vs-Tug writes are
+  linearizable through `write.lock`.
+- `workspace.remove` during an exec or transfer is `WORKSPACE_BUSY`; it never removes the root.
+- `patch` under the project is refused; mixed patches are `ROUTE_PATCH_MIXED`.
+  Delete/move under the project is `ROUTE_UNSUPPORTED`.
+
 ## Controller
 
 | ID | Statement | Test |
