@@ -301,3 +301,15 @@ dangling, 41-hop loop, FIFO, missing leaf/parent, create-parents.
 - Manual AOSP gate (2026-12-11, `/home/philipp/dev/a1b1/lineage`): linkfile edit, 0755 mode,
   foreign-save `CONTENT_CHANGED`, two-client CAS, mount-swap `ROOT_MISMATCH`, 2.78 GB image
   digest, `grep` over `frameworks/`, and `workspace.remove` busy during a shell.
+
+## Slow tier (`TUG_SLOW=1`)
+
+- `test/slow/output-flood.test.js`: 200 MB foreground and background output stays memory-bounded;
+  the supervisor log size and SHA-256 match the bytes.
+- `test/slow/sleep.test.js`: a real 400 s command is not cut by a controller wall clock in the
+  foreground or as a supervisor job.
+- `test/slow/search-600k.test.js`: the attached grep/glob caps stop a 600k-file tree quickly and
+  cancel the remote scan while keeping the controller RSS bounded.
+- `test/slow/download-stall.test.js`: a local fake agent sends one DATA chunk and then goes silent;
+  the real 120 s `DOWNLOAD_IDLE_TIMEOUT_MS` raises `TRANSFER_STALLED`, removes the partial
+  temporary file and lets the caller close the client.
