@@ -869,9 +869,16 @@ fn same_root(value: &str, root: &Path) -> bool {
     if stored == root {
         return true;
     }
-    canonicalize_lenient(stored)
-        .map(|canonical| canonical == root)
-        .unwrap_or(false)
+    // The stored path and the in-memory root may spell the same location differently: macOS
+    // canonicalizes /var to /private/var, and a caller may hold either spelling. Resolve both
+    // sides; a root that has been removed still falls back to the lexical equality above.
+    let Ok(stored) = canonicalize_lenient(stored) else {
+        return false;
+    };
+    let Ok(root) = canonicalize_lenient(root) else {
+        return false;
+    };
+    stored == root
 }
 
 /// Rename every pair in order. If one fails, move the completed renames back in reverse order so
@@ -2690,6 +2697,23 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    #[test]
+    fn root_path_matches_a_symlinked_spelling() {
+        let base = temp_state("root-alias");
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(
+            super::root_path_matches(&alias.to_string_lossy(), &real),
+            "the stored alias spelling names the real root"
+        );
+        assert!(
+            super::root_path_matches(&real.to_string_lossy(), &alias),
+            "the comparison is symmetric"
+        );
     }
 
     #[test]
