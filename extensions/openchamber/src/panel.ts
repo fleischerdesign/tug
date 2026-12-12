@@ -1,6 +1,7 @@
 import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { PanelRequestError, panelLoadNotice, panelProjectNotice } from '../../../src/panel-notice.js';
+import { hostSpecFor, parseSshTarget } from '../../../src/ssh-config.js';
 
 interface IrohHostEntry {
   kind: 'iroh';
@@ -58,6 +59,7 @@ interface ConfigDocuments {
 }
 
 interface ProbeResult {
+  hostSpec?: string;
   hostKey?: { type?: string; fingerprint?: string; line?: string; known?: boolean } | null;
   hostKeyChanged?: { type?: string; fingerprint?: string } | null;
   hostKeyRevoked?: boolean;
@@ -199,6 +201,22 @@ document.addEventListener('click', (event) => {
   if (event.target instanceof Node && armedConfirm.button.contains(event.target)) return;
   disarmConfirm();
 }, true);
+
+let probeToken = 0;
+
+/** Drop the probe result and make any in-flight probe response stale. */
+function invalidateProbe(): void {
+  probeToken += 1;
+  hostProbe.hidden = true;
+  hostProbe.textContent = '';
+  hostTrustRow.replaceChildren();
+}
+
+/** Claim a token for one Check request; input changes claim the next one. */
+function beginProbe(): number {
+  probeToken += 1;
+  return probeToken;
+}
 
 function showNotice(message: string, tone: 'info' | 'warning' | 'error' | 'success' = 'info'): void {
   notice.className = tone === 'error' ? 'error' : tone === 'success' ? 'ok' : tone === 'warning' ? 'warning' : '';
@@ -472,8 +490,7 @@ function hostFormVisible(value: boolean): void {
   const iroh = hostTransport.value === 'iroh';
   hostSshFields.classList.toggle('hidden', iroh);
   hostIrohFields.classList.toggle('hidden', !iroh);
-  hostProbe.hidden = true;
-  hostTrustRow.replaceChildren();
+  invalidateProbe();
   if (!value) {
     disarmConfirm();
     hostAlias.value = '';
@@ -512,8 +529,6 @@ function loadHostIntoForm(alias: string): void {
   allowTransfer.checked = allow.includes('transfer');
   allowAttach.checked = allow.includes('attach');
   hostFormVisible(true);
-  hostProbe.hidden = true;
-  hostTrustRow.replaceChildren();
   updateHostFormMode();
 }
 
@@ -589,16 +604,11 @@ async function saveHost(): Promise<void> {
   showNotice(`Host ${alias} saved.`, 'success');
 }
 
-async function probeAndShow(ssh: string, port: number): Promise<void> {
+async function probeAndShow(ssh: string, port: number, token: number): Promise<boolean> {
   const value = await service('/host-probe', { ssh, port }) as ProbeResult;
-  showProbe(value, ssh, port);
-}
-
-/** The spelling `ssh-keygen -R` expects: `host` for 22, `[host]:port` otherwise. */
-function hostSpecOf(ssh: string, port: number): string {
-  const at = ssh.lastIndexOf('@');
-  const name = at === -1 ? ssh : ssh.slice(at + 1);
-  return port === 22 ? name : `[${name}]:${port}`;
+  if (token !== probeToken) return false;
+  showProbe(value, ssh, port, token);
+  return true;
 }
 
 function appendProbeWarning(message: string): void {
@@ -608,12 +618,13 @@ function appendProbeWarning(message: string): void {
   hostTrustRow.append(warning);
 }
 
-function showProbe(value: ProbeResult, ssh: string, port: number): void {
+function showProbe(value: ProbeResult, ssh: string, port: number, token: number): void {
   const lines: string[] = [];
   const known = value.hostKey?.known === true;
   const changed = value.hostKeyChanged ?? null;
   const revoked = value.hostKeyRevoked === true;
-  const spec = hostSpecOf(ssh, port);
+  const spec = value.hostSpec ?? hostSpecFor(parseSshTarget(ssh)?.host ?? ssh, port);
+  lines.push(`Target    ${spec}`);
   if (value.hostKey?.fingerprint) {
     const state = revoked
       ? ' · revoked'
@@ -641,7 +652,7 @@ function showProbe(value: ProbeResult, ssh: string, port: number): void {
   if (changed && !known && !revoked) {
     blocked = true;
     appendProbeWarning(
-      `Host key changed: the pinned ${changed.type ?? 'key'} fingerprint is ${changed.fingerprint ?? '(unknown)'}, but the host now offers ${value.hostKey?.fingerprint ?? '(unknown)'}. Run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again.`,
+      `Host key changed: the pinned ${changed.type ?? 'key'} fingerprint is ${changed.fingerprint ?? '(unknown)'}, but the scanned ${value.hostKey?.type ?? 'key'} key (${value.hostKey?.fingerprint ?? '(unknown)'}) is not that key. Run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again.`,
     );
   }
   if (revoked) {
@@ -671,7 +682,7 @@ function showProbe(value: ProbeResult, ssh: string, port: number): void {
                 : `Host key trusted: ${trusted.fingerprint ?? fingerprint}`,
               'success',
             );
-            await probeAndShow(ssh, port);
+            await probeAndShow(ssh, port, token);
           } else {
             trust.disabled = false;
             showNotice('Host key was not trusted.', 'error');
@@ -784,6 +795,9 @@ hostTransport.addEventListener('change', () => {
   hostIrohFields.classList.toggle('hidden', !iroh);
 });
 
+hostSsh.addEventListener('input', invalidateProbe);
+hostPort.addEventListener('input', invalidateProbe);
+
 projectRestrict.addEventListener('change', () => {
   for (const input of projectHosts.querySelectorAll<HTMLInputElement>('input[data-host]')) {
     input.disabled = !projectRestrict.checked;
@@ -796,13 +810,20 @@ hostCancel.addEventListener('click', () => {
 
 hostCheck.addEventListener('click', () => {
   void (async () => {
+    const ssh = hostSsh.value.trim();
+    if (ssh === '') {
+      showNotice('Enter an SSH target first.', 'error');
+      return;
+    }
+    const port = hostPort.value.trim() === '' ? 22 : Number(hostPort.value);
+    const token = beginProbe();
+    hostCheck.disabled = true;
     try {
-      const ssh = hostSsh.value.trim();
-      if (ssh === '') throw new Error('Enter an SSH target first.');
-      const port = hostPort.value.trim() === '' ? 22 : Number(hostPort.value);
-      await probeAndShow(ssh, port);
+      await probeAndShow(ssh, port, token);
     } catch (error) {
-      showNotice(error instanceof Error ? error.message : String(error), 'error');
+      if (token === probeToken) showNotice(error instanceof Error ? error.message : String(error), 'error');
+    } finally {
+      hostCheck.disabled = false;
     }
   })();
 });
@@ -838,13 +859,14 @@ hostsView.addEventListener('click', (event) => {
       showNotice('iroh hosts are trusted by their node id; the agent handshake verifies the node.', 'info');
       return;
     }
+    const token = beginProbe();
     button.disabled = true;
     void (async () => {
       try {
         const port = entry.port ?? 22;
-        await probeAndShow(entry.ssh!, port);
+        await probeAndShow(entry.ssh!, port, token);
       } catch (error) {
-        showNotice(error instanceof Error ? error.message : String(error), 'error');
+        if (token === probeToken) showNotice(error instanceof Error ? error.message : String(error), 'error');
       } finally {
         button.disabled = false;
       }

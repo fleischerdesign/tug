@@ -45,15 +45,22 @@ import { readRoutingStatus } from '../../../src/plugin/routing-status.js';
 import { marksFromRecords } from '../../../src/jobs/marks.js';
 import { jobViewsForSessions, readJobRecords } from '../../../src/jobs/records.js';
 import {
-  changedHostKey,
+  formatKnownHostsLine,
   hostKeyFingerprint,
+  hostKeyTrustAction,
   hostKeyTrustState,
   isHostKeyFingerprint,
-  pinnedHostKeysForHost,
   matchHostKeyFingerprint,
   preferredHostKey,
-  revokedHostKeyForHost,
 } from '../../../src/host-key.js';
+import {
+  expandSshPath,
+  hostSpecFor,
+  parseSshConfig,
+  parseSshTarget,
+  type SshConfig,
+  type SshTarget,
+} from '../../../src/ssh-config.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
@@ -300,14 +307,15 @@ function runCommand(file: string, args: readonly string[], timeout = 8000): Prom
   });
 }
 
-function sshTargetOf(value: unknown): string {
+function sshTargetOf(value: unknown): SshTarget {
   if (typeof value !== 'string' || value.length === 0 || value.length > 255) {
     throw new AgentError('INVALID_REQUEST', 'an SSH target is required');
   }
-  if (value.startsWith('-') || !/^[A-Za-z0-9_.@:%[\]-]+$/.test(value)) {
+  const target = parseSshTarget(value);
+  if (target === null) {
     throw new AgentError('INVALID_REQUEST', `invalid SSH target ${JSON.stringify(value)}`);
   }
-  return value;
+  return target;
 }
 
 function portOf(value: unknown): number {
@@ -326,33 +334,73 @@ interface HostKey {
   readonly line: string;
 }
 
-function keyscanHost(ssh: string): string {
-  const at = ssh.lastIndexOf('@');
-  return at === -1 ? ssh : ssh.slice(at + 1);
-}
-
-async function scanHostKeys(ssh: string, port: number): Promise<HostKey[]> {
-  const result = await runCommand('ssh-keyscan', ['-T', '5', '-p', String(port), keyscanHost(ssh)]);
+async function scanHostKeys(host: string, port: number): Promise<HostKey[]> {
+  const result = await runCommand('ssh-keyscan', ['-T', '5', '-p', String(port), host]);
   if (!result.ok || result.stdout.trim() === '') return [];
   const keys: HostKey[] = [];
   for (const raw of result.stdout.split(/\r?\n/)) {
     const line = raw.trim();
     if (line === '' || line.startsWith('#')) continue;
-    const [host, type, key] = line.split(/\s+/);
-    if (!host || !type || !key || !/^[A-Za-z0-9+/=]+$/.test(key)) continue;
+    const [keyHost, type, key] = line.split(/\s+/);
+    if (!keyHost || !type || !key || !/^[A-Za-z0-9+/=]+$/.test(key)) continue;
     if (!/^ssh-|^ecdsa-/.test(type)) continue;
-    keys.push({ host, type, key, line });
+    keys.push({ host: keyHost, type, key, line });
   }
   return keys;
 }
 
-/** The user's known_hosts document; host/port matching is done by the pure host-key helper. */
-function knownHostsText(): string {
-  try {
-    return fs.readFileSync(path.join(os.homedir(), '.ssh', 'known_hosts'), 'utf8');
-  } catch {
-    return '';
+interface SshHostConfig extends SshConfig {
+  readonly lookupHost: string;
+}
+
+/** A config-derived name is only usable when it cannot become an ssh-keyscan option. */
+function usableLookupHost(value: string | null): string | null {
+  return value !== null && value !== '' && !value.startsWith('-') && !/\s/.test(value) ? value : null;
+}
+
+/** The target's effective ssh configuration, or the current defaults when `ssh -G` fails. */
+async function sshHostConfig(target: SshTarget, port: number): Promise<SshHostConfig> {
+  const home = os.homedir();
+  const fallback: SshHostConfig = {
+    hostname: null,
+    hostkeyalias: null,
+    userKnownHostsFiles: [
+      path.join(home, '.ssh', 'known_hosts'),
+      path.join(home, '.ssh', 'known_hosts2'),
+    ],
+    globalKnownHostsFiles: ['/etc/ssh/ssh_known_hosts', '/etc/ssh/ssh_known_hosts2'],
+    lookupHost: target.host,
+  };
+  const result = await runCommand(
+    'ssh',
+    ['-G', '-o', 'BatchMode=yes', '-p', String(port), target.target],
+    5000,
+  );
+  if (!result.ok) return fallback;
+  const parsed = parseSshConfig(result.stdout);
+  const lookupHost = usableLookupHost(parsed.hostkeyalias)
+    ?? usableLookupHost(parsed.hostname)
+    ?? target.host;
+  return {
+    ...parsed,
+    userKnownHostsFiles: parsed.userKnownHostsFiles.map((file) => expandSshPath(file, home)),
+    globalKnownHostsFiles: parsed.globalKnownHostsFiles.map((file) => expandSshPath(file, home)),
+    lookupHost,
+  };
+}
+
+/** Every known_hosts file ssh reported, concatenated; a missing file is simply empty. */
+function readKnownHostsFiles(files: readonly string[]): string {
+  const parts: string[] = [];
+  for (const file of files) {
+    try {
+      parts.push(fs.readFileSync(file, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
   }
+  return parts.join('\n');
 }
 
 async function fingerprintOf(key: HostKey): Promise<string> {
@@ -383,22 +431,27 @@ function sshCommandArgs(ssh: string, port: number, command: string): string[] {
   ];
 }
 
-async function probeHost(ssh: string, port: number): Promise<Record<string, unknown>> {
-  const keys = await scanHostKeys(ssh, port);
+async function probeHost(target: SshTarget, port: number): Promise<Record<string, unknown>> {
+  const config = await sshHostConfig(target, port);
+  const keys = await scanHostKeys(config.lookupHost, port);
   const key = preferredHostKey(keys);
   const fingerprint = key === null ? null : await fingerprintOf(key);
-  const knownHosts = knownHostsText();
-  const host = keyscanHost(ssh);
-  const state = key === null ? null : hostKeyTrustState(knownHosts, host, port, key.type, key.key);
+  const knownHosts = readKnownHostsFiles([
+    ...config.userKnownHostsFiles,
+    ...config.globalKnownHostsFiles,
+  ]);
+  const state = key === null
+    ? null
+    : hostKeyTrustState(knownHosts, config.lookupHost, port, key.type, key.key);
   const known = state?.known ?? false;
   const changed = state?.changed ?? null;
   const revoked = state?.revoked ?? null;
-  const check = await runCommand('ssh', sshCommandArgs(ssh, port, 'tug-agent --version'), 10000);
+  const check = await runCommand('ssh', sshCommandArgs(target.target, port, 'tug-agent --version'), 10000);
   let agentVersion: string | null = null;
   let doctor: unknown = null;
   if (check.ok) {
     agentVersion = /tug-agent\s+([^\s]+)/.exec(check.stdout)?.[1] ?? check.stdout.trim() ?? null;
-    const doctorResult = await runCommand('ssh', sshCommandArgs(ssh, port, 'tug-agent doctor --json'), 15000);
+    const doctorResult = await runCommand('ssh', sshCommandArgs(target.target, port, 'tug-agent doctor --json'), 15000);
     if (doctorResult.ok) {
       try {
         doctor = JSON.parse(doctorResult.stdout);
@@ -410,6 +463,7 @@ async function probeHost(ssh: string, port: number): Promise<Record<string, unkn
   // A scanned key plus strict-host-key failure is "not trusted yet", not "unreachable".
   const hostKeyUntrusted = !check.ok && key !== null && /host key verification failed/i.test(check.stderr);
   return {
+    hostSpec: hostSpecFor(config.lookupHost, port),
     ...(key === null
       ? { hostKey: null }
       : { hostKey: { type: key.type, fingerprint, line: key.line, known } }),
@@ -425,49 +479,70 @@ async function probeHost(ssh: string, port: number): Promise<Record<string, unkn
   };
 }
 
-async function trustHost(ssh: string, port: number, expectedFingerprint: unknown): Promise<Record<string, unknown>> {
+async function trustHost(target: SshTarget, port: number, expectedFingerprint: unknown): Promise<Record<string, unknown>> {
   if (!isHostKeyFingerprint(expectedFingerprint)) {
     throw new AgentError('INVALID_REQUEST', 'the SHA-256 fingerprint shown for the host key is required before trusting it');
   }
-  const keys = await scanHostKeys(ssh, port);
+  const config = await sshHostConfig(target, port);
+  const keys = await scanHostKeys(config.lookupHost, port);
   if (keys.length === 0) return { trusted: false, error: 'no SSH host key was returned' };
   const scanned = [];
   for (const key of keys) scanned.push({ key, fingerprint: await fingerprintOf(key) });
   const match = matchHostKeyFingerprint(scanned, expectedFingerprint);
   if (!match.ok) throw new AgentError('HOST_KEY_MISMATCH', match.error);
   const key = match.key;
-  const host = keyscanHost(ssh);
-  const spec = port === 22 ? host : `[${host}]:${port}`;
-  const directory = path.join(os.homedir(), '.ssh');
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const file = path.join(directory, 'known_hosts');
-  const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const revoked = revokedHostKeyForHost(existing, host, port, key.type, key.key);
-  if (revoked !== null) {
+  const spec = hostSpecFor(config.lookupHost, port);
+  const line = formatKnownHostsLine(spec, key.type, key.key);
+  if (line === null) {
+    throw new AgentError('INVALID_REQUEST', 'the scanned host key is malformed and cannot be written');
+  }
+  const knownHosts = readKnownHostsFiles([
+    ...config.userKnownHostsFiles,
+    ...config.globalKnownHostsFiles,
+  ]);
+  const decision = hostKeyTrustAction(knownHosts, config.lookupHost, port, key.type, key.key);
+  if (decision.action === 'revoked') {
     throw new AgentError(
       'HOST_KEY_REVOKED',
-      `the host key is marked @revoked in known_hosts (${revoked.host}); it cannot be trusted until that revocation is removed`,
+      `the host key is marked @revoked in known_hosts (${decision.key.host}); it cannot be trusted until that revocation is removed`,
     );
   }
-  const pinned = pinnedHostKeysForHost(existing, host, port);
-  const known = pinned.some((entry) => entry.type === key.type && entry.key === key.key);
-  if (!known) {
-    const changed = changedHostKey(pinned, key.type, key.key);
-    if (changed !== null) {
+  if (decision.action === 'known') {
+    return { trusted: true, alreadyKnown: true, fingerprint: match.fingerprint, hostSpec: spec, line };
+  }
+  if (decision.action === 'changed') {
+    throw new AgentError(
+      'HOST_KEY_CHANGED',
+      `the host key for ${spec} changed: the pinned ${decision.key.type} fingerprint is ${decision.key.fingerprint}, but the host now offers a different ${key.type} key (${match.fingerprint}); run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again`,
+    );
+  }
+  const file = config.userKnownHostsFiles[0];
+  if (!file) {
+    throw new AgentError(
+      'INVALID_REQUEST',
+      `ssh reports no userknownhostsfile for ${spec}; Tug cannot pin a host key`,
+    );
+  }
+  const parent = path.dirname(file);
+  if (!fs.existsSync(parent)) {
+    if (file === path.join(os.homedir(), '.ssh', 'known_hosts')) {
+      fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
+    } else {
       throw new AgentError(
-        'HOST_KEY_CHANGED',
-        `the host key for ${spec} changed: the pinned ${changed.type} fingerprint is ${changed.fingerprint}, but the host now offers ${key.type} ${match.fingerprint}; run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again`,
+        'INVALID_REQUEST',
+        `the known_hosts directory ${parent} does not exist; create it first`,
       );
     }
-    const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
-    fs.appendFileSync(file, `${separator}${key.line}\n`, { mode: 0o600 });
-    try {
-      fs.chmodSync(file, 0o600);
-    } catch {
-      // Windows does not implement POSIX modes.
-    }
   }
-  return { trusted: true, alreadyKnown: known, fingerprint: match.fingerprint, line: key.line };
+  const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+  fs.appendFileSync(file, `${separator}${line}\n`, { mode: 0o600 });
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // Windows does not implement POSIX modes.
+  }
+  return { trusted: true, alreadyKnown: false, fingerprint: match.fingerprint, hostSpec: spec, line };
 }
 
 type ServiceHostClient = ReturnType<typeof createServiceHost>;
@@ -607,11 +682,11 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname === '/host-probe' || url.pathname === '/trust-host') {
       try {
-        const ssh = sshTargetOf(body.ssh);
+        const target = sshTargetOf(body.ssh);
         const portNumber = portOf(body.port);
         const result = url.pathname === '/host-probe'
-          ? await probeHost(ssh, portNumber)
-          : await trustHost(ssh, portNumber, body.fingerprint);
+          ? await probeHost(target, portNumber)
+          : await trustHost(target, portNumber, body.fingerprint);
         return reply(response, 200, { ok: true, result });
       } catch (error) {
         return reply(response, 400, { ok: false, error: errorFields(error) });

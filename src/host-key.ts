@@ -31,15 +31,10 @@ export function isHostKeyFingerprint(value: unknown): value is string {
   return typeof value === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(value);
 }
 
-/** The host specs OpenSSH may store for this connection; port 22 also accepts its bracketed form. */
+/** The host spec OpenSSH stores for this connection; a default port stays bare. */
 function hostCandidates(host: string, port: number): string[] {
-  const specs = port === 22 ? [host, `[${host}]:22`] : [`[${host}]:${port}`];
-  const candidates = new Set<string>();
-  for (const spec of specs) {
-    candidates.add(spec);
-    candidates.add(spec.toLowerCase());
-  }
-  return [...candidates];
+  const spec = port === 22 ? host : `[${host}]:${port}`;
+  return [...new Set([spec, spec.toLowerCase()])];
 }
 
 /**
@@ -83,10 +78,10 @@ function decodeBase64(value: string): Buffer | null {
 
 /** A plain host field is a comma-separated pattern list; a negated match always wins. */
 function plainHostMatches(field: string, candidates: readonly string[]): boolean {
-  const patterns = field.split(',').map((pattern) => pattern.trim());
-  if (patterns.some((pattern) => pattern === '' || pattern === '!')) return false;
   let matched = false;
-  for (const pattern of patterns) {
+  for (const raw of field.split(',')) {
+    const pattern = raw.trim();
+    if (pattern === '' || pattern === '!') continue; // an empty entry and a lone ! are ignored
     const negated = pattern.startsWith('!');
     const body = negated ? pattern.slice(1) : pattern;
     if (body === '' || !candidates.some((candidate) => globMatches(body, candidate))) continue;
@@ -163,13 +158,12 @@ export function knownHostKeyForHost(knownHosts: string, host: string, port: numb
   return pinnedHostKeysForHost(knownHosts, host, port).some((entry) => entry.key === key);
 }
 
-/** The first pinned key of the same type with a different blob: a changed host key. */
+/** The first pinned key whose blob differs, regardless of type: a changed host key. */
 export function changedHostKey(
   pinned: readonly PinnedHostKey[],
-  type: string,
   key: string,
 ): PinnedHostKey | null {
-  return pinned.find((entry) => entry.type === type && entry.key !== key) ?? null;
+  return pinned.find((entry) => entry.key !== key) ?? null;
 }
 
 export interface RevokedHostKey {
@@ -213,6 +207,12 @@ export interface HostKeyTrustState {
   readonly revoked: RevokedHostKey | null;
 }
 
+export type HostKeyTrustAction =
+  | { readonly action: 'revoked'; readonly key: RevokedHostKey }
+  | { readonly action: 'known' }
+  | { readonly action: 'changed'; readonly key: PinnedHostKey }
+  | { readonly action: 'append' };
+
 /**
  * The probe's one decision. A changed key is only reported when the scanned key is neither
  * already pinned nor revoked, so a rekeyed-then-retrusted host does not warn forever.
@@ -225,13 +225,38 @@ export function hostKeyTrustState(
   key: string,
 ): HostKeyTrustState {
   const pinned = pinnedHostKeysForHost(knownHosts, host, port);
-  const known = pinned.some((entry) => entry.type === type && entry.key === key);
+  const known = pinned.some((entry) => entry.key === key);
   const revoked = revokedHostKeyForHost(knownHosts, host, port, type, key);
   return {
     known,
     revoked,
-    changed: known || revoked !== null ? null : changedHostKey(pinned, type, key),
+    changed: known || revoked !== null ? null : changedHostKey(pinned, key),
   };
+}
+
+/** The trust route's branch order: revoked wins, then an exact pin, then a changed key. */
+export function hostKeyTrustAction(
+  knownHosts: string,
+  host: string,
+  port: number,
+  type: string,
+  key: string,
+): HostKeyTrustAction {
+  const state = hostKeyTrustState(knownHosts, host, port, type, key);
+  if (state.revoked !== null) return { action: 'revoked', key: state.revoked };
+  if (state.known) return { action: 'known' };
+  if (state.changed !== null) return { action: 'changed', key: state.changed };
+  return { action: 'append' };
+}
+
+/**
+ * A line safe to append to known_hosts: the validated lookup host spec, a key type ssh can use
+ * as a host key, and the scanned base64 blob. The scanned line's own host field is never used.
+ */
+export function formatKnownHostsLine(hostSpec: string, type: string, key: string): string | null {
+  if (hostSpec === '' || hostSpec.startsWith('-') || /\s/.test(hostSpec)) return null;
+  if (!/^ssh-|^ecdsa-/.test(type) || !KEY_BLOB.test(key)) return null;
+  return `${hostSpec} ${type} ${key}`;
 }
 
 export interface FingerprintedKey<T> {

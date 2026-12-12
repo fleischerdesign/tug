@@ -26,15 +26,10 @@ export function hostKeyFingerprint(base64Key) {
 export function isHostKeyFingerprint(value) {
     return typeof value === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(value);
 }
-/** The host specs OpenSSH may store for this connection; port 22 also accepts its bracketed form. */
+/** The host spec OpenSSH stores for this connection; a default port stays bare. */
 function hostCandidates(host, port) {
-    const specs = port === 22 ? [host, `[${host}]:22`] : [`[${host}]:${port}`];
-    const candidates = new Set();
-    for (const spec of specs) {
-        candidates.add(spec);
-        candidates.add(spec.toLowerCase());
-    }
-    return [...candidates];
+    const spec = port === 22 ? host : `[${host}]:${port}`;
+    return [...new Set([spec, spec.toLowerCase()])];
 }
 /**
  * An OpenSSH host pattern: `*` any run, `?` one character, all other characters literal.
@@ -80,11 +75,11 @@ function decodeBase64(value) {
 }
 /** A plain host field is a comma-separated pattern list; a negated match always wins. */
 function plainHostMatches(field, candidates) {
-    const patterns = field.split(',').map((pattern) => pattern.trim());
-    if (patterns.some((pattern) => pattern === '' || pattern === '!'))
-        return false;
     let matched = false;
-    for (const pattern of patterns) {
+    for (const raw of field.split(',')) {
+        const pattern = raw.trim();
+        if (pattern === '' || pattern === '!')
+            continue; // an empty entry and a lone ! are ignored
         const negated = pattern.startsWith('!');
         const body = negated ? pattern.slice(1) : pattern;
         if (body === '' || !candidates.some((candidate) => globMatches(body, candidate)))
@@ -151,9 +146,9 @@ export function pinnedHostKeysForHost(knownHosts, host, port) {
 export function knownHostKeyForHost(knownHosts, host, port, key) {
     return pinnedHostKeysForHost(knownHosts, host, port).some((entry) => entry.key === key);
 }
-/** The first pinned key of the same type with a different blob: a changed host key. */
-export function changedHostKey(pinned, type, key) {
-    return pinned.find((entry) => entry.type === type && entry.key !== key) ?? null;
+/** The first pinned key whose blob differs, regardless of type: a changed host key. */
+export function changedHostKey(pinned, key) {
+    return pinned.find((entry) => entry.key !== key) ?? null;
 }
 /**
  * A scanned key is revoked when a matching `@revoked` line names its type and blob. The host
@@ -188,13 +183,35 @@ export function revokedHostKeyForHost(knownHosts, host, port, type, key) {
  */
 export function hostKeyTrustState(knownHosts, host, port, type, key) {
     const pinned = pinnedHostKeysForHost(knownHosts, host, port);
-    const known = pinned.some((entry) => entry.type === type && entry.key === key);
+    const known = pinned.some((entry) => entry.key === key);
     const revoked = revokedHostKeyForHost(knownHosts, host, port, type, key);
     return {
         known,
         revoked,
-        changed: known || revoked !== null ? null : changedHostKey(pinned, type, key),
+        changed: known || revoked !== null ? null : changedHostKey(pinned, key),
     };
+}
+/** The trust route's branch order: revoked wins, then an exact pin, then a changed key. */
+export function hostKeyTrustAction(knownHosts, host, port, type, key) {
+    const state = hostKeyTrustState(knownHosts, host, port, type, key);
+    if (state.revoked !== null)
+        return { action: 'revoked', key: state.revoked };
+    if (state.known)
+        return { action: 'known' };
+    if (state.changed !== null)
+        return { action: 'changed', key: state.changed };
+    return { action: 'append' };
+}
+/**
+ * A line safe to append to known_hosts: the validated lookup host spec, a key type ssh can use
+ * as a host key, and the scanned base64 blob. The scanned line's own host field is never used.
+ */
+export function formatKnownHostsLine(hostSpec, type, key) {
+    if (hostSpec === '' || hostSpec.startsWith('-') || /\s/.test(hostSpec))
+        return null;
+    if (!/^ssh-|^ecdsa-/.test(type) || !KEY_BLOB.test(key))
+        return null;
+    return `${hostSpec} ${type} ${key}`;
 }
 /**
  * The service-side trust gate. The fresh scan must still offer the fingerprint the user saw;

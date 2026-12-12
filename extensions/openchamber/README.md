@@ -37,19 +37,24 @@ $XDG_CONFIG_HOME/tug/
 
 Use the panel's host form (SSH or iroh, tags, `allow`, pool limits) and project form; it writes the
 same files as `tug init` and never the repository. The host form scans the SSH host key, shows its
-SHA-256 fingerprint and whether that key is already pinned for this host and port in
-`known_hosts`, and offers *Trust this host* only for a key that is not pinned yet. Trust sends the exact fingerprint that was displayed; the
-service rescans and refuses with a clear error if the host no longer offers it, so it cannot pin a
-key the user did not see. A changed host key is refused: when a different key of the same type is
-already pinned for this host and port, the panel names the old fingerprint and offers no *Trust*,
-and the service rejects the write. Proceed by removing the old entry with
-`ssh-keygen -R '<host>'` (or `'[<host>]:<port>'` for a non-default port) on the machine that runs
-the service, then Check again. Keys marked `@revoked` in `known_hosts` are refused too; a rekey
-therefore needs the old entry removed before the new key can be pinned. *Trust this host* appends
-that key to `~/.ssh/known_hosts` only after the in-page confirmation. Removing a host and renaming
-an alias also use an in-page two-step confirmation: the first click arms the action and names the
-host (or `old → new` alias), a second click after a short delay and within five seconds performs
-it, and any other click cancels. The frame is sandboxed without
+SHA-256 fingerprint and whether that key is already pinned for this host and port in any
+`known_hosts` file ssh reports, and offers *Trust this host* only for a key that is not pinned or
+revoked. Trust pins on a single click once the fingerprint is shown; the service rescans and
+refuses with a clear error if the host no longer offers that fingerprint, so it cannot pin a key
+the user did not see. The service reads every `userknownhostsfile` and `globalknownhostsfile` path
+that `ssh -G` reports (including `~/.ssh/known_hosts2` and `/etc/ssh/ssh_known_hosts`), and writes
+only to the first user file. The scan and the `ssh-keygen -R` hint use the `HostName`/`HostKeyAlias`
+that `ssh -G` resolves, so a config alias pins under the name ssh looks up.
+
+A changed host key is refused: when any key is already pinned for this host and port and the
+scanned blob is not one of them, including a different key type, the panel names the pinned type
+and fingerprint and offers no *Trust*, and the service rejects the write. Pinning a new key type is
+therefore refused while any key is pinned; a rekey or type change needs the old entry removed
+first. Proceed with `ssh-keygen -R '<host>'` (or `'[<host>]:<port>'` for a non-default port) on the
+machine that runs the service, then Check again. Keys marked `@revoked` are refused as well.
+Removing a host and renaming an alias use an in-page two-step confirmation: the first click arms
+the action and names the host (or `old → new` alias), a second click after a short delay and within
+five seconds performs it, and any other click cancels. The frame is sandboxed without
 `allow-modals`, so it uses no native dialog such as `confirm()`. Raw JSON remains under
 *Advanced*. `tug_init` can create the project file from the existing registry without a new target.
 The panel refuses a stale save and a host removal that another project still selects. The agent
@@ -122,10 +127,14 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
   it is granted the extension is inactive and the plugin stays out of the managed OpenCode config.
 - The host-key flow never accepts a key silently: the panel shows the scanned SHA-256 fingerprint,
   offers no *Trust* button for a key already pinned for this host and port, and only the *Trust this
-  host* click appends it to `known_hosts`. The service rescans before writing and refuses when the
-  fingerprint differs from the one the user saw. It also refuses a different key of the same type
-  for the same host (a changed key) and any key listed as `@revoked`; removing the old entry is
-  required before a rekey can be pinned.
+  host* click appends it to the first user `known_hosts` file. The service rescans before writing
+  and refuses when the fingerprint differs from the one the user saw. It reads every
+  `known_hosts` file ssh reports, so a pin in a system file counts. It also refuses any different
+  pinned key for this host, including a different key type, and any key listed as `@revoked`;
+  removing the old entry is required before a rekey or type change can be pinned.
+- Known follow-ups: `@cert-authority` host certificates are not surfaced, `known_hosts` writes are
+  append-only rather than symlink-aware/atomic rewrites, and hashed-vs-plain line normalisation is
+  not attempted.
 - A panel or Work Status service does not inherit `SSH_AUTH_SOCK`. An SSH probe can therefore fail
   while an agent job, whose request carries the socket, succeeds. The panel reports the probe
   separately and does not block the host on it.

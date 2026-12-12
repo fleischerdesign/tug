@@ -3,7 +3,9 @@ import { execFile } from 'node:child_process';
 import { describe, test } from 'node:test';
 import {
   changedHostKey,
+  formatKnownHostsLine,
   hostKeyFingerprint,
+  hostKeyTrustAction,
   hostKeyTrustState,
   isHostKeyFingerprint,
   knownHostKeyForHost,
@@ -82,7 +84,7 @@ describe('known_hosts matching', () => {
     assert.equal(knownHostKeyForHost(known, 'other.example.com', 2222, KEY_A), false);
     const defaultPorts = file(entry('workstation.example.com'), entry('[bracketed.example.com]:22'));
     assert.equal(knownHostKeyForHost(defaultPorts, 'workstation.example.com', 22, KEY_A), true);
-    assert.equal(knownHostKeyForHost(defaultPorts, 'bracketed.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(defaultPorts, 'bracketed.example.com', 22, KEY_A), false);
     assert.equal(knownHostKeyForHost(defaultPorts, 'workstation.example.com', 2222, KEY_A), false);
   });
 
@@ -97,6 +99,12 @@ describe('known_hosts matching', () => {
     const known = file(entry('*a'));
     assert.equal(knownHostKeyForHost(known, '*aa', 22, KEY_A), true);
     assert.equal(knownHostKeyForHost(known, '*ab', 22, KEY_A), false);
+  });
+
+  test('empty pattern entries and a lone negation are skipped, not fatal', () => {
+    assert.equal(knownHostKeyForHost(file(entry('h.example.com,,other.example.com')), 'h.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(file(entry('!,other.example.com')), 'other.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(file(entry('!')), 'h.example.com', 22, KEY_A), false);
   });
 
   test('hashed entries match the hashed host spec, not another host', () => {
@@ -162,27 +170,115 @@ describe('changed and revoked host keys', () => {
   const entry = (host, type, key) => `${host} ${type} ${key}`;
   const file = (...lines) => lines.join('\n');
 
-  test('a different key of the same type for this host is a change', () => {
+  test('a different key for this host is a change, regardless of type', () => {
     const pinned = pinnedHostKeysForHost(
-      file(entry('h.example.com', 'ssh-ed25519', KEY_B), entry('h.example.com', 'ssh-rsa', KEY_A)),
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B)),
       'h.example.com',
       22,
     );
-    assert.deepEqual(changedHostKey(pinned, 'ssh-ed25519', KEY_A), {
+    assert.deepEqual(changedHostKey(pinned, KEY_A), {
       type: 'ssh-ed25519',
       key: KEY_B,
       fingerprint: FINGERPRINT_B,
     });
-    assert.equal(changedHostKey(pinned, 'ssh-ed25519', KEY_B), null);
-    assert.equal(changedHostKey(pinned, 'ecdsa-sha2-nistp256', KEY_A), null);
+    assert.equal(changedHostKey(pinned, KEY_B), null);
+    const crossType = hostKeyTrustState(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B)),
+      'h.example.com',
+      22,
+      'ecdsa-sha2-nistp256',
+      KEY_A,
+    );
+    assert.equal(crossType.known, false);
+    assert.equal(crossType.changed?.type, 'ssh-ed25519');
+    assert.equal(crossType.changed?.fingerprint, FINGERPRINT_B);
+  });
+
+  test('the exact key wins over another type pinned for the same host', () => {
+    const state = hostKeyTrustState(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_A), entry('h.example.com', 'ssh-rsa', KEY_B)),
+      'h.example.com',
+      22,
+      'ssh-ed25519',
+      KEY_A,
+    );
+    assert.equal(state.known, true);
+    assert.equal(state.changed, null);
+  });
+
+  test('a host with no pinned key is appendable', () => {
+    const before = hostKeyTrustState('', 'h.example.com', 22, 'ssh-ed25519', KEY_A);
+    assert.deepEqual(
+      { known: before.known, changed: before.changed, revoked: before.revoked },
+      { known: false, changed: null, revoked: null },
+    );
+    const after = hostKeyTrustState(
+      entry('h.example.com', 'ssh-ed25519', KEY_A),
+      'h.example.com',
+      22,
+      'ssh-ed25519',
+      KEY_A,
+    );
+    assert.equal(after.known, true);
+  });
+
+  test('a pin in a system file participates in the decision', () => {
+    const systemOnly = entry('h.example.com', 'ssh-ed25519', KEY_B);
+    const changed = hostKeyTrustState(systemOnly, 'h.example.com', 22, 'ssh-ed25519', KEY_A);
+    assert.notEqual(changed.changed, null);
+    const known = hostKeyTrustState(systemOnly, 'h.example.com', 22, 'ssh-ed25519', KEY_B);
+    assert.equal(known.known, true);
+    assert.equal(known.changed, null);
+  });
+
+  test('the trust action refuses changes, keeps known keys and appends on an empty host', () => {
+    const changed = hostKeyTrustAction(
+      entry('h.example.com', 'ssh-ed25519', KEY_B),
+      'h.example.com',
+      22,
+      'ecdsa-sha2-nistp256',
+      KEY_A,
+    );
+    assert.equal(changed.action, 'changed');
+    assert.equal(changed.key.fingerprint, FINGERPRINT_B);
+    const known = hostKeyTrustAction(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_A), entry('h.example.com', 'ssh-rsa', KEY_B)),
+      'h.example.com',
+      22,
+      'ssh-ed25519',
+      KEY_A,
+    );
+    assert.equal(known.action, 'known');
+    const fresh = hostKeyTrustAction('', 'h.example.com', 22, 'ssh-ed25519', KEY_A);
+    assert.equal(fresh.action, 'append');
+    const revoked = hostKeyTrustAction(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B), `@revoked * ssh-ed25519 ${KEY_A}`),
+      'h.example.com',
+      22,
+      'ssh-ed25519',
+      KEY_A,
+    );
+    assert.equal(revoked.action, 'revoked');
   });
 
   test('a key pinned for another host is not a change for this host', () => {
     const pinned = pinnedHostKeysForHost(entry('other.example.com', 'ssh-ed25519', KEY_B), 'this.example.com', 22);
     assert.deepEqual(pinned, []);
-    assert.equal(changedHostKey(pinned, 'ssh-ed25519', KEY_A), null);
+    assert.equal(changedHostKey(pinned, KEY_A), null);
     const otherPort = pinnedHostKeysForHost(entry('[h.example.com]:2222', 'ssh-ed25519', KEY_B), 'h.example.com', 22);
     assert.deepEqual(otherPort, []);
+  });
+
+  test('an appended line uses only the validated host spec, type and blob', () => {
+    assert.equal(formatKnownHostsLine('h.example.com', 'ssh-ed25519', KEY_A), `h.example.com ssh-ed25519 ${KEY_A}`);
+    assert.equal(
+      formatKnownHostsLine('[h.example.com]:2222', 'ecdsa-sha2-nistp256', KEY_A),
+      `[h.example.com]:2222 ecdsa-sha2-nistp256 ${KEY_A}`,
+    );
+    assert.equal(formatKnownHostsLine('h.example.com', 'rsa-sha2-256', KEY_A), null);
+    assert.equal(formatKnownHostsLine('h.example.com', 'ssh-ed25519', 'not a key'), null);
+    assert.equal(formatKnownHostsLine('-h.example.com', 'ssh-ed25519', KEY_A), null);
+    assert.equal(formatKnownHostsLine('h example.com', 'ssh-ed25519', KEY_A), null);
   });
 
   test('a rekeyed host stops reporting a change once the scanned key is pinned', () => {
