@@ -31,19 +31,9 @@ export function isHostKeyFingerprint(value: unknown): value is string {
   return typeof value === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(value);
 }
 
-/**
- * The host specs a line may match. A default port stays bare. On a non-default port OpenSSH also
- * checks a bare host pin for ordinary key lines, but not for CA or revoked markers.
- */
-function hostCandidates(host: string, port: number, includeBare: boolean): string[] {
-  const spec = port === 22 ? host : `[${host}]:${port}`;
-  const specs = includeBare && port !== 22 ? [spec, host] : [spec];
-  const candidates = new Set<string>();
-  for (const candidate of specs) {
-    candidates.add(candidate);
-    candidates.add(candidate.toLowerCase());
-  }
-  return [...candidates];
+/** The canonical known_hosts spelling: `host` for 22, `[host]:port` otherwise. */
+function canonicalHostSpec(host: string, port: number): string {
+  return port === 22 ? host : `[${host}]:${port}`;
 }
 
 /**
@@ -113,9 +103,18 @@ function hashedHostMatches(field: string, candidates: readonly string[]): boolea
   });
 }
 
-function hostFieldMatches(field: string, host: string, port: number, includeBare: boolean): boolean {
-  const candidates = hostCandidates(host, port, includeBare);
+function matchesHostSpec(field: string, spec: string): boolean {
+  const candidates = [...new Set([spec, spec.toLowerCase()])];
   return field.startsWith('|') ? hashedHostMatches(field, candidates) : plainHostMatches(field, candidates);
+}
+
+/**
+ * CA and revoked markers re-check the bare host when the canonical `[host]:port` form has no
+ * entry, so both forms count. Over-matching only refuses more trust, which is safe.
+ */
+function markerHostMatches(field: string, host: string, port: number): boolean {
+  if (matchesHostSpec(field, canonicalHostSpec(host, port))) return true;
+  return port !== 22 && matchesHostSpec(field, host);
 }
 
 /** A line longer than this is treated as malformed, so no pattern can stall the host matcher. */
@@ -147,22 +146,48 @@ export interface PinnedHostKey {
   readonly type: string;
   readonly key: string;
   readonly fingerprint: string;
+  /** True when this key was found only through the bare-host fallback on a non-default port. */
+  readonly portless: boolean;
 }
 
-/** The keys `known_hosts` pins for this host and port; matching covers plain and hashed hosts. */
-export function pinnedHostKeysForHost(knownHosts: string, host: string, port: number): PinnedHostKey[] {
-  const pinned: PinnedHostKey[] = [];
+interface ClassifiedPins {
+  readonly canonical: PinnedHostKey[];
+  readonly bare: PinnedHostKey[];
+}
+
+/**
+ * Split ordinary key lines into canonical pins and the bare-host fallback. ssh consults the bare
+ * name only when `[host]:port` has no entry, so the fallback never merges with canonical pins.
+ */
+function classifyPinnedHostKeys(knownHosts: string, host: string, port: number): ClassifiedPins {
+  const canonical: PinnedHostKey[] = [];
+  const bare: PinnedHostKey[] = [];
+  const canonicalSpec = canonicalHostSpec(host, port);
   for (const raw of knownHosts.split(/\r?\n/)) {
     const entry = knownHostEntry(raw);
-    if (entry === null || !hostFieldMatches(entry.hostField, host, port, true)) continue;
-    pinned.push({
+    if (entry === null) continue;
+    const pin = {
       host: entry.hostField,
       type: entry.type,
       key: entry.key,
       fingerprint: hostKeyFingerprint(entry.key),
-    });
+    };
+    if (matchesHostSpec(entry.hostField, canonicalSpec)) {
+      canonical.push({ ...pin, portless: false });
+    } else if (port !== 22 && matchesHostSpec(entry.hostField, host)) {
+      bare.push({ ...pin, portless: true });
+    }
   }
-  return pinned;
+  return { canonical, bare };
+}
+
+/**
+ * The effective pins ssh sees: canonical pins for this port if any exist, otherwise the bare-host
+ * pins for a non-default port. A bare pin is never combined with a canonical pin.
+ */
+export function pinnedHostKeysForHost(knownHosts: string, host: string, port: number): PinnedHostKey[] {
+  const { canonical, bare } = classifyPinnedHostKeys(knownHosts, host, port);
+  return canonical.length > 0 ? canonical : bare;
 }
 
 /**
@@ -227,7 +252,7 @@ export function revokedHostKeyForHost(
   for (const raw of knownHosts.split(/\r?\n/)) {
     const entry = markerKey(raw, '@revoked');
     if (entry === null || entry.type !== type || entry.key !== key) continue;
-    if (hostFieldMatches(entry.host, host, port, false)) return entry;
+    if (markerHostMatches(entry.host, host, port)) return entry;
   }
   return null;
 }
@@ -244,7 +269,7 @@ export function certificateAuthorityForHost(
   for (const raw of knownHosts.split(/\r?\n/)) {
     const entry = markerKey(raw, '@cert-authority');
     if (entry === null) continue;
-    if (hostFieldMatches(entry.host, host, port, false)) return entry;
+    if (markerHostMatches(entry.host, host, port)) return entry;
   }
   return null;
 }

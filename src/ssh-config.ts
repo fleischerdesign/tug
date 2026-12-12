@@ -95,6 +95,8 @@ export interface SshNames {
   readonly lookupHost: string;
   /** The known_hosts spelling for ssh-keygen -R; a HostKeyAlias is stored without a port. */
   readonly hostSpec: string;
+  /** A configured name ssh still uses but Tug cannot safely match or write. */
+  readonly problem: string | null;
 }
 
 /**
@@ -106,17 +108,30 @@ export function sshNames(config: SshConfig, rawHost: string, port: number): SshN
   const scanHost = usableSshName(config.hostname) ?? rawHost;
   const alias = usableSshName(config.hostkeyalias);
   const lookupHost = alias ?? scanHost;
+  const problems: string[] = [];
+  if (config.hostname !== null && usableSshName(config.hostname) === null) {
+    problems.push(`HostName ${JSON.stringify(config.hostname)}`);
+  }
+  if (config.hostkeyalias !== null && alias === null) {
+    problems.push(`HostKeyAlias ${JSON.stringify(config.hostkeyalias)}`);
+  }
+  const problem = problems.length === 0
+    ? null
+    : problems.length === 1
+      ? `${problems[0]} is not a usable SSH host name`
+      : `${problems.join(' and ')} are not usable SSH host names`;
   return {
     scanHost,
     lookupHost,
     hostSpec: alias ?? hostSpecFor(scanHost, port),
+    problem,
   };
 }
 
-/** A literal known_hosts host field ssh-keygen -R can remove; null for patterns and hashed fields. */
+/** A literal known_hosts host field ssh-keygen -R can remove safely inside single quotes. */
 export function removalSpecForHostField(hostField: string): string | null {
-  if (hostField === '' || hostField.startsWith('|') || /\s/.test(hostField)) return null;
-  return /[*?!,]/.test(hostField) ? null : hostField;
+  if (hostField === '' || hostField.startsWith('|') || /[\s*?!,'"`]/.test(hostField)) return null;
+  return hostField;
 }
 
 /** `ssh -G` expands these already; expand a leading `~` and `%d` again for a defensive parser. */

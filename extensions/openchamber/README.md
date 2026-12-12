@@ -47,19 +47,23 @@ only to the first user file. The scan uses the `HostName` that `ssh -G` resolves
 connects to), while the known_hosts check, the pinned line and the `ssh-keygen -R` hint use
 `HostKeyAlias` when set, the name ssh looks the key up under. A `HostKeyAlias` is stored without a
 port, so the alias alone is used even on a non-default port. Without an alias the spec is the host
-for port 22 and `[host]:port` otherwise; on a non-default port OpenSSH also accepts a bare host
-pin for ordinary key lines, and Tug applies the same fallback.
+for port 22 and `[host]:port` otherwise. Canonical `[host]:port` pins win; on a non-default port
+OpenSSH consults a bare host pin only when that canonical lookup has no entry, and Tug resolves the
+same effective pin. CA and revoked markers also apply to the bare host on a non-default port.
 
-A changed host key is refused: when any key is already pinned for this host and port and no
-offered key is one of them, including a different key type, the panel names the pinned type,
-fingerprint and known_hosts host field and offers no *Trust*, and the service rejects the write.
-Pinning a new key type is therefore refused while any key is pinned; a rekey or type change needs
-the old entry removed first. When the pinned field is literal, remove it with
-`ssh-keygen -R '<that field>'` on the machine that runs the service, then Check again; wildcard,
-negated and hashed fields need a manual edit of the known_hosts file. Keys marked `@revoked` are
-refused as well. A host whose trust comes from `@cert-authority` or `KnownHostsCommand`, or whose
-ssh config sets `ProxyJump`/`ProxyCommand`, cannot be verified by Tug: Check names the reason and
-Trust is refused. After a write Tug re-reads all reported known_hosts files and only reports
+A changed host key is refused: when the effective pin for this host and port is not one of the
+offered keys, including a different key type, the panel names the pinned type, fingerprint and
+known_hosts host field and offers no *Trust*, and the service rejects the write. Pinning a new key
+type is therefore refused while any key is pinned; a rekey or type change needs the old entry
+removed first. When the pinned field is literal, remove it with `ssh-keygen -R '<that field>'` on
+the machine that runs the service, then Check again; wildcard, negated, quoted and hashed fields
+need a manual edit of the known_hosts file. A conflict that came from the bare-host fallback is
+reported separately: that pin applies to the default port, Tug will not add a second pin, and the
+entry must be edited or removed by hand only if it really is the same service. Keys marked
+`@revoked` are refused as well. A host whose trust comes from `@cert-authority` or
+`KnownHostsCommand`, whose ssh config sets `ProxyJump`/`ProxyCommand`, or whose `HostName`/
+`HostKeyAlias` is not a usable known_hosts name cannot be verified by Tug: Check names the reason
+and Trust is refused. After a write Tug re-reads all reported known_hosts files and only reports
 success when the key is actually pinned for the lookup host.
 Removing a host and renaming an alias use an in-page two-step confirmation: the first click arms
 the action and names the host (or `old → new` alias), a second click after a short delay and within
@@ -138,12 +142,16 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
   offers no *Trust* button for a key already pinned for this host and port, and only the *Trust this
   host* click appends it to the first user `known_hosts` file. The service rescans before writing
   and refuses when the fingerprint differs from the one the user saw. It reads every
-  `known_hosts` file ssh reports, so a pin in a system file counts. It also refuses any different
-  pinned key for this host, including a different key type, any key listed as `@revoked`, and any
-  host whose trust is CA-managed (`@cert-authority`) or command-managed (`KnownHostsCommand`).
-  `ProxyJump`/`ProxyCommand` configurations are refused because the scan would not reach the same
-  machine. After appending, it re-reads every reported file and fails unless the key is pinned for
-  the lookup host. Removing the old entry is required before a rekey or type change can be pinned.
+  `known_hosts` file ssh reports, so a pin in a system file counts. It resolves canonical
+  `[host]:port` pins before the bare-host fallback, refuses any different effective pin including
+  a different key type, any key listed as `@revoked` (also bare on non-default ports), and any host
+  whose trust is CA-managed (`@cert-authority`, also bare) or command-managed
+  (`KnownHostsCommand`). `ProxyJump`/`ProxyCommand` configurations and unusable
+  `HostName`/`HostKeyAlias` values are refused because Tug cannot tell which name or machine ssh
+  will use. A bare-pin conflict is not given an `ssh-keygen -R` hint because that entry belongs to
+  the default port. After appending, it re-reads every reported file and fails unless the key is
+  pinned for the lookup host. Removing the old entry is required before a rekey or type change can
+  be pinned.
 - Known follow-ups: `known_hosts` writes are append-only rather than symlink-aware/atomic rewrites,
   and hashed-vs-plain line normalisation is not attempted.
 - A panel or Work Status service does not inherit `SSH_AUTH_SOCK`. An SSH probe can therefore fail

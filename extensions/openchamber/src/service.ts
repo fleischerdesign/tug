@@ -357,6 +357,7 @@ interface SshHostConfig extends SshConfig {
   readonly lookupHost: string;
   readonly hostSpec: string;
   readonly matchPort: number;
+  readonly problem: string | null;
 }
 
 /** The target's effective ssh configuration, or the current defaults when `ssh -G` fails. */
@@ -449,6 +450,7 @@ async function probeHost(target: SshTarget, port: number): Promise<Record<string
   const blockReasons: string[] = [];
   if (authority !== null) blockReasons.push(`@cert-authority ${authority.host}`);
   if (config.knownHostsCommand !== null) blockReasons.push('KnownHostsCommand');
+  if (config.problem !== null) blockReasons.push(config.problem);
   if (!config.resolved) blockReasons.push('effective ssh configuration could not be resolved');
   if (config.proxyJump !== null) blockReasons.push('ProxyJump');
   if (config.proxyCommand !== null) blockReasons.push('ProxyCommand');
@@ -492,6 +494,7 @@ async function probeHost(target: SshTarget, port: number): Promise<Record<string
             type: assessment.changed.type,
             fingerprint: assessment.changed.fingerprint,
             host: assessment.changed.host,
+            portless: assessment.changed.portless,
           },
         }),
     ...(assessment.revoked === null ? {} : { hostKeyRevoked: true }),
@@ -513,6 +516,12 @@ async function trustHost(target: SshTarget, port: number, expectedFingerprint: u
     throw new AgentError(
       'INVALID_REQUEST',
       `could not resolve the effective ssh configuration for ${target.target}; refusing to trust a key ssh may not see`,
+    );
+  }
+  if (config.problem !== null) {
+    throw new AgentError(
+      'INVALID_REQUEST',
+      `${config.problem}; refusing to trust a key ssh may not see`,
     );
   }
   const files = [...config.userKnownHostsFiles, ...config.globalKnownHostsFiles];
@@ -572,6 +581,12 @@ async function trustHost(target: SshTarget, port: number, expectedFingerprint: u
     );
   }
   if (assessment.changed !== null) {
+    if (assessment.changed.portless) {
+      throw new AgentError(
+        'HOST_KEY_CHANGED',
+        `the host key for ${spec} conflicts with a bare known_hosts entry: the pinned ${assessment.changed.type} ${assessment.changed.fingerprint} (known_hosts ${assessment.changed.host}) applies to the default port, but this connection uses port ${port}. Tug will not add a second pin; edit or remove that entry by hand only if it really is the same service.`,
+      );
+    }
     const removal = removalSpecForHostField(assessment.changed.host);
     const instruction = removal !== null
       ? `run ssh-keygen -R '${removal}'`

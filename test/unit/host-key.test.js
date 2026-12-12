@@ -184,6 +184,7 @@ describe('changed and revoked host keys', () => {
       type: 'ssh-ed25519',
       key: KEY_B,
       fingerprint: FINGERPRINT_B,
+      portless: false,
     });
     assert.equal(changedHostKey(pinned, KEY_B), null);
     const crossType = hostKeyTrustState(
@@ -288,17 +289,43 @@ describe('changed and revoked host keys', () => {
     assert.equal(state.known, false);
     assert.equal(state.changed?.host, 'h.example.com');
     assert.equal(state.changed?.fingerprint, FINGERPRINT_B);
+    assert.equal(state.changed?.portless, true);
     assert.equal(
       knownHostKeyForHost(entry('[h.example.com]:2222', 'ssh-ed25519', KEY_A), 'h.example.com', 22, KEY_A),
       false,
     );
   });
 
-  test('the bare fallback does not apply to CA or revoked markers', () => {
+  test('canonical pins take precedence over the bare fallback', () => {
+    const canonicalB = entry('[h.example.com]:2222', 'ssh-ed25519', KEY_B);
+    const bareA = entry('h.example.com', 'ssh-ed25519', KEY_A);
+    const file = `${canonicalB}\n${bareA}`;
+    const pinned = pinnedHostKeysForHost(file, 'h.example.com', 2222);
+    assert.deepEqual(pinned.map((pin) => pin.key), [KEY_B]);
+    assert.equal(pinned[0]?.portless, false);
+    const scanA = hostKeyTrustState(file, 'h.example.com', 2222, 'ssh-ed25519', KEY_A);
+    assert.equal(scanA.known, false);
+    assert.equal(scanA.changed?.key, KEY_B);
+    assert.equal(scanA.changed?.portless, false);
+    const scanB = hostKeyTrustState(file, 'h.example.com', 2222, 'ssh-ed25519', KEY_B);
+    assert.equal(scanB.known, true);
+    const reversed = `${entry('[h.example.com]:2222', 'ssh-ed25519', KEY_A)}\n${entry('h.example.com', 'ssh-ed25519', KEY_B)}`;
+    assert.equal(hostKeyTrustState(reversed, 'h.example.com', 2222, 'ssh-ed25519', KEY_A).known, true);
+    const onlyBare = entry('h.example.com', 'ssh-ed25519', KEY_A);
+    assert.equal(hostKeyTrustState(onlyBare, 'h.example.com', 2222, 'ssh-ed25519', KEY_A).known, true);
+    const bareChanged = hostKeyTrustState(onlyBare, 'h.example.com', 2222, 'ssh-ed25519', KEY_B);
+    assert.equal(bareChanged.changed?.key, KEY_A);
+    assert.equal(bareChanged.changed?.portless, true);
+  });
+
+  test('CA and revoked markers also apply bare on a non-default port', () => {
     const ca = `@cert-authority h.example.com ssh-ed25519 ${KEY_A}`;
+    const wildcard = `@cert-authority *.example.com ssh-ed25519 ${KEY_A}`;
     const revoked = `@revoked h.example.com ssh-ed25519 ${KEY_A}`;
-    assert.equal(certificateAuthorityForHost(ca, 'h.example.com', 2222), null);
-    assert.equal(revokedHostKeyForHost(revoked, 'h.example.com', 2222, 'ssh-ed25519', KEY_A), null);
+    assert.notEqual(certificateAuthorityForHost(ca, 'h.example.com', 2222), null);
+    assert.notEqual(certificateAuthorityForHost(wildcard, 'a.example.com', 2222), null);
+    assert.notEqual(revokedHostKeyForHost(revoked, 'h.example.com', 2222, 'ssh-ed25519', KEY_A), null);
+    // Port 22 still matches the same bare marker entries.
     assert.notEqual(certificateAuthorityForHost(ca, 'h.example.com', 22), null);
     assert.notEqual(revokedHostKeyForHost(revoked, 'h.example.com', 22, 'ssh-ed25519', KEY_A), null);
   });
@@ -379,7 +406,7 @@ describe('certificate authority lines', () => {
       key: KEY_A,
     });
     assert.equal(certificateAuthorityForHost(ca, 'example.org', 22), null);
-    assert.equal(certificateAuthorityForHost(ca, 'a.example.com', 2222), null);
+    assert.notEqual(certificateAuthorityForHost(ca, 'a.example.com', 2222), null);
   });
 
   test('negation, comments and hashed CA fields use the normal host matcher', () => {

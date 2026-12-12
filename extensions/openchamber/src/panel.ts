@@ -66,7 +66,7 @@ interface ProbeResult {
   hostSpec?: string;
   hostKey?: { type?: string; fingerprint?: string; line?: string; known?: boolean } | null;
   hostKeyKnown?: { type?: string; fingerprint?: string; host?: string } | null;
-  hostKeyChanged?: { type?: string; fingerprint?: string; host?: string } | null;
+  hostKeyChanged?: { type?: string; fingerprint?: string; host?: string; portless?: boolean } | null;
   hostKeyRevoked?: boolean;
   trustBlocked?: string | null;
   reachable?: boolean;
@@ -680,13 +680,19 @@ function showProbe(value: ProbeResult, ssh: string, port: number, token: number)
   if (changed && !known && !revoked && hostKeyKnown === null) {
     blocked = true;
     const pinnedField = changed.host;
-    const removal = pinnedField === undefined ? null : removalSpecForHostField(pinnedField);
-    const instruction = removal !== null
-      ? `Run ssh-keygen -R '${removal}' on the machine that runs the service, then Check again.`
-      : 'Edit the pinned known_hosts entry by hand on the machine that runs the service, then Check again.';
-    appendProbeWarning(
-      `Host key changed: the pinned ${changed.type ?? 'key'} key ${changed.fingerprint ?? '(unknown)'}${pinnedField ? ` (known_hosts ${pinnedField})` : ''} is not the scanned ${value.hostKey?.type ?? 'key'} key (${value.hostKey?.fingerprint ?? '(unknown)'}). ${instruction}`,
-    );
+    if (changed.portless) {
+      appendProbeWarning(
+        `Host key conflict: the pinned ${changed.type ?? 'key'} key ${changed.fingerprint ?? '(unknown)'}${pinnedField ? ` (known_hosts ${pinnedField})` : ''} applies to the default port, but this connection uses port ${port}. Tug will not add a second pin; edit or remove that entry by hand only if it really is the same service.`,
+      );
+    } else {
+      const removal = pinnedField === undefined ? null : removalSpecForHostField(pinnedField);
+      const instruction = removal !== null
+        ? `Run ssh-keygen -R '${removal}' on the machine that runs the service, then Check again.`
+        : 'Edit the pinned known_hosts entry by hand on the machine that runs the service, then Check again.';
+      appendProbeWarning(
+        `Host key changed: the pinned ${changed.type ?? 'key'} key ${changed.fingerprint ?? '(unknown)'}${pinnedField ? ` (known_hosts ${pinnedField})` : ''} is not the scanned ${value.hostKey?.type ?? 'key'} key (${value.hostKey?.fingerprint ?? '(unknown)'}). ${instruction}`,
+      );
+    }
   }
   if (!blocked && value.hostKey?.line && !known) {
     const trust = document.createElement('button');

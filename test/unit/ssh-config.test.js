@@ -82,6 +82,7 @@ describe('ssh scan and lookup names', () => {
       scanHost: 'real.example.com',
       lookupHost: 'real.example.com',
       hostSpec: 'real.example.com',
+      problem: null,
     });
   });
 
@@ -91,11 +92,13 @@ describe('ssh scan and lookup names', () => {
       scanHost: 'real.example.com',
       lookupHost: 'bar',
       hostSpec: 'bar',
+      problem: null,
     });
     assert.deepEqual(sshNames(config, 'foo', 2222), {
       scanHost: 'real.example.com',
       lookupHost: 'bar',
       hostSpec: 'bar',
+      problem: null,
     });
   });
 
@@ -105,6 +108,7 @@ describe('ssh scan and lookup names', () => {
       scanHost: 'foo',
       lookupHost: 'bar',
       hostSpec: 'bar',
+      problem: null,
     });
   });
 
@@ -114,31 +118,32 @@ describe('ssh scan and lookup names', () => {
       scanHost: 'foo',
       lookupHost: 'foo',
       hostSpec: 'foo',
+      problem: null,
     });
     assert.deepEqual(sshNames(config, 'foo', 2222), {
       scanHost: 'foo',
       lookupHost: 'foo',
       hostSpec: '[foo]:2222',
+      problem: null,
     });
   });
 
-  test('an option-looking or malformed hostname or alias is not used', () => {
+  test('an option-looking or malformed hostname or alias is reported as a problem', () => {
     const dashes = parseSshConfig('hostname -oProxyCommand=none\nhostkeyalias bad alias\n');
-    assert.deepEqual(sshNames(dashes, 'foo', 2222), {
-      scanHost: 'foo',
-      lookupHost: 'foo',
-      hostSpec: '[foo]:2222',
-    });
-    const spaces = parseSshConfig('hostname real example.com\nhostkeyalias -oProxyCommand=none\n');
-    assert.deepEqual(sshNames(spaces, 'foo', 22), {
-      scanHost: 'foo',
-      lookupHost: 'foo',
-      hostSpec: 'foo',
-    });
+    const dashed = sshNames(dashes, 'foo', 2222);
+    assert.equal(dashed.scanHost, 'foo');
+    assert.equal(dashed.lookupHost, 'foo');
+    assert.equal(dashed.hostSpec, '[foo]:2222');
+    assert.match(dashed.problem ?? '', /HostName "-oProxyCommand=none"/);
+    assert.match(dashed.problem ?? '', /HostKeyAlias "bad alias"/);
     const refused = parseSshConfig('hostname real.example.com\nhostkeyalias bad!alias\n');
-    assert.equal(sshNames(refused, 'foo', 22).lookupHost, 'real.example.com');
+    const refusedNames = sshNames(refused, 'foo', 22);
+    assert.equal(refusedNames.lookupHost, 'real.example.com');
+    assert.match(refusedNames.problem ?? '', /HostKeyAlias "bad!alias"/);
     const wildcard = parseSshConfig('hostkeyalias bad*alias\n');
-    assert.equal(sshNames(wildcard, 'foo', 22).lookupHost, 'foo');
+    const wildcardNames = sshNames(wildcard, 'foo', 22);
+    assert.equal(wildcardNames.lookupHost, 'foo');
+    assert.match(wildcardNames.problem ?? '', /HostKeyAlias "bad\*alias"/);
   });
 });
 
@@ -154,6 +159,12 @@ describe('known_hosts removal hints', () => {
     assert.equal(removalSpecForHostField('h1.example.com,h2.example.com'), null);
     assert.equal(removalSpecForHostField('|1|salt|hash'), null);
     assert.equal(removalSpecForHostField(''), null);
+  });
+
+  test('quotes and a backtick cannot be shown safely in a shell hint', () => {
+    assert.equal(removalSpecForHostField("h'example.com"), null);
+    assert.equal(removalSpecForHostField('h"example.com'), null);
+    assert.equal(removalSpecForHostField('h`example.com'), null);
   });
 });
 
