@@ -56,13 +56,13 @@ function globMatches(pattern: string, value: string): boolean {
   let starTextIndex = 0;
   while (textIndex < text.length) {
     const character = needle[patternIndex];
-    if (patternIndex < needle.length && (character === '?' || character === text[textIndex])) {
-      patternIndex += 1;
-      textIndex += 1;
-    } else if (patternIndex < needle.length && character === '*') {
+    if (patternIndex < needle.length && character === '*') {
       starIndex = patternIndex;
       starTextIndex = textIndex;
       patternIndex += 1;
+    } else if (patternIndex < needle.length && (character === '?' || character === text[textIndex])) {
+      patternIndex += 1;
+      textIndex += 1;
     } else if (starIndex !== -1) {
       patternIndex = starIndex + 1;
       starTextIndex += 1;
@@ -205,6 +205,33 @@ export function revokedHostKeyForHost(
     }
   }
   return null;
+}
+
+export interface HostKeyTrustState {
+  readonly known: boolean;
+  readonly changed: PinnedHostKey | null;
+  readonly revoked: RevokedHostKey | null;
+}
+
+/**
+ * The probe's one decision. A changed key is only reported when the scanned key is neither
+ * already pinned nor revoked, so a rekeyed-then-retrusted host does not warn forever.
+ */
+export function hostKeyTrustState(
+  knownHosts: string,
+  host: string,
+  port: number,
+  type: string,
+  key: string,
+): HostKeyTrustState {
+  const pinned = pinnedHostKeysForHost(knownHosts, host, port);
+  const known = pinned.some((entry) => entry.type === type && entry.key === key);
+  const revoked = revokedHostKeyForHost(knownHosts, host, port, type, key);
+  return {
+    known,
+    revoked,
+    changed: known || revoked !== null ? null : changedHostKey(pinned, type, key),
+  };
 }
 
 export interface FingerprintedKey<T> {

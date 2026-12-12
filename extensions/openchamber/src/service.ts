@@ -47,6 +47,7 @@ import { jobViewsForSessions, readJobRecords } from '../../../src/jobs/records.j
 import {
   changedHostKey,
   hostKeyFingerprint,
+  hostKeyTrustState,
   isHostKeyFingerprint,
   pinnedHostKeysForHost,
   matchHostKeyFingerprint,
@@ -388,10 +389,10 @@ async function probeHost(ssh: string, port: number): Promise<Record<string, unkn
   const fingerprint = key === null ? null : await fingerprintOf(key);
   const knownHosts = knownHostsText();
   const host = keyscanHost(ssh);
-  const pinned = key === null ? [] : pinnedHostKeysForHost(knownHosts, host, port);
-  const known = key !== null && pinned.some((entry) => entry.type === key.type && entry.key === key.key);
-  const changed = key === null ? null : changedHostKey(pinned, key.type, key.key);
-  const revoked = key === null ? null : revokedHostKeyForHost(knownHosts, host, port, key.type, key.key);
+  const state = key === null ? null : hostKeyTrustState(knownHosts, host, port, key.type, key.key);
+  const known = state?.known ?? false;
+  const changed = state?.changed ?? null;
+  const revoked = state?.revoked ?? null;
   const check = await runCommand('ssh', sshCommandArgs(ssh, port, 'tug-agent --version'), 10000);
   let agentVersion: string | null = null;
   let doctor: unknown = null;

@@ -50,14 +50,14 @@ function globMatches(pattern, value) {
     let starTextIndex = 0;
     while (textIndex < text.length) {
         const character = needle[patternIndex];
-        if (patternIndex < needle.length && (character === '?' || character === text[textIndex])) {
-            patternIndex += 1;
-            textIndex += 1;
-        }
-        else if (patternIndex < needle.length && character === '*') {
+        if (patternIndex < needle.length && character === '*') {
             starIndex = patternIndex;
             starTextIndex = textIndex;
             patternIndex += 1;
+        }
+        else if (patternIndex < needle.length && (character === '?' || character === text[textIndex])) {
+            patternIndex += 1;
+            textIndex += 1;
         }
         else if (starIndex !== -1) {
             patternIndex = starIndex + 1;
@@ -181,6 +181,20 @@ export function revokedHostKeyForHost(knownHosts, host, port, type, key) {
         }
     }
     return null;
+}
+/**
+ * The probe's one decision. A changed key is only reported when the scanned key is neither
+ * already pinned nor revoked, so a rekeyed-then-retrusted host does not warn forever.
+ */
+export function hostKeyTrustState(knownHosts, host, port, type, key) {
+    const pinned = pinnedHostKeysForHost(knownHosts, host, port);
+    const known = pinned.some((entry) => entry.type === type && entry.key === key);
+    const revoked = revokedHostKeyForHost(knownHosts, host, port, type, key);
+    return {
+        known,
+        revoked,
+        changed: known || revoked !== null ? null : changedHostKey(pinned, type, key),
+    };
 }
 /**
  * The service-side trust gate. The fresh scan must still offer the fingerprint the user saw;

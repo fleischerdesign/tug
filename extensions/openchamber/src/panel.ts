@@ -615,12 +615,12 @@ function showProbe(value: ProbeResult, ssh: string, port: number): void {
   const revoked = value.hostKeyRevoked === true;
   const spec = hostSpecOf(ssh, port);
   if (value.hostKey?.fingerprint) {
-    const state = known
-      ? ' · already in known_hosts'
-      : changed
-        ? ' · changed'
-        : revoked
-          ? ' · revoked'
+    const state = revoked
+      ? ' · revoked'
+      : known
+        ? ' · already in known_hosts'
+        : changed
+          ? ' · changed'
           : ' · not trusted yet';
     lines.push(`Host key  ${value.hostKey.type ?? 'key'} ${value.hostKey.fingerprint}${state}`);
   } else {
@@ -638,7 +638,7 @@ function showProbe(value: ProbeResult, ssh: string, port: number): void {
   hostProbe.textContent = lines.join('\n');
   hostTrustRow.replaceChildren();
   let blocked = false;
-  if (changed) {
+  if (changed && !known && !revoked) {
     blocked = true;
     appendProbeWarning(
       `Host key changed: the pinned ${changed.type ?? 'key'} fingerprint is ${changed.fingerprint ?? '(unknown)'}, but the host now offers ${value.hostKey?.fingerprint ?? '(unknown)'}. Run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again.`,

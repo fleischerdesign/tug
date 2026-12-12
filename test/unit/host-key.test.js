@@ -4,6 +4,7 @@ import { describe, test } from 'node:test';
 import {
   changedHostKey,
   hostKeyFingerprint,
+  hostKeyTrustState,
   isHostKeyFingerprint,
   knownHostKeyForHost,
   matchHostKeyFingerprint,
@@ -92,6 +93,12 @@ describe('known_hosts matching', () => {
     assert.equal(knownHostKeyForHost(known, 'example.org', 22, KEY_A), false);
   });
 
+  test('a star wildcard also matches a literal star in the text', () => {
+    const known = file(entry('*a'));
+    assert.equal(knownHostKeyForHost(known, '*aa', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(known, '*ab', 22, KEY_A), false);
+  });
+
   test('hashed entries match the hashed host spec, not another host', () => {
     const hashed = file(`|1|dHVnLXRlc3Qtc2FsdA==|8n+NldB8vJ5PF6Ht7L38B4aPLNU= ssh-ed25519 ${KEY_A}`);
     assert.equal(knownHostKeyForHost(hashed, 'hashed.example.com', 22, KEY_A), true);
@@ -176,6 +183,40 @@ describe('changed and revoked host keys', () => {
     assert.equal(changedHostKey(pinned, 'ssh-ed25519', KEY_A), null);
     const otherPort = pinnedHostKeysForHost(entry('[h.example.com]:2222', 'ssh-ed25519', KEY_B), 'h.example.com', 22);
     assert.deepEqual(otherPort, []);
+  });
+
+  test('a rekeyed host stops reporting a change once the scanned key is pinned', () => {
+    const notYetPinned = hostKeyTrustState(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B)),
+      'h.example.com',
+      22,
+      'ssh-ed25519',
+      KEY_A,
+    );
+    assert.equal(notYetPinned.known, false);
+    assert.equal(notYetPinned.changed?.fingerprint, FINGERPRINT_B);
+    const retrusted = hostKeyTrustState(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B), entry('h.example.com', 'ssh-ed25519', KEY_A)),
+      'h.example.com',
+      22,
+      'ssh-ed25519',
+      KEY_A,
+    );
+    assert.equal(retrusted.known, true);
+    assert.equal(retrusted.changed, null);
+  });
+
+  test('a revoked scanned key suppresses the changed report', () => {
+    const state = hostKeyTrustState(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B), `@revoked * ssh-ed25519 ${KEY_A}`),
+      'h.example.com',
+      22,
+      'ssh-ed25519',
+      KEY_A,
+    );
+    assert.equal(state.known, false);
+    assert.notEqual(state.revoked, null);
+    assert.equal(state.changed, null);
   });
 
   test('a revoked scanned key is detected for a wildcard or matching host', () => {
