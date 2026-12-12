@@ -47,7 +47,7 @@ import { jobViewsForSessions, readJobRecords } from '../../../src/jobs/records.j
 import {
   hostKeyFingerprint,
   isHostKeyFingerprint,
-  knownHostKey,
+  knownHostKeyForHost,
   matchHostKeyFingerprint,
   preferredHostKey,
 } from '../../../src/host-key.js';
@@ -384,7 +384,7 @@ async function probeHost(ssh: string, port: number): Promise<Record<string, unkn
   const keys = await scanHostKeys(ssh, port);
   const key = preferredHostKey(keys);
   const fingerprint = key === null ? null : await fingerprintOf(key);
-  const known = key !== null && knownHostKey(knownHostsText(), key.key);
+  const known = key !== null && knownHostKeyForHost(knownHostsText(), keyscanHost(ssh), port, key.key);
   const check = await runCommand('ssh', sshCommandArgs(ssh, port, 'tug-agent --version'), 10000);
   let agentVersion: string | null = null;
   let doctor: unknown = null;
@@ -428,7 +428,7 @@ async function trustHost(ssh: string, port: number, expectedFingerprint: unknown
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, 'known_hosts');
   const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const known = knownHostKey(existing, key.key);
+  const known = knownHostKeyForHost(existing, keyscanHost(ssh), port, key.key);
   if (!known) {
     const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
     fs.appendFileSync(file, `${separator}${key.line}\n`, { mode: 0o600 });

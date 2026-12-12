@@ -3,7 +3,7 @@ import { describe, test } from 'node:test';
 import {
   hostKeyFingerprint,
   isHostKeyFingerprint,
-  knownHostKey,
+  knownHostKeyForHost,
   matchHostKeyFingerprint,
   preferredHostKey,
 } from '../../dist/host-key.js';
@@ -52,16 +52,74 @@ describe('host key selection', () => {
 });
 
 describe('known_hosts matching', () => {
-  test('matches the key field, including hashed host entries', () => {
-    const known = [
-      '# a comment mentioning no key',
-      `plain.example ssh-ed25519 ${KEY_A}`,
-      `|1|hashhashhash= ssh-ed25519 ${KEY_B}`,
-    ].join('\n');
-    assert.equal(knownHostKey(known, KEY_A), true);
-    assert.equal(knownHostKey(known, KEY_B), true);
-    assert.equal(knownHostKey('plain.example ssh-ed25519 other-key', KEY_A), false);
-    assert.equal(knownHostKey('', KEY_A), false);
+  const entry = (host, key = KEY_A) => `${host} ssh-ed25519 ${key}`;
+  const file = (...lines) => lines.join('\n');
+
+  test('the same key under another hostname is not known for this host', () => {
+    const known = file(entry('other.example.com'));
+    assert.equal(knownHostKeyForHost(known, 'other.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(known, 'this.example.com', 22, KEY_A), false);
+    assert.equal(knownHostKeyForHost(file(entry('this.example.com', KEY_B)), 'this.example.com', 22, KEY_A), false);
+    assert.equal(knownHostKeyForHost('', 'this.example.com', 22, KEY_A), false);
+  });
+
+  test('plain entries match their host case-insensitively', () => {
+    const known = file(entry('WORKSTATION.example.com'));
+    assert.equal(knownHostKeyForHost(known, 'workstation.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(known, 'WORKSTATION.EXAMPLE.COM', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(known, 'other.example.com', 22, KEY_A), false);
+  });
+
+  test('a bracketed non-default port matches only that port', () => {
+    const known = file(entry('[workstation.example.com]:2222'));
+    assert.equal(knownHostKeyForHost(known, 'workstation.example.com', 2222, KEY_A), true);
+    assert.equal(knownHostKeyForHost(known, 'workstation.example.com', 22, KEY_A), false);
+    assert.equal(knownHostKeyForHost(known, 'other.example.com', 2222, KEY_A), false);
+    const defaultPorts = file(entry('workstation.example.com'), entry('[bracketed.example.com]:22'));
+    assert.equal(knownHostKeyForHost(defaultPorts, 'workstation.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(defaultPorts, 'bracketed.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(defaultPorts, 'workstation.example.com', 2222, KEY_A), false);
+  });
+
+  test('wildcards match and negation excludes', () => {
+    const known = file(entry('!bad.example.com,*.example.com'));
+    assert.equal(knownHostKeyForHost(known, 'a.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(known, 'bad.example.com', 22, KEY_A), false);
+    assert.equal(knownHostKeyForHost(known, 'example.org', 22, KEY_A), false);
+  });
+
+  test('hashed entries match the hashed host spec, not another host', () => {
+    const hashed = file(`|1|dHVnLXRlc3Qtc2FsdA==|8n+NldB8vJ5PF6Ht7L38B4aPLNU= ssh-ed25519 ${KEY_A}`);
+    assert.equal(knownHostKeyForHost(hashed, 'hashed.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(hashed, 'HASHED.EXAMPLE.COM', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(hashed, 'other.example.com', 22, KEY_A), false);
+    assert.equal(knownHostKeyForHost(hashed, 'hashed.example.com', 22, KEY_B), false);
+    const hashedPort = file(`|1|dHVnLXRlc3Qtc2FsdA==|Ts3fdfMzC9jFGAI+I7lh5oMAQps= ssh-ed25519 ${KEY_A}`);
+    assert.equal(knownHostKeyForHost(hashedPort, 'hashed.example.com', 2222, KEY_A), true);
+    assert.equal(knownHostKeyForHost(hashedPort, 'hashed.example.com', 22, KEY_A), false);
+  });
+
+  test('comments, blank lines and malformed entries are ignored', () => {
+    const known = file(
+      '# a comment mentioning a host and a key',
+      '',
+      'garbage',
+      'onlyhost ssh-ed25519',
+      `@cert-authority marking.example.com ssh-ed25519 ${KEY_A}`,
+      `|1|not-base64|also-not ssh-ed25519 ${KEY_A}`,
+      `|1|dHVnLXRlc3Qtc2FsdA==|not-base64 ssh-ed25519 ${KEY_A}`,
+      `|2|dHVnLXRlc3Qtc2FsdA==|8n+NldB8vJ5PF6Ht7L38B4aPLNU= ssh-ed25519 ${KEY_A}`,
+    );
+    assert.equal(knownHostKeyForHost(known, 'marking.example.com', 22, KEY_A), false);
+    assert.equal(knownHostKeyForHost(known, 'hashed.example.com', 22, KEY_A), false);
+  });
+
+  test('the trust decision appends a key pinned only for another host', () => {
+    const pinnedElsewhere = file(entry('a.example.com'));
+    assert.equal(knownHostKeyForHost(pinnedElsewhere, 'b.example.com', 22, KEY_A), false);
+    const appended = `${pinnedElsewhere}\n${entry('b.example.com')}\n`;
+    assert.equal(knownHostKeyForHost(appended, 'b.example.com', 22, KEY_A), true);
+    assert.equal(knownHostKeyForHost(appended, 'c.example.com', 22, KEY_A), false);
   });
 });
 

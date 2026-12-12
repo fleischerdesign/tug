@@ -120,6 +120,8 @@ const projectResult = document.querySelector<HTMLPreElement>('#project-result')!
 
 let currentDirectory: string | null = null;
 let effectiveDirectory: string | null = null;
+let lastReadyDirectory: string | null | undefined;
+let loadedDefault = defaultDirectory.value;
 let loadVersion = 0;
 let revision: string | null = null;
 let documents: ConfigDocuments | null = null;
@@ -246,13 +248,15 @@ interface TugDefaults {
   directory?: string;
 }
 
-async function loadDefault(): Promise<void> {
+async function loadDefault(preserveDraft = false): Promise<void> {
   try {
     const response = await host.serviceRequest({ method: 'GET', path: '/default', body: '' });
     const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; result?: TugDefaults };
     if (response.status < 200 || response.status >= 300 || parsed.ok === false) return;
     const value = parsed.result?.directory ?? '';
-    defaultDirectory.value = value;
+    // A repeated ready may not replace what the user typed over the last loaded value.
+    if (!preserveDraft || defaultDirectory.value === loadedDefault) defaultDirectory.value = value;
+    loadedDefault = value;
     defaultStatus.textContent = value
       ? `Projectless chats use ${value}.`
       : 'No default. Projectless chats can use remote-only scratch.';
@@ -670,9 +674,11 @@ function collectProject(): ProjectFile {
 host.onReady((ready) => {
   applyHostReady(ready, document.documentElement);
   const previousDirectory = effectiveDirectory;
+  const repeated = lastReadyDirectory !== undefined && ready.directory === lastReadyDirectory;
+  lastReadyDirectory = ready.directory;
   currentDirectory = ready.directory;
   directoryLabel.textContent = currentDirectory ?? 'Open a project to configure Tug.';
-  void loadDefault().then(() => {
+  void loadDefault(repeated).then(() => {
     if (currentDirectory === null) {
       const fallback = defaultDirectory.value.trim();
       if (fallback !== '') {
