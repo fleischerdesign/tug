@@ -706,9 +706,15 @@ describe('CLI doctor and host=auto through a local transport', { skip: !fs.exist
 
     const text = run(['doctor', '--host', 'local', '--config-dir', setup.configDir]);
     assert.equal(text.status, 0, text.stderr);
-    assert.match(text.stdout, /state /);
-    assert.match(text.stdout, /workspaceState /);
-    assert.match(text.stdout, /fsType|ext4|tmpfs|overlay|unknown/);
+    for (const key of ['state', 'workspaceState']) {
+      assert.match(text.stdout, new RegExp(`^  ${key} `, 'm'));
+      // The text line carries the same filesystem type the JSON reports; naming the expected
+      // filesystems here would only repeat the host platform's vocabulary.
+      assert.ok(
+        text.stdout.includes(`(${report[key].fsType},`),
+        `${key} prints the fsType from --json (${report[key].fsType})`,
+      );
+    }
 
     const standalone = spawnSync(agentBinary, ['doctor'], {
       cwd: setup.root,
