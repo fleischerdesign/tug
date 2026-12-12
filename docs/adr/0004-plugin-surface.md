@@ -1,8 +1,9 @@
 # ADR-0004: Tools, one core, no daemon in the plugin
 
 **Status:** accepted; amended by ADR-0006 (protocol-first surface), ADR-0013 (`tug_init` and
-`tug.own`) and ADR-0015 (scratch-only remote text tools). `tug_exec` was removed in 0.16.3. The v1
-tool set is listed below.
+`tug.own`), ADR-0015 (scratch-only remote text tools) and ADR-0020 (agent-first OpenChamber panel,
+Work Status frame, marks and skills). `tug_exec` was removed in 0.16.3. The v1 tool set is listed
+below.
 
 ## Context
 

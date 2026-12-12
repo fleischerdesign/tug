@@ -40,11 +40,19 @@ describe('OpenChamber extension package', () => {
     ]);
     assert.equal(parsed.manifest.contributes.opencodePlugin, 'plugin');
     assert.equal(parsed.manifest.contributes.service.entry, 'service/main.js');
-    assert.equal(parsed.manifest.contributes.statusSection.source.path, '/status-view');
+    assert.equal(parsed.manifest.contributes.statusSection.entry, 'status/index.html');
+    assert.equal(parsed.manifest.contributes.statusSection.source, undefined);
+    assert.deepEqual(parsed.manifest.contributes.capabilities, ['sessions']);
+    assert.equal(parsed.manifest.contributes.marks, true);
+    assert.equal(parsed.manifest.contributes.skills, 'skills');
+    assert.deepEqual(parsed.manifest.contributes.service.permissions.exec, ['ssh', 'git', 'ssh-keyscan', 'ssh-keygen']);
   });
 
-  test('ships built panel, service, supervisor and a loadable dependency-free OpenCode plugin', async () => {
+  test('ships built panel, status, service, supervisor and a loadable dependency-free OpenCode plugin', async () => {
     assert.ok(fs.statSync(path.join(root, 'panel/main.js')).size > 1000);
+    assert.ok(fs.statSync(path.join(root, 'status/main.js')).size > 1000);
+    assert.ok(fs.statSync(path.join(root, 'status/index.html')).size > 100);
+    assert.ok(fs.statSync(path.join(root, 'skills/tug/SKILL.md')).size > 100);
     assert.ok(fs.statSync(path.join(root, 'service/main.js')).size > 1000);
     assert.ok(fs.statSync(path.join(root, 'supervisor/main.js')).size > 1000);
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-extension-state-'));

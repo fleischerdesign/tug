@@ -1,6 +1,6 @@
 {
   "name": "@fleischerdesign/tug-extension",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "private": true,
   "type": "module",
   "openchamber": {
@@ -16,6 +16,11 @@
         "entry": "panel/index.html",
         "mobile": true
       },
+      "capabilities": [
+        "sessions"
+      ],
+      "marks": true,
+      "skills": "skills",
       "service": {
         "entry": "service/main.js",
         "runtime": "host",
@@ -23,15 +28,14 @@
         "permissions": {
           "exec": [
             "ssh",
-            "git"
+            "git",
+            "ssh-keyscan",
+            "ssh-keygen"
           ]
         }
       },
       "statusSection": {
-        "source": {
-          "path": "/status-view",
-          "interval": 10000
-        },
+        "entry": "status/index.html",
         "title": "Tug",
         "height": 140
       },

@@ -1,7 +1,11 @@
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createServiceHost } from '@openchamber/sdk';
 import {
   hostAllows,
   isOpenChamberInternalDirectory,
@@ -17,6 +21,7 @@ import { TugError, friendlyErrorMessage } from '../../../src/errors.js';
 import { agentPathOverride, assertNoRemovedEnvironment } from '../../../src/env.js';
 import {
   configuredStateRoot,
+  readConfigPointer,
   removeServiceHeartbeat,
   writeRuntimePointer,
   writeServiceHeartbeat,
@@ -37,11 +42,22 @@ import {
 import type { GuestStatusView } from '@openchamber/sdk';
 import { statusView, type HostProbe } from '../../../src/status-view.js';
 import { readRoutingStatus } from '../../../src/plugin/routing-status.js';
+import { marksFromRecords } from '../../../src/jobs/marks.js';
+import { jobViewsForSessions, readJobRecords } from '../../../src/jobs/records.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
 const dataDir = process.env.OPENCHAMBER_SERVICE_DATA_DIR || '';
+const stateRoot = configuredStateRoot();
 const MAX_BODY = 1024 * 1024;
+
+/** Use the directory the plugin resolved, even when the service did not inherit its environment. */
+function usePluginConfigDir(): void {
+  const pointer = readConfigPointer();
+  if (pointer !== null) process.env.TUG_CONFIG_DIR = pointer;
+}
+
+usePluginConfigDir();
 
 if (!port || !token || !dataDir) {
   process.stderr.write('tug service: missing service environment\n');
@@ -260,10 +276,207 @@ async function refresh(directory: string): Promise<GuestStatusView> {
   return view;
 }
 
+interface CommandResult {
+  readonly ok: boolean;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+function runCommand(file: string, args: readonly string[], timeout = 8000): Promise<CommandResult> {
+  return new Promise((resolve) => {
+    execFile(file, [...args], { timeout, maxBuffer: 1024 * 1024, windowsHide: true }, (error, stdout, stderr) => {
+      resolve({ ok: error === null, stdout: String(stdout), stderr: String(stderr) });
+    });
+  });
+}
+
+function sshTargetOf(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 255) {
+    throw new AgentError('INVALID_REQUEST', 'an SSH target is required');
+  }
+  if (value.startsWith('-') || !/^[A-Za-z0-9_.@:%[\]-]+$/.test(value)) {
+    throw new AgentError('INVALID_REQUEST', `invalid SSH target ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
+function portOf(value: unknown): number {
+  if (value === undefined) return 22;
+  const port = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new AgentError('INVALID_REQUEST', 'port must be an integer between 1 and 65535');
+  }
+  return port;
+}
+
+interface HostKey {
+  readonly host: string;
+  readonly type: string;
+  readonly key: string;
+  readonly line: string;
+}
+
+function keyscanHost(ssh: string): string {
+  const at = ssh.lastIndexOf('@');
+  return at === -1 ? ssh : ssh.slice(at + 1);
+}
+
+async function scanHostKeys(ssh: string, port: number): Promise<HostKey[]> {
+  const result = await runCommand('ssh-keyscan', ['-T', '5', '-p', String(port), keyscanHost(ssh)]);
+  if (!result.ok || result.stdout.trim() === '') return [];
+  const keys: HostKey[] = [];
+  for (const raw of result.stdout.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line === '' || line.startsWith('#')) continue;
+    const [host, type, key] = line.split(/\s+/);
+    if (!host || !type || !key || !/^[A-Za-z0-9+/=]+$/.test(key)) continue;
+    if (!/^ssh-|^ecdsa-/.test(type)) continue;
+    keys.push({ host, type, key, line });
+  }
+  return keys;
+}
+
+async function fingerprintOf(key: HostKey): Promise<string> {
+  const temporary = path.join(dataDir, `.hostkey-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+  try {
+    fs.writeFileSync(temporary, `${key.type} ${key.key}\n`, { mode: 0o600 });
+    const result = await runCommand('ssh-keygen', ['-lf', temporary, '-E', 'sha256']);
+    if (result.ok) {
+      const match = /(SHA256:[A-Za-z0-9+/]+)/.exec(result.stdout);
+      if (match) return match[1]!;
+    }
+  } catch {
+    // Fall through to the in-process fingerprint.
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  const digest = crypto.createHash('sha256').update(Buffer.from(key.key, 'base64')).digest('base64').replace(/=+$/, '');
+  return `SHA256:${digest}`;
+}
+
+function sshCommandArgs(ssh: string, port: number, command: string): string[] {
+  return [
+    '-o', 'BatchMode=yes',
+    '-o', 'StrictHostKeyChecking=yes',
+    '-o', 'ConnectTimeout=5',
+    '-p', String(port),
+    ssh,
+    command,
+  ];
+}
+
+async function probeHost(ssh: string, port: number): Promise<Record<string, unknown>> {
+  const keys = await scanHostKeys(ssh, port);
+  const key = keys.find((entry) => entry.type === 'ssh-ed25519') ?? keys[0] ?? null;
+  const fingerprint = key === null ? null : await fingerprintOf(key);
+  const check = await runCommand('ssh', sshCommandArgs(ssh, port, 'tug-agent --version'), 10000);
+  let agentVersion: string | null = null;
+  let doctor: unknown = null;
+  if (check.ok) {
+    agentVersion = /tug-agent\s+([^\s]+)/.exec(check.stdout)?.[1] ?? check.stdout.trim() ?? null;
+    const doctorResult = await runCommand('ssh', sshCommandArgs(ssh, port, 'tug-agent doctor --json'), 15000);
+    if (doctorResult.ok) {
+      try {
+        doctor = JSON.parse(doctorResult.stdout);
+      } catch {
+        // The version check already succeeded; doctor is optional.
+      }
+    }
+  }
+  return {
+    ...(key === null ? { hostKey: null } : { hostKey: { type: key.type, fingerprint, line: key.line } }),
+    reachable: check.ok,
+    agentVersion,
+    ...(doctor === null ? {} : { doctor }),
+    ...(check.ok ? {} : { error: (check.stderr || 'ssh failed').trim().slice(0, 500) }),
+  };
+}
+
+async function trustHost(ssh: string, port: number): Promise<Record<string, unknown>> {
+  const keys = await scanHostKeys(ssh, port);
+  const key = keys.find((entry) => entry.type === 'ssh-ed25519') ?? keys[0] ?? null;
+  if (key === null) return { trusted: false, error: 'no SSH host key was returned' };
+  const fingerprint = await fingerprintOf(key);
+  const directory = path.join(os.homedir(), '.ssh');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const file = path.join(directory, 'known_hosts');
+  const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
+  const known = existing.split(/\r?\n/).some((line) => line.split(/\s+/).includes(key.key));
+  if (!known) {
+    const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
+    fs.appendFileSync(file, `${separator}${key.line}\n`, { mode: 0o600 });
+    try {
+      fs.chmodSync(file, 0o600);
+    } catch {
+      // Windows does not implement POSIX modes.
+    }
+  }
+  return { trusted: true, fingerprint, line: key.line };
+}
+
+type ServiceHostClient = ReturnType<typeof createServiceHost>;
+
+let marksClient: ServiceHostClient | null | undefined;
+let marksBusy = false;
+let marksUnavailable = false;
+const appliedMarks = new Map<string, string>();
+
+function marksHost(): ServiceHostClient | null {
+  if (marksClient !== undefined) return marksClient;
+  try {
+    marksClient = createServiceHost({ env: process.env });
+  } catch {
+    marksClient = null;
+  }
+  return marksClient;
+}
+
+/**
+ * Push live-job marks to the sidebar. The host draws them; this process is the only writer.
+ * `setMark` to the same value is free, so a steady state costs nothing.
+ */
+async function syncMarks(): Promise<void> {
+  if (marksBusy || marksUnavailable) return;
+  marksBusy = true;
+  try {
+    const client = marksHost();
+    if (client === null) return;
+    const wanted = marksFromRecords(readJobRecords(stateRoot));
+    for (const [sessionID, mark] of wanted) {
+      if (appliedMarks.get(sessionID) === mark.text) continue;
+      try {
+        await client.setMark({ sessionId: sessionID }, { icon: 'server', tone: 'info', text: mark.text });
+        appliedMarks.set(sessionID, mark.text);
+      } catch (error) {
+        if ((error as { code?: unknown }).code === 'NOT_GRANTED') {
+          marksUnavailable = true;
+          console.warn('tug marks: the sidebar-mark capability is not approved');
+          return;
+        }
+        throw error;
+      }
+    }
+    for (const sessionID of [...appliedMarks.keys()]) {
+      if (wanted.has(sessionID)) continue;
+      try {
+        await client.setMark({ sessionId: sessionID }, null);
+      } catch {
+        // A vanished session already shows nothing; keep the map clean.
+      }
+      appliedMarks.delete(sessionID);
+    }
+  } catch (error) {
+    console.warn(`tug marks: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    marksBusy = false;
+  }
+}
+
 const server = http.createServer(async (request, response) => {
   if (request.headers.authorization !== `Bearer ${token}`) {
     return reply(response, 401, { ok: false, error: { code: 'UNAUTHORIZED', message: 'invalid service token' } });
   }
+  usePluginConfigDir();
   try {
     const url = new URL(request.url || '/', 'http://127.0.0.1');
     if (request.method === 'GET' && url.pathname === '/health') {
@@ -277,6 +490,22 @@ const server = http.createServer(async (request, response) => {
       const cached = cache.get(directory);
       const view = cached && Date.now() - cached.at < 15_000 ? cached.view : await refresh(directory);
       return reply(response, 200, view);
+    }
+    if (request.method === 'GET' && url.pathname === '/session-jobs') {
+      const requested = (url.searchParams.get('session') ?? '')
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+        .slice(0, 64);
+      if (requested.length === 0 || requested.some((entry) => !/^[A-Za-z0-9_-]{1,128}$/.test(entry))) {
+        return reply(response, 400, { ok: false, error: { code: 'INVALID_REQUEST', message: 'one or more session ids are required' } });
+      }
+      try {
+        const jobs = jobViewsForSessions(readJobRecords(stateRoot), requested);
+        return reply(response, 200, { ok: true, result: { jobs } });
+      } catch (error) {
+        return reply(response, 400, { ok: false, error: errorFields(error) });
+      }
     }
     if (request.method === 'GET' && url.pathname === '/config') {
       try {
@@ -320,11 +549,28 @@ const server = http.createServer(async (request, response) => {
         return reply(response, 400, { ok: false, error: errorFields(error) });
       }
     }
+    if (url.pathname === '/host-probe' || url.pathname === '/trust-host') {
+      try {
+        const ssh = sshTargetOf(body.ssh);
+        const portNumber = portOf(body.port);
+        const result = url.pathname === '/host-probe'
+          ? await probeHost(ssh, portNumber)
+          : await trustHost(ssh, portNumber);
+        return reply(response, 200, { ok: true, result });
+      } catch (error) {
+        return reply(response, 400, { ok: false, error: errorFields(error) });
+      }
+    }
+
     const directory = directoryOf(body);
     lastDirectory = directory;
 
-    if (url.pathname === '/config') {
-      const result = saveConfigDocuments(configDirectoryOf(directory), body.hosts, body.project, {
+    if (url.pathname === '/hosts' || url.pathname === '/project' || url.pathname === '/config') {
+      const configDirectory = configDirectoryOf(directory);
+      const current = loadConfigDocuments(configDirectory);
+      const hosts = url.pathname === '/project' ? current.hosts : body.hosts;
+      const project = url.pathname === '/hosts' ? current.project : body.project;
+      const result = saveConfigDocuments(configDirectory, hosts, project, {
         ...(typeof body.revision === 'string' ? { expectedRevision: body.revision } : {}),
       });
       cache.delete(directory);
@@ -400,6 +646,7 @@ const server = http.createServer(async (request, response) => {
 
 server.listen(port, '127.0.0.1');
 setInterval(() => {
+  usePluginConfigDir();
   if (lastDirectory) void refresh(lastDirectory).catch(() => {});
 }, 30_000).unref();
 
@@ -418,7 +665,6 @@ try {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);
 }
-const stateRoot = configuredStateRoot();
 const version = packageVersion();
 let lastSupervisor: SupervisorState | null = null;
 const logSupervisor = (message: string): void => {
@@ -449,6 +695,7 @@ setInterval(() => {
     logSupervisor(`could not write the service heartbeat: ${error instanceof Error ? error.message : String(error)}`);
   }
   ensure();
+  void syncMarks();
 }, 5000).unref();
 
 const shutdown = (): void => {

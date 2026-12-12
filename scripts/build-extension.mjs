@@ -8,12 +8,25 @@ const extension = path.join(root, 'extensions/openchamber');
 
 await fs.rm(path.join(extension, 'plugin/dist'), { recursive: true, force: true });
 await fs.rm(path.join(extension, 'panel/main.js'), { force: true });
+await fs.rm(path.join(extension, 'status/main.js'), { force: true });
 await fs.rm(path.join(extension, 'service/main.js'), { force: true });
 await fs.rm(path.join(extension, 'supervisor/main.js'), { force: true });
 
 await build({
   entryPoints: [path.join(extension, 'src/panel.ts')],
   outfile: path.join(extension, 'panel/main.js'),
+  bundle: true,
+  format: 'iife',
+  platform: 'browser',
+  target: 'es2022',
+  minify: true,
+  legalComments: 'none',
+});
+
+await fs.mkdir(path.join(extension, 'status'), { recursive: true });
+await build({
+  entryPoints: [path.join(extension, 'src/status.ts')],
+  outfile: path.join(extension, 'status/main.js'),
   bundle: true,
   format: 'iife',
   platform: 'browser',
@@ -63,6 +76,8 @@ async function chmodTree(directory, fileMode, dirMode) {
 for (const file of [
   path.join(extension, 'panel/index.html'),
   path.join(extension, 'panel/main.js'),
+  path.join(extension, 'status/index.html'),
+  path.join(extension, 'status/main.js'),
   path.join(extension, 'service/main.js'),
   path.join(extension, 'supervisor/main.js'),
   path.join(extension, 'package.json'),
@@ -71,5 +86,6 @@ for (const file of [
   await fs.chmod(file, 0o644);
 }
 await chmodTree(path.join(extension, 'plugin/dist'), 0o644, 0o755);
+await chmodTree(path.join(extension, 'skills'), 0o644, 0o755);
 
 console.log('built OpenChamber extension at extensions/openchamber');

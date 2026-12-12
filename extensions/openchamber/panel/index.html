@@ -9,32 +9,114 @@
     * { box-sizing: border-box; }
     body { margin: 0; padding: 12px; font: 13px/1.45 var(--oc-font, system-ui, sans-serif); color: var(--oc-foreground, #ddd); background: transparent; }
     h1 { font-size: 14px; margin: 0 0 4px; }
-    h2 { font-size: 12px; margin: 16px 0 8px; color: var(--oc-muted, #888); text-transform: uppercase; letter-spacing: .08em; }
+    h2 { font-size: 12px; margin: 18px 0 8px; color: var(--oc-muted, #888); text-transform: uppercase; letter-spacing: .08em; }
+    h3 { font-size: 12px; margin: 0 0 6px; }
     p { margin: 4px 0 10px; color: var(--oc-muted, #888); }
-    code, pre, textarea { font-family: var(--oc-mono, ui-monospace, monospace); }
+    code, pre, textarea, input, select { font-family: var(--oc-mono, ui-monospace, monospace); }
     code { overflow-wrap: anywhere; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
+    .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+    .field > span { color: var(--oc-muted, #888); font-size: 11px; }
     .host { border: 1px solid var(--oc-border, #333); border-radius: 8px; padding: 9px; margin: 8px 0; }
     .host strong { min-width: 80px; }
     .host small { color: var(--oc-muted, #888); overflow-wrap: anywhere; }
+    .card { border: 1px solid var(--oc-border, #333); border-radius: 8px; padding: 10px; margin: 8px 0; background: var(--oc-muted-surface, #1b1b1b); }
     button { border: 1px solid var(--oc-border, #333); background: var(--oc-muted-surface, #222); color: inherit; border-radius: 6px; padding: 5px 8px; cursor: pointer; }
     button:hover { background: var(--oc-hover, #333); }
     button.primary { background: var(--oc-primary, #5b8def); color: var(--oc-primary-foreground, white); border-color: transparent; }
+    button.danger { color: var(--oc-error-text, #ef6666); }
     button:disabled { opacity: .5; cursor: default; }
-    textarea, input { width: 100%; border: 1px solid var(--oc-border, #333); border-radius: 8px; background: var(--oc-background, #111); color: inherit; padding: 8px; }
-    textarea { min-height: 120px; resize: vertical; }
+    textarea, input, select { width: 100%; border: 1px solid var(--oc-border, #333); border-radius: 8px; background: var(--oc-background, #111); color: inherit; padding: 7px; }
+    textarea { min-height: 90px; resize: vertical; }
     .grow { flex: 1 1 240px; }
-    pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; padding: 8px; border-radius: 6px; background: var(--oc-muted-surface, #222); max-height: 260px; overflow: auto; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; padding: 8px; border-radius: 6px; background: var(--oc-muted-surface, #222); max-height: 280px; overflow: auto; }
     .error { color: var(--oc-error-text, #ef6666); }
     .ok { color: var(--oc-success-text, #5ecb8b); }
     .warning { color: var(--oc-warning-text, #e5b567); }
+    details { margin: 10px 0; }
+    summary { cursor: pointer; color: var(--oc-muted, #888); }
+    .checks { display: flex; gap: 12px; flex-wrap: wrap; }
+    .checks label { display: inline-flex; align-items: center; gap: 5px; color: inherit; }
+    .checks input { width: auto; }
+    .hidden { display: none !important; }
+    .spread { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
   </style>
 </head>
 <body>
   <h1>Tug</h1>
   <p id="directory">Open a project to configure Tug.</p>
   <div id="notice" aria-live="polite"></div>
+
+  <h2>Hosts</h2>
+  <p>Hosts are trusted machines, shared by every project on this OpenChamber instance. Adding a host is the one step a person does; the agent does the rest.</p>
   <div id="hosts"></div>
+
+  <details id="host-editor" open>
+    <summary>Add or edit a host</summary>
+    <div class="card">
+      <div class="grid">
+        <label class="field"><span>Alias</span><input id="host-alias" spellcheck="false" placeholder="workstation"></label>
+        <label class="field"><span>Transport</span><select id="host-transport"><option value="ssh">SSH</option><option value="iroh">iroh</option></select></label>
+        <label class="field"><span>Tags (comma separated)</span><input id="host-tags" spellcheck="false" placeholder="linux,gpu"></label>
+        <label class="field"><span>Max replicas</span><input id="host-max-replicas" type="number" min="1" max="16" placeholder="4"></label>
+        <label class="field"><span>Idle hours</span><input id="host-idle-hours" type="number" min="1" placeholder="168"></label>
+      </div>
+      <div id="host-ssh-fields" class="grid" style="margin-top:8px">
+        <label class="field"><span>SSH target</span><input id="host-ssh" spellcheck="false" placeholder="philipp@10.10.100.20"></label>
+        <label class="field"><span>Port</span><input id="host-port" type="number" min="1" max="65535" placeholder="22"></label>
+      </div>
+      <div id="host-iroh-fields" class="grid hidden" style="margin-top:8px">
+        <label class="field"><span>Node id (64 hex)</span><input id="host-node" spellcheck="false" placeholder="…"></label>
+        <label class="field"><span>Relay</span><input id="host-relay" spellcheck="false" placeholder="n0, disabled or URL"></label>
+        <label class="field"><span>Addresses (comma separated)</span><input id="host-addrs" spellcheck="false" placeholder="ip:port,ip:port"></label>
+      </div>
+      <div class="checks" style="margin-top:8px">
+        <label><input id="allow-workspace" type="checkbox" checked> workspace</label>
+        <label><input id="allow-scratch" type="checkbox" checked> scratch</label>
+        <label><input id="allow-transfer" type="checkbox" checked> transfer</label>
+        <label><input id="allow-attach" type="checkbox" checked> attach</label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="host-check">Check</button>
+        <button id="host-save" class="primary">Save host</button>
+        <button id="host-cancel">Clear form</button>
+      </div>
+      <pre id="host-probe" hidden></pre>
+      <div id="host-trust-row" class="row" style="margin-top:6px"></div>
+    </div>
+  </details>
+
+  <h2>Attachments</h2>
+  <div id="attachments"><p>No attached sources in the host registry.</p></div>
+  <p>Attached sources are registered with <code>tug attach</code>; they are human-only and listed here for orientation.</p>
+
+  <details id="project-editor" open>
+    <summary>Project configuration</summary>
+    <div class="card">
+      <p id="project-meta"></p>
+      <div class="checks">
+        <label><input id="project-restrict" type="checkbox"> Limit to selected hosts</label>
+      </div>
+      <div id="project-hosts" class="checks" style="margin-top:6px"></div>
+      <div class="grid" style="margin-top:8px">
+        <label class="field"><span>Required tags (comma separated)</span><input id="project-requires" spellcheck="false" placeholder="linux,gpu"></label>
+        <label class="field"><span>Shell</span><input id="project-shell" spellcheck="false" placeholder="bash, sh, …"></label>
+        <label class="field"><span>Environment names (comma separated)</span><input id="project-env-names" spellcheck="false" placeholder="CC,CXX"></label>
+      </div>
+      <div class="grid" style="margin-top:8px">
+        <label class="field"><span>Excludes (one per line or comma separated)</span><textarea id="project-excludes" spellcheck="false" placeholder=".git&#10;node_modules/&#10;target/"></textarea></label>
+        <label class="field"><span>Only prefixes (optional)</span><textarea id="project-only" spellcheck="false" placeholder="/src&#10;/package.json"></textarea></label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <button id="project-plan">Preview plan</button>
+        <button id="project-save" class="primary">Save project</button>
+        <button id="project-reload">Reload</button>
+      </div>
+      <pre id="project-result" hidden></pre>
+    </div>
+  </details>
+
   <h2>Default workspace</h2>
   <p>Used only by projectless chats. It is a real project directory, never a repository file.</p>
   <div class="row">
@@ -44,16 +126,19 @@
     <button id="clear-default">Clear</button>
   </div>
   <p id="default-status"></p>
-  <h2>Host registry</h2>
-  <p>Machines are stored locally for this OpenChamber instance, never in the repository.</p>
-  <textarea id="hosts-config" spellcheck="false" placeholder="Hosts are not configured yet."></textarea>
-  <h2>Project selection</h2>
-  <p>This project selects host aliases and owns its excludes. Nothing here is committed.</p>
-  <textarea id="project-config" spellcheck="false" placeholder="No project configuration yet."></textarea>
-  <div class="row" style="margin-top:8px">
-    <button id="reload">Reload</button>
-    <button id="save" class="primary">Save local configuration</button>
-  </div>
+
+  <details>
+    <summary>Advanced JSON</summary>
+    <p>The forms above are the normal path. Edit both documents directly only when you know the schema; saving writes the local configuration, never the repository.</p>
+    <h3>Host registry</h3>
+    <textarea id="hosts-config" spellcheck="false" placeholder="Hosts are not configured yet."></textarea>
+    <h3>Project configuration</h3>
+    <textarea id="project-config" spellcheck="false" placeholder="No project configuration yet."></textarea>
+    <div class="row" style="margin-top:8px">
+      <button id="save-json" class="primary">Save JSON</button>
+    </div>
+  </details>
+
   <h2>Result</h2>
   <pre id="result" hidden></pre>
   <script src="./main.js"></script>

@@ -17,7 +17,7 @@
               },
               "client": {
                 "name": "tug",
-                "version": "0.20.0",
+                "version": "0.21.0",
                 "instance": "test"
               },
               "capabilities": [
@@ -84,7 +84,7 @@
               },
               "client": {
                 "name": "tug",
-                "version": "0.20.0"
+                "version": "0.21.0"
               },
               "capabilities": [
                 "workspace.replicas@1",
@@ -154,7 +154,7 @@
               },
               "client": {
                 "name": "tug",
-                "version": "0.20.0"
+                "version": "0.21.0"
               },
               "capabilities": [
                 "workspace.policy@1"
