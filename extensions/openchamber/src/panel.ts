@@ -1,7 +1,11 @@
 import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import { PanelRequestError, panelLoadNotice, panelProjectNotice } from '../../../src/panel-notice.js';
-import { hostSpecFor, parseSshTarget } from '../../../src/ssh-config.js';
+import {
+  hostSpecFor,
+  parseSshTarget,
+  removalSpecForHostField,
+} from '../../../src/ssh-config.js';
 
 interface IrohHostEntry {
   kind: 'iroh';
@@ -61,8 +65,10 @@ interface ConfigDocuments {
 interface ProbeResult {
   hostSpec?: string;
   hostKey?: { type?: string; fingerprint?: string; line?: string; known?: boolean } | null;
-  hostKeyChanged?: { type?: string; fingerprint?: string } | null;
+  hostKeyKnown?: { type?: string; fingerprint?: string; host?: string } | null;
+  hostKeyChanged?: { type?: string; fingerprint?: string; host?: string } | null;
   hostKeyRevoked?: boolean;
+  trustBlocked?: string | null;
   reachable?: boolean;
   hostKeyUntrusted?: boolean;
   agentVersion?: string | null;
@@ -621,8 +627,10 @@ function appendProbeWarning(message: string): void {
 function showProbe(value: ProbeResult, ssh: string, port: number, token: number): void {
   const lines: string[] = [];
   const known = value.hostKey?.known === true;
+  const hostKeyKnown = value.hostKeyKnown ?? null;
   const changed = value.hostKeyChanged ?? null;
   const revoked = value.hostKeyRevoked === true;
+  const trustBlocked = value.trustBlocked ?? null;
   const spec = value.hostSpec ?? hostSpecFor(parseSshTarget(ssh)?.host ?? ssh, port);
   lines.push(`Target    ${spec}`);
   if (value.hostKey?.fingerprint) {
@@ -630,9 +638,11 @@ function showProbe(value: ProbeResult, ssh: string, port: number, token: number)
       ? ' · revoked'
       : known
         ? ' · already in known_hosts'
-        : changed
-          ? ' · changed'
-          : ' · not trusted yet';
+        : hostKeyKnown
+          ? ` · host already trusted via ${hostKeyKnown.type ?? 'key'} ${hostKeyKnown.fingerprint ?? ''}`
+          : changed
+            ? ' · changed'
+            : ' · not trusted yet';
     lines.push(`Host key  ${value.hostKey.type ?? 'key'} ${value.hostKey.fingerprint}${state}`);
   } else {
     lines.push('Host key  not scanned');
@@ -649,16 +659,33 @@ function showProbe(value: ProbeResult, ssh: string, port: number, token: number)
   hostProbe.textContent = lines.join('\n');
   hostTrustRow.replaceChildren();
   let blocked = false;
-  if (changed && !known && !revoked) {
-    blocked = true;
-    appendProbeWarning(
-      `Host key changed: the pinned ${changed.type ?? 'key'} fingerprint is ${changed.fingerprint ?? '(unknown)'}, but the scanned ${value.hostKey?.type ?? 'key'} key (${value.hostKey?.fingerprint ?? '(unknown)'}) is not that key. Run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again.`,
-    );
-  }
   if (revoked) {
     blocked = true;
     appendProbeWarning(
       'This host key is marked @revoked in known_hosts; it cannot be trusted until that revocation is removed.',
+    );
+  }
+  if (trustBlocked !== null) {
+    blocked = true;
+    appendProbeWarning(
+      `Trust is unavailable: ${trustBlocked}. Tug cannot verify this host's trust source; use the normal ssh tooling to verify the key.`,
+    );
+  }
+  if (hostKeyKnown !== null && !known && !revoked) {
+    blocked = true;
+    appendProbeWarning(
+      `This host is already trusted via ${hostKeyKnown.type ?? 'key'} ${hostKeyKnown.fingerprint ?? '(unknown)'}${hostKeyKnown.host ? ` (known_hosts ${hostKeyKnown.host})` : ''}; Tug will not add another key.`,
+    );
+  }
+  if (changed && !known && !revoked && hostKeyKnown === null) {
+    blocked = true;
+    const pinnedField = changed.host;
+    const removal = pinnedField === undefined ? null : removalSpecForHostField(pinnedField);
+    const instruction = removal !== null
+      ? `Run ssh-keygen -R '${removal}' on the machine that runs the service, then Check again.`
+      : 'Edit the pinned known_hosts entry by hand on the machine that runs the service, then Check again.';
+    appendProbeWarning(
+      `Host key changed: the pinned ${changed.type ?? 'key'} key ${changed.fingerprint ?? '(unknown)'}${pinnedField ? ` (known_hosts ${pinnedField})` : ''} is not the scanned ${value.hostKey?.type ?? 'key'} key (${value.hostKey?.fingerprint ?? '(unknown)'}). ${instruction}`,
     );
   }
   if (!blocked && value.hostKey?.line && !known) {

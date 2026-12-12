@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { describe, test } from 'node:test';
 import {
+  assessHostKeys,
+  certificateAuthorityForHost,
   changedHostKey,
   formatKnownHostsLine,
   hostKeyFingerprint,
@@ -85,7 +87,8 @@ describe('known_hosts matching', () => {
     const defaultPorts = file(entry('workstation.example.com'), entry('[bracketed.example.com]:22'));
     assert.equal(knownHostKeyForHost(defaultPorts, 'workstation.example.com', 22, KEY_A), true);
     assert.equal(knownHostKeyForHost(defaultPorts, 'bracketed.example.com', 22, KEY_A), false);
-    assert.equal(knownHostKeyForHost(defaultPorts, 'workstation.example.com', 2222, KEY_A), false);
+    // S5: a bare pin also counts on a non-default port.
+    assert.equal(knownHostKeyForHost(defaultPorts, 'workstation.example.com', 2222, KEY_A), true);
   });
 
   test('wildcards match and negation excludes', () => {
@@ -177,6 +180,7 @@ describe('changed and revoked host keys', () => {
       22,
     );
     assert.deepEqual(changedHostKey(pinned, KEY_A), {
+      host: 'h.example.com',
       type: 'ssh-ed25519',
       key: KEY_B,
       fingerprint: FINGERPRINT_B,
@@ -269,6 +273,36 @@ describe('changed and revoked host keys', () => {
     assert.deepEqual(otherPort, []);
   });
 
+  test('a non-default port also accepts a bare pinned key', () => {
+    assert.equal(
+      knownHostKeyForHost(entry('h.example.com', 'ssh-ed25519', KEY_A), 'h.example.com', 2222, KEY_A),
+      true,
+    );
+    const state = hostKeyTrustState(
+      entry('h.example.com', 'ssh-ed25519', KEY_B),
+      'h.example.com',
+      2222,
+      'ssh-ed25519',
+      KEY_A,
+    );
+    assert.equal(state.known, false);
+    assert.equal(state.changed?.host, 'h.example.com');
+    assert.equal(state.changed?.fingerprint, FINGERPRINT_B);
+    assert.equal(
+      knownHostKeyForHost(entry('[h.example.com]:2222', 'ssh-ed25519', KEY_A), 'h.example.com', 22, KEY_A),
+      false,
+    );
+  });
+
+  test('the bare fallback does not apply to CA or revoked markers', () => {
+    const ca = `@cert-authority h.example.com ssh-ed25519 ${KEY_A}`;
+    const revoked = `@revoked h.example.com ssh-ed25519 ${KEY_A}`;
+    assert.equal(certificateAuthorityForHost(ca, 'h.example.com', 2222), null);
+    assert.equal(revokedHostKeyForHost(revoked, 'h.example.com', 2222, 'ssh-ed25519', KEY_A), null);
+    assert.notEqual(certificateAuthorityForHost(ca, 'h.example.com', 22), null);
+    assert.notEqual(revokedHostKeyForHost(revoked, 'h.example.com', 22, 'ssh-ed25519', KEY_A), null);
+  });
+
   test('an appended line uses only the validated host spec, type and blob', () => {
     assert.equal(formatKnownHostsLine('h.example.com', 'ssh-ed25519', KEY_A), `h.example.com ssh-ed25519 ${KEY_A}`);
     assert.equal(
@@ -279,6 +313,8 @@ describe('changed and revoked host keys', () => {
     assert.equal(formatKnownHostsLine('h.example.com', 'ssh-ed25519', 'not a key'), null);
     assert.equal(formatKnownHostsLine('-h.example.com', 'ssh-ed25519', KEY_A), null);
     assert.equal(formatKnownHostsLine('h example.com', 'ssh-ed25519', KEY_A), null);
+    assert.equal(formatKnownHostsLine('h,evil.example.com', 'ssh-ed25519', KEY_A), null);
+    assert.equal(formatKnownHostsLine('h!evil.example.com', 'ssh-ed25519', KEY_A), null);
   });
 
   test('a rekeyed host stops reporting a change once the scanned key is pinned', () => {
@@ -328,6 +364,82 @@ describe('changed and revoked host keys', () => {
     assert.notEqual(revokedHostKeyForHost(scoped, 'bad.example.com', 22, 'ssh-ed25519', KEY_B), null);
     assert.equal(revokedHostKeyForHost(scoped, 'good.example.com', 22, 'ssh-ed25519', KEY_B), null);
     assert.equal(revokedHostKeyForHost('@revoked * ssh-ed25519 not-a-key', 'a.example.com', 22, 'ssh-ed25519', KEY_B), null);
+  });
+});
+
+describe('certificate authority lines', () => {
+  const entry = (host, type, key) => `${host} ${type} ${key}`;
+  const file = (...lines) => lines.join('\n');
+
+  test('a matching CA line is reported for the lookup host', () => {
+    const ca = file(`@cert-authority *.example.com ssh-ed25519 ${KEY_A}`);
+    assert.deepEqual(certificateAuthorityForHost(ca, 'a.example.com', 22), {
+      host: '*.example.com',
+      type: 'ssh-ed25519',
+      key: KEY_A,
+    });
+    assert.equal(certificateAuthorityForHost(ca, 'example.org', 22), null);
+    assert.equal(certificateAuthorityForHost(ca, 'a.example.com', 2222), null);
+  });
+
+  test('negation, comments and hashed CA fields use the normal host matcher', () => {
+    const negated = file(`@cert-authority !bad.example.com,*.example.com ssh-ed25519 ${KEY_A}`);
+    assert.notEqual(certificateAuthorityForHost(negated, 'a.example.com', 22), null);
+    assert.equal(certificateAuthorityForHost(negated, 'bad.example.com', 22), null);
+    const hashed = file(`@cert-authority |1|dHVnLXRlc3Qtc2FsdA==|8n+NldB8vJ5PF6Ht7L38B4aPLNU= ssh-ed25519 ${KEY_A}`);
+    assert.notEqual(certificateAuthorityForHost(hashed, 'hashed.example.com', 22), null);
+    assert.equal(certificateAuthorityForHost(file(`# @cert-authority * ssh-ed25519 ${KEY_A}`), 'a.example.com', 22), null);
+    assert.equal(certificateAuthorityForHost(file(`@cert-authority * ssh-ed25519 not-a-key`), 'a.example.com', 22), null);
+  });
+});
+
+describe('host key assessment', () => {
+  const entry = (host, type, key) => `${host} ${type} ${key}`;
+  const file = (...lines) => lines.join('\n');
+
+  test('a pin of any scanned key is known, not changed', () => {
+    const assessment = assessHostKeys(
+      entry('h.example.com', 'ecdsa-sha2-nistp256', KEY_B),
+      'h.example.com',
+      22,
+      [{ type: 'ecdsa-sha2-nistp256', key: KEY_B }, { type: 'ssh-ed25519', key: KEY_A }],
+    );
+    assert.equal(assessment.known?.type, 'ecdsa-sha2-nistp256');
+    assert.equal(assessment.known?.fingerprint, FINGERPRINT_B);
+    assert.equal(assessment.changed, null);
+    const exactPlusExtra = assessHostKeys(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_A), entry('h.example.com', 'ssh-rsa', KEY_B)),
+      'h.example.com',
+      22,
+      [{ type: 'ssh-ed25519', key: KEY_A }],
+    );
+    assert.equal(exactPlusExtra.known?.key, KEY_A);
+    assert.equal(exactPlusExtra.changed, null);
+  });
+
+  test('changed is reported only when no scanned key is pinned', () => {
+    const changed = assessHostKeys(
+      entry('h.example.com', 'ssh-ed25519', KEY_B),
+      'h.example.com',
+      22,
+      [{ type: 'ecdsa-sha2-nistp256', key: KEY_A }],
+    );
+    assert.equal(changed.known, null);
+    assert.equal(changed.changed?.host, 'h.example.com');
+    assert.equal(changed.changed?.fingerprint, FINGERPRINT_B);
+    const empty = assessHostKeys(entry('h.example.com', 'ssh-ed25519', KEY_B), 'h.example.com', 22, []);
+    assert.equal(empty.changed, null);
+  });
+
+  test('revocation wins over a known or changed report', () => {
+    const assessment = assessHostKeys(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B), `@revoked * ssh-ed25519 ${KEY_A}`),
+      'h.example.com',
+      22,
+      [{ type: 'ssh-ed25519', key: KEY_A }],
+    );
+    assert.notEqual(assessment.revoked, null);
+    assert.equal(assessment.changed, null);
   });
 });
 

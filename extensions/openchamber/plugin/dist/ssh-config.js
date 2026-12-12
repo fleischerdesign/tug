@@ -21,6 +21,11 @@ export function parseSshTarget(value) {
 export function hostSpecFor(host, port) {
     return port === 22 ? host : `[${host}]:${port}`;
 }
+/** A config value where `none` and empty both mean "not set". */
+function optionalOption(value) {
+    const trimmed = value?.trim() ?? '';
+    return trimmed === '' || trimmed.toLowerCase() === 'none' ? null : trimmed;
+}
 /** Space-separated paths; `none` disables the list. Blank and duplicate option lines are ignored. */
 function knownHostsPaths(value) {
     if (value === undefined)
@@ -51,20 +56,43 @@ export function parseSshConfig(output) {
         hostkeyalias: values.get('hostkeyalias')?.trim() || null,
         userKnownHostsFiles: knownHostsPaths(values.get('userknownhostsfile')),
         globalKnownHostsFiles: knownHostsPaths(values.get('globalknownhostsfile')),
+        knownHostsCommand: optionalOption(values.get('knownhostscommand')),
+        proxyJump: optionalOption(values.get('proxyjump')),
+        proxyCommand: optionalOption(values.get('proxycommand')),
     };
 }
+/** Characters OpenSSH refuses in a known_hosts host field. */
+const UNUSABLE_SSH_NAME = new Set(['@', '?', '*', '#', '|', "'", '"', '`', ',', '!']);
 /** A config-derived name is only usable when it cannot become an option or a malformed field. */
 function usableSshName(value) {
-    return value !== null && value !== '' && !value.startsWith('-') && !/\s/.test(value) ? value : null;
+    if (value === null || value === '' || value.startsWith('-') || /\s/.test(value))
+        return null;
+    for (const character of value) {
+        if (UNUSABLE_SSH_NAME.has(character))
+            return null;
+    }
+    return value;
 }
 /**
  * OpenSSH connects to HostName but looks the host key up under HostKeyAlias. The scan must use the
  * former and every known_hosts check and write the latter, so a pin lands where ssh will find it.
+ * A HostKeyAlias is stored bare even when the connection uses a non-default port.
  */
-export function sshNames(config, rawHost) {
+export function sshNames(config, rawHost, port) {
     const scanHost = usableSshName(config.hostname) ?? rawHost;
-    const lookupHost = usableSshName(config.hostkeyalias) ?? scanHost;
-    return { scanHost, lookupHost };
+    const alias = usableSshName(config.hostkeyalias);
+    const lookupHost = alias ?? scanHost;
+    return {
+        scanHost,
+        lookupHost,
+        hostSpec: alias ?? hostSpecFor(scanHost, port),
+    };
+}
+/** A literal known_hosts host field ssh-keygen -R can remove; null for patterns and hashed fields. */
+export function removalSpecForHostField(hostField) {
+    if (hostField === '' || hostField.startsWith('|') || /\s/.test(hostField))
+        return null;
+    return /[*?!,]/.test(hostField) ? null : hostField;
 }
 /** `ssh -G` expands these already; expand a leading `~` and `%d` again for a defensive parser. */
 export function expandSshPath(value, home) {

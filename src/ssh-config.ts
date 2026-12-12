@@ -31,6 +31,15 @@ export interface SshConfig {
   readonly hostkeyalias: string | null;
   readonly userKnownHostsFiles: string[];
   readonly globalKnownHostsFiles: string[];
+  readonly knownHostsCommand: string | null;
+  readonly proxyJump: string | null;
+  readonly proxyCommand: string | null;
+}
+
+/** A config value where `none` and empty both mean "not set". */
+function optionalOption(value: string | undefined): string | null {
+  const trimmed = value?.trim() ?? '';
+  return trimmed === '' || trimmed.toLowerCase() === 'none' ? null : trimmed;
 }
 
 /** Space-separated paths; `none` disables the list. Blank and duplicate option lines are ignored. */
@@ -61,12 +70,22 @@ export function parseSshConfig(output: string): SshConfig {
     hostkeyalias: values.get('hostkeyalias')?.trim() || null,
     userKnownHostsFiles: knownHostsPaths(values.get('userknownhostsfile')),
     globalKnownHostsFiles: knownHostsPaths(values.get('globalknownhostsfile')),
+    knownHostsCommand: optionalOption(values.get('knownhostscommand')),
+    proxyJump: optionalOption(values.get('proxyjump')),
+    proxyCommand: optionalOption(values.get('proxycommand')),
   };
 }
 
+/** Characters OpenSSH refuses in a known_hosts host field. */
+const UNUSABLE_SSH_NAME = new Set(['@', '?', '*', '#', '|', "'", '"', '`', ',', '!']);
+
 /** A config-derived name is only usable when it cannot become an option or a malformed field. */
 function usableSshName(value: string | null): string | null {
-  return value !== null && value !== '' && !value.startsWith('-') && !/\s/.test(value) ? value : null;
+  if (value === null || value === '' || value.startsWith('-') || /\s/.test(value)) return null;
+  for (const character of value) {
+    if (UNUSABLE_SSH_NAME.has(character)) return null;
+  }
+  return value;
 }
 
 export interface SshNames {
@@ -74,16 +93,30 @@ export interface SshNames {
   readonly scanHost: string;
   /** The name known_hosts matches and stores: HostKeyAlias, else the scan host. */
   readonly lookupHost: string;
+  /** The known_hosts spelling for ssh-keygen -R; a HostKeyAlias is stored without a port. */
+  readonly hostSpec: string;
 }
 
 /**
  * OpenSSH connects to HostName but looks the host key up under HostKeyAlias. The scan must use the
  * former and every known_hosts check and write the latter, so a pin lands where ssh will find it.
+ * A HostKeyAlias is stored bare even when the connection uses a non-default port.
  */
-export function sshNames(config: SshConfig, rawHost: string): SshNames {
+export function sshNames(config: SshConfig, rawHost: string, port: number): SshNames {
   const scanHost = usableSshName(config.hostname) ?? rawHost;
-  const lookupHost = usableSshName(config.hostkeyalias) ?? scanHost;
-  return { scanHost, lookupHost };
+  const alias = usableSshName(config.hostkeyalias);
+  const lookupHost = alias ?? scanHost;
+  return {
+    scanHost,
+    lookupHost,
+    hostSpec: alias ?? hostSpecFor(scanHost, port),
+  };
+}
+
+/** A literal known_hosts host field ssh-keygen -R can remove; null for patterns and hashed fields. */
+export function removalSpecForHostField(hostField: string): string | null {
+  if (hostField === '' || hostField.startsWith('|') || /\s/.test(hostField)) return null;
+  return /[*?!,]/.test(hostField) ? null : hostField;
 }
 
 /** `ssh -G` expands these already; expand a leading `~` and `%d` again for a defensive parser. */

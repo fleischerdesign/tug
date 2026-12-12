@@ -5,6 +5,7 @@ import {
   hostSpecFor,
   parseSshConfig,
   parseSshTarget,
+  removalSpecForHostField,
   sshNames,
 } from '../../dist/ssh-config.js';
 
@@ -27,10 +28,30 @@ describe('ssh -G parsing', () => {
       'hostname real.example.com',
       'userknownhostsfile none',
       'globalknownhostsfile none',
+      'knownhostscommand none',
+      'proxyjump none',
+      'proxycommand none',
     ].join('\n'));
     assert.equal(parsed.hostkeyalias, null);
     assert.deepEqual(parsed.userKnownHostsFiles, []);
     assert.deepEqual(parsed.globalKnownHostsFiles, []);
+    assert.equal(parsed.knownHostsCommand, null);
+    assert.equal(parsed.proxyJump, null);
+    assert.equal(parsed.proxyCommand, null);
+  });
+
+  test('reads KnownHostsCommand and proxy options, with none and empty as unset', () => {
+    const parsed = parseSshConfig([
+      'knownhostscommand /usr/local/bin/hosts',
+      'proxyjump bastion.example.com',
+      'proxycommand ssh -W %h:%p jump.example.com',
+    ].join('\n'));
+    assert.equal(parsed.knownHostsCommand, '/usr/local/bin/hosts');
+    assert.equal(parsed.proxyJump, 'bastion.example.com');
+    assert.equal(parsed.proxyCommand, 'ssh -W %h:%p jump.example.com');
+    const empty = parseSshConfig('knownhostscommand\nproxycommand\n');
+    assert.equal(empty.knownHostsCommand, null);
+    assert.equal(empty.proxyCommand, null);
   });
 
   test('blank lines, comments and duplicate keys keep the first value', () => {
@@ -57,47 +78,82 @@ describe('ssh -G parsing', () => {
 describe('ssh scan and lookup names', () => {
   test('HostName only: scan and look up the hostname', () => {
     const config = parseSshConfig('hostname real.example.com\n');
-    assert.deepEqual(sshNames(config, 'foo'), {
+    assert.deepEqual(sshNames(config, 'foo', 22), {
       scanHost: 'real.example.com',
       lookupHost: 'real.example.com',
+      hostSpec: 'real.example.com',
     });
   });
 
-  test('HostName and HostKeyAlias: scan the hostname, look up the alias', () => {
+  test('HostName and HostKeyAlias: scan the hostname, pin the portless alias', () => {
     const config = parseSshConfig('hostname real.example.com\nhostkeyalias bar\n');
-    assert.deepEqual(sshNames(config, 'foo'), {
+    assert.deepEqual(sshNames(config, 'foo', 22), {
       scanHost: 'real.example.com',
       lookupHost: 'bar',
+      hostSpec: 'bar',
+    });
+    assert.deepEqual(sshNames(config, 'foo', 2222), {
+      scanHost: 'real.example.com',
+      lookupHost: 'bar',
+      hostSpec: 'bar',
     });
   });
 
-  test('HostKeyAlias only: scan the raw host, look up the alias', () => {
+  test('HostKeyAlias only: scan the raw host, pin the portless alias', () => {
     const config = parseSshConfig('hostkeyalias bar\n');
-    assert.deepEqual(sshNames(config, 'foo'), {
+    assert.deepEqual(sshNames(config, 'foo', 2222), {
       scanHost: 'foo',
       lookupHost: 'bar',
+      hostSpec: 'bar',
     });
   });
 
-  test('nothing set: scan and look up the raw host', () => {
+  test('nothing set: scan and look up the raw host with its port', () => {
     const config = parseSshConfig('');
-    assert.deepEqual(sshNames(config, 'foo'), {
+    assert.deepEqual(sshNames(config, 'foo', 22), {
       scanHost: 'foo',
       lookupHost: 'foo',
+      hostSpec: 'foo',
+    });
+    assert.deepEqual(sshNames(config, 'foo', 2222), {
+      scanHost: 'foo',
+      lookupHost: 'foo',
+      hostSpec: '[foo]:2222',
     });
   });
 
-  test('an option-looking hostname or alias is not used', () => {
+  test('an option-looking or malformed hostname or alias is not used', () => {
     const dashes = parseSshConfig('hostname -oProxyCommand=none\nhostkeyalias bad alias\n');
-    assert.deepEqual(sshNames(dashes, 'foo'), {
+    assert.deepEqual(sshNames(dashes, 'foo', 2222), {
       scanHost: 'foo',
       lookupHost: 'foo',
+      hostSpec: '[foo]:2222',
     });
     const spaces = parseSshConfig('hostname real example.com\nhostkeyalias -oProxyCommand=none\n');
-    assert.deepEqual(sshNames(spaces, 'foo'), {
+    assert.deepEqual(sshNames(spaces, 'foo', 22), {
       scanHost: 'foo',
       lookupHost: 'foo',
+      hostSpec: 'foo',
     });
+    const refused = parseSshConfig('hostname real.example.com\nhostkeyalias bad!alias\n');
+    assert.equal(sshNames(refused, 'foo', 22).lookupHost, 'real.example.com');
+    const wildcard = parseSshConfig('hostkeyalias bad*alias\n');
+    assert.equal(sshNames(wildcard, 'foo', 22).lookupHost, 'foo');
+  });
+});
+
+describe('known_hosts removal hints', () => {
+  test('literal host fields are removable with ssh-keygen -R', () => {
+    assert.equal(removalSpecForHostField('h.example.com'), 'h.example.com');
+    assert.equal(removalSpecForHostField('[h.example.com]:2222'), '[h.example.com]:2222');
+  });
+
+  test('patterns and hashed fields need a manual edit', () => {
+    assert.equal(removalSpecForHostField('*.example.com'), null);
+    assert.equal(removalSpecForHostField('!bad.example.com'), null);
+    assert.equal(removalSpecForHostField('h1.example.com,h2.example.com'), null);
+    assert.equal(removalSpecForHostField('|1|salt|hash'), null);
+    assert.equal(removalSpecForHostField(''), null);
   });
 });
 

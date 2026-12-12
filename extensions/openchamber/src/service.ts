@@ -45,19 +45,20 @@ import { readRoutingStatus } from '../../../src/plugin/routing-status.js';
 import { marksFromRecords } from '../../../src/jobs/marks.js';
 import { jobViewsForSessions, readJobRecords } from '../../../src/jobs/records.js';
 import {
+  assessHostKeys,
+  certificateAuthorityForHost,
   formatKnownHostsLine,
   hostKeyFingerprint,
-  hostKeyTrustAction,
-  hostKeyTrustState,
   isHostKeyFingerprint,
+  knownHostKeyForHost,
   matchHostKeyFingerprint,
   preferredHostKey,
 } from '../../../src/host-key.js';
 import {
   expandSshPath,
-  hostSpecFor,
   parseSshConfig,
   parseSshTarget,
+  removalSpecForHostField,
   sshNames,
   type SshConfig,
   type SshTarget,
@@ -351,8 +352,11 @@ async function scanHostKeys(host: string, port: number): Promise<HostKey[]> {
 }
 
 interface SshHostConfig extends SshConfig {
+  readonly resolved: boolean;
   readonly scanHost: string;
   readonly lookupHost: string;
+  readonly hostSpec: string;
+  readonly matchPort: number;
 }
 
 /** The target's effective ssh configuration, or the current defaults when `ssh -G` fails. */
@@ -373,12 +377,19 @@ async function sshHostConfig(target: SshTarget, port: number): Promise<SshHostCo
           path.join(home, '.ssh', 'known_hosts2'),
         ],
         globalKnownHostsFiles: ['/etc/ssh/ssh_known_hosts', '/etc/ssh/ssh_known_hosts2'],
+        knownHostsCommand: null,
+        proxyJump: null,
+        proxyCommand: null,
       };
+  const names = sshNames(parsed, target.host, port);
   return {
     ...parsed,
+    resolved: result.ok,
     userKnownHostsFiles: parsed.userKnownHostsFiles.map((file) => expandSshPath(file, home)),
     globalKnownHostsFiles: parsed.globalKnownHostsFiles.map((file) => expandSshPath(file, home)),
-    ...sshNames(parsed, target.host),
+    ...names,
+    // A HostKeyAlias spec is bare even on a non-default port; the matcher then uses port 22.
+    matchPort: names.hostSpec === names.lookupHost ? 22 : port,
   };
 }
 
@@ -429,16 +440,21 @@ async function probeHost(target: SshTarget, port: number): Promise<Record<string
   const keys = await scanHostKeys(config.scanHost, port);
   const key = preferredHostKey(keys);
   const fingerprint = key === null ? null : await fingerprintOf(key);
-  const knownHosts = readKnownHostsFiles([
-    ...config.userKnownHostsFiles,
-    ...config.globalKnownHostsFiles,
-  ]);
-  const state = key === null
-    ? null
-    : hostKeyTrustState(knownHosts, config.lookupHost, port, key.type, key.key);
-  const known = state?.known ?? false;
-  const changed = state?.changed ?? null;
-  const revoked = state?.revoked ?? null;
+  const files = [...config.userKnownHostsFiles, ...config.globalKnownHostsFiles];
+  const knownHosts = readKnownHostsFiles(files);
+  const assessment = assessHostKeys(knownHosts, config.lookupHost, config.matchPort, keys);
+  const known = key !== null
+    && knownHostKeyForHost(knownHosts, config.lookupHost, config.matchPort, key.key);
+  const authority = certificateAuthorityForHost(knownHosts, config.lookupHost, config.matchPort);
+  const blockReasons: string[] = [];
+  if (authority !== null) blockReasons.push(`@cert-authority ${authority.host}`);
+  if (config.knownHostsCommand !== null) blockReasons.push('KnownHostsCommand');
+  if (!config.resolved) blockReasons.push('effective ssh configuration could not be resolved');
+  if (config.proxyJump !== null) blockReasons.push('ProxyJump');
+  if (config.proxyCommand !== null) blockReasons.push('ProxyCommand');
+  const relative = files.find((file) => !path.isAbsolute(file));
+  if (relative !== undefined) blockReasons.push(`relative known_hosts path ${relative}`);
+  const trustBlocked = blockReasons.length > 0 ? blockReasons.join('; ') : null;
   const check = await runCommand('ssh', sshCommandArgs(target.target, port, 'tug-agent --version'), 10000);
   let agentVersion: string | null = null;
   let doctor: unknown = null;
@@ -456,14 +472,30 @@ async function probeHost(target: SshTarget, port: number): Promise<Record<string
   // A scanned key plus strict-host-key failure is "not trusted yet", not "unreachable".
   const hostKeyUntrusted = !check.ok && key !== null && /host key verification failed/i.test(check.stderr);
   return {
-    hostSpec: hostSpecFor(config.lookupHost, port),
+    hostSpec: config.hostSpec,
     ...(key === null
       ? { hostKey: null }
       : { hostKey: { type: key.type, fingerprint, line: key.line, known } }),
-    ...(changed === null
+    ...(assessment.known === null
       ? {}
-      : { hostKeyChanged: { type: changed.type, fingerprint: changed.fingerprint } }),
-    ...(revoked === null ? {} : { hostKeyRevoked: true }),
+      : {
+          hostKeyKnown: {
+            type: assessment.known.type,
+            fingerprint: assessment.known.fingerprint,
+            host: assessment.known.host,
+          },
+        }),
+    ...(assessment.changed === null
+      ? {}
+      : {
+          hostKeyChanged: {
+            type: assessment.changed.type,
+            fingerprint: assessment.changed.fingerprint,
+            host: assessment.changed.host,
+          },
+        }),
+    ...(assessment.revoked === null ? {} : { hostKeyRevoked: true }),
+    ...(trustBlocked === null ? {} : { trustBlocked }),
     reachable: check.ok,
     ...(hostKeyUntrusted ? { hostKeyUntrusted: true } : {}),
     agentVersion,
@@ -477,6 +509,40 @@ async function trustHost(target: SshTarget, port: number, expectedFingerprint: u
     throw new AgentError('INVALID_REQUEST', 'the SHA-256 fingerprint shown for the host key is required before trusting it');
   }
   const config = await sshHostConfig(target, port);
+  if (!config.resolved) {
+    throw new AgentError(
+      'INVALID_REQUEST',
+      `could not resolve the effective ssh configuration for ${target.target}; refusing to trust a key ssh may not see`,
+    );
+  }
+  const files = [...config.userKnownHostsFiles, ...config.globalKnownHostsFiles];
+  const relative = files.find((file) => !path.isAbsolute(file));
+  if (relative !== undefined) {
+    throw new AgentError(
+      'INVALID_REQUEST',
+      `ssh reports a relative known_hosts path (${relative}); Tug cannot verify where ssh will look up this key`,
+    );
+  }
+  if (config.proxyJump !== null || config.proxyCommand !== null) {
+    throw new AgentError(
+      'INVALID_REQUEST',
+      `ssh uses ${config.proxyJump !== null ? 'ProxyJump' : 'ProxyCommand'} for ${config.hostSpec}; Tug scans the host directly and cannot verify which machine will answer`,
+    );
+  }
+  const knownHosts = readKnownHostsFiles(files);
+  const authority = certificateAuthorityForHost(knownHosts, config.lookupHost, config.matchPort);
+  if (authority !== null) {
+    throw new AgentError(
+      'HOST_KEY_CA_MANAGED',
+      `the host key for ${config.hostSpec} is managed by @cert-authority ${authority.host}; Tug does not manage CA trust. Verify the certificate with the normal ssh tooling.`,
+    );
+  }
+  if (config.knownHostsCommand !== null) {
+    throw new AgentError(
+      'HOST_KEY_EXTERNAL_COMMAND',
+      `ssh uses KnownHostsCommand for ${config.hostSpec}; Tug does not manage command-based trust. Verify the host key with the normal ssh tooling.`,
+    );
+  }
   const keys = await scanHostKeys(config.scanHost, port);
   if (keys.length === 0) return { trusted: false, error: 'no SSH host key was returned' };
   const scanned = [];
@@ -484,29 +550,35 @@ async function trustHost(target: SshTarget, port: number, expectedFingerprint: u
   const match = matchHostKeyFingerprint(scanned, expectedFingerprint);
   if (!match.ok) throw new AgentError('HOST_KEY_MISMATCH', match.error);
   const key = match.key;
-  const spec = hostSpecFor(config.lookupHost, port);
+  const spec = config.hostSpec;
   const line = formatKnownHostsLine(spec, key.type, key.key);
   if (line === null) {
     throw new AgentError('INVALID_REQUEST', 'the scanned host key is malformed and cannot be written');
   }
-  const knownHosts = readKnownHostsFiles([
-    ...config.userKnownHostsFiles,
-    ...config.globalKnownHostsFiles,
-  ]);
-  const decision = hostKeyTrustAction(knownHosts, config.lookupHost, port, key.type, key.key);
-  if (decision.action === 'revoked') {
+  const assessment = assessHostKeys(knownHosts, config.lookupHost, config.matchPort, keys);
+  if (assessment.revoked !== null) {
     throw new AgentError(
       'HOST_KEY_REVOKED',
-      `the host key is marked @revoked in known_hosts (${decision.key.host}); it cannot be trusted until that revocation is removed`,
+      `the host key is marked @revoked in known_hosts (${assessment.revoked.host}); it cannot be trusted until that revocation is removed`,
     );
   }
-  if (decision.action === 'known') {
+  if (knownHostKeyForHost(knownHosts, config.lookupHost, config.matchPort, key.key)) {
     return { trusted: true, alreadyKnown: true, fingerprint: match.fingerprint, hostSpec: spec, line };
   }
-  if (decision.action === 'changed') {
+  if (assessment.known !== null) {
+    throw new AgentError(
+      'HOST_KEY_OTHER_PINNED',
+      `the host is already trusted with ${assessment.known.type} ${assessment.known.fingerprint} (known_hosts ${assessment.known.host}); the requested ${key.type} ${match.fingerprint} is not pinned. Remove the existing entry first if you intend to change it.`,
+    );
+  }
+  if (assessment.changed !== null) {
+    const removal = removalSpecForHostField(assessment.changed.host);
+    const instruction = removal !== null
+      ? `run ssh-keygen -R '${removal}'`
+      : 'edit the pinned known_hosts entry by hand';
     throw new AgentError(
       'HOST_KEY_CHANGED',
-      `the host key for ${spec} changed: the pinned ${decision.key.type} fingerprint is ${decision.key.fingerprint}, but the host now offers a different ${key.type} key (${match.fingerprint}); run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again`,
+      `the host key for ${spec} changed: the pinned ${assessment.changed.type} fingerprint is ${assessment.changed.fingerprint} (known_hosts ${assessment.changed.host}), but the host now offers a different ${key.type} key (${match.fingerprint}); ${instruction} on the machine that runs the service, then Check again`,
     );
   }
   const file = config.userKnownHostsFiles[0];
@@ -534,6 +606,21 @@ async function trustHost(target: SshTarget, port: number, expectedFingerprint: u
     fs.chmodSync(file, 0o600);
   } catch {
     // Windows does not implement POSIX modes.
+  }
+  let after: string;
+  try {
+    after = readKnownHostsFiles(files);
+  } catch (error) {
+    throw new AgentError(
+      'KNOWN_HOSTS_WRITE_FAILED',
+      `the host key was appended to ${file}, but ssh's known_hosts files could not be read back (${error instanceof Error ? error.message : String(error)}); check the file and its permissions`,
+    );
+  }
+  if (!knownHostKeyForHost(after, config.lookupHost, config.matchPort, key.key)) {
+    throw new AgentError(
+      'KNOWN_HOSTS_WRITE_FAILED',
+      `the host key was appended to ${file}, but ssh's known_hosts files still do not pin it for ${spec}; check the file and its permissions`,
+    );
   }
   return { trusted: true, alreadyKnown: false, fingerprint: match.fingerprint, hostSpec: spec, line };
 }

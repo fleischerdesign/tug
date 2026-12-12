@@ -31,10 +31,19 @@ export function isHostKeyFingerprint(value: unknown): value is string {
   return typeof value === 'string' && /^SHA256:[A-Za-z0-9+/]{43}$/.test(value);
 }
 
-/** The host spec OpenSSH stores for this connection; a default port stays bare. */
-function hostCandidates(host: string, port: number): string[] {
+/**
+ * The host specs a line may match. A default port stays bare. On a non-default port OpenSSH also
+ * checks a bare host pin for ordinary key lines, but not for CA or revoked markers.
+ */
+function hostCandidates(host: string, port: number, includeBare: boolean): string[] {
   const spec = port === 22 ? host : `[${host}]:${port}`;
-  return [...new Set([spec, spec.toLowerCase()])];
+  const specs = includeBare && port !== 22 ? [spec, host] : [spec];
+  const candidates = new Set<string>();
+  for (const candidate of specs) {
+    candidates.add(candidate);
+    candidates.add(candidate.toLowerCase());
+  }
+  return [...candidates];
 }
 
 /**
@@ -104,8 +113,8 @@ function hashedHostMatches(field: string, candidates: readonly string[]): boolea
   });
 }
 
-function hostFieldMatches(field: string, host: string, port: number): boolean {
-  const candidates = hostCandidates(host, port);
+function hostFieldMatches(field: string, host: string, port: number, includeBare: boolean): boolean {
+  const candidates = hostCandidates(host, port, includeBare);
   return field.startsWith('|') ? hashedHostMatches(field, candidates) : plainHostMatches(field, candidates);
 }
 
@@ -133,6 +142,8 @@ function knownHostEntry(raw: string): KnownHostEntry | null {
 }
 
 export interface PinnedHostKey {
+  /** The host field of the matching known_hosts line. */
+  readonly host: string;
   readonly type: string;
   readonly key: string;
   readonly fingerprint: string;
@@ -143,8 +154,13 @@ export function pinnedHostKeysForHost(knownHosts: string, host: string, port: nu
   const pinned: PinnedHostKey[] = [];
   for (const raw of knownHosts.split(/\r?\n/)) {
     const entry = knownHostEntry(raw);
-    if (entry === null || !hostFieldMatches(entry.hostField, host, port)) continue;
-    pinned.push({ type: entry.type, key: entry.key, fingerprint: hostKeyFingerprint(entry.key) });
+    if (entry === null || !hostFieldMatches(entry.hostField, host, port, true)) continue;
+    pinned.push({
+      host: entry.hostField,
+      type: entry.type,
+      key: entry.key,
+      fingerprint: hostKeyFingerprint(entry.key),
+    });
   }
   return pinned;
 }
@@ -172,6 +188,31 @@ export interface RevokedHostKey {
   readonly key: string;
 }
 
+export interface CertificateAuthority {
+  readonly host: string;
+  readonly type: string;
+  readonly key: string;
+}
+
+interface MarkerKey {
+  readonly host: string;
+  readonly type: string;
+  readonly key: string;
+}
+
+function markerKey(raw: string, marker: string): MarkerKey | null {
+  if (raw.length > KNOWN_HOSTS_LINE_MAX) return null;
+  const line = raw.trim();
+  if (line === '' || line.startsWith('#')) return null;
+  const fields = line.split(/\s+/);
+  if (fields.length < 4 || fields[0] !== marker) return null;
+  const host = fields[1];
+  const type = fields[2];
+  const key = fields[3];
+  if (!host || !type || !key || !KEY_BLOB.test(key)) return null;
+  return { host, type, key };
+}
+
 /**
  * A scanned key is revoked when a matching `@revoked` line names its type and blob. The host
  * field is a pattern list (`*` allowed), so one revocation can cover a whole domain.
@@ -184,19 +225,26 @@ export function revokedHostKeyForHost(
   key: string,
 ): RevokedHostKey | null {
   for (const raw of knownHosts.split(/\r?\n/)) {
-    if (raw.length > KNOWN_HOSTS_LINE_MAX) continue;
-    const line = raw.trim();
-    if (line === '' || line.startsWith('#')) continue;
-    const fields = line.split(/\s+/);
-    if (fields.length < 4 || fields[0] !== '@revoked') continue;
-    const hostField = fields[1];
-    const revokedType = fields[2];
-    const revokedKey = fields[3];
-    if (!hostField || !revokedType || !revokedKey || !KEY_BLOB.test(revokedKey)) continue;
-    if (revokedType !== type || revokedKey !== key) continue;
-    if (hostFieldMatches(hostField, host, port)) {
-      return { host: hostField, type: revokedType, key: revokedKey };
-    }
+    const entry = markerKey(raw, '@revoked');
+    if (entry === null || entry.type !== type || entry.key !== key) continue;
+    if (hostFieldMatches(entry.host, host, port, false)) return entry;
+  }
+  return null;
+}
+
+/**
+ * A matching `@cert-authority` means ssh may accept a certificate this key signs, which Tug
+ * cannot verify. The host field uses the same pattern and hashed matching as other lines.
+ */
+export function certificateAuthorityForHost(
+  knownHosts: string,
+  host: string,
+  port: number,
+): CertificateAuthority | null {
+  for (const raw of knownHosts.split(/\r?\n/)) {
+    const entry = markerKey(raw, '@cert-authority');
+    if (entry === null) continue;
+    if (hostFieldMatches(entry.host, host, port, false)) return entry;
   }
   return null;
 }
@@ -234,6 +282,44 @@ export function hostKeyTrustState(
   };
 }
 
+export interface ScannedHostKey {
+  readonly type: string;
+  readonly key: string;
+}
+
+export interface HostKeyAssessment {
+  readonly known: PinnedHostKey | null;
+  readonly revoked: RevokedHostKey | null;
+  readonly changed: PinnedHostKey | null;
+}
+
+/**
+ * Assess every scanned key against this host's pins. A pin of any offered key means the host is
+ * known; changed is only reported when no offered key is pinned but something else is.
+ */
+export function assessHostKeys(
+  knownHosts: string,
+  host: string,
+  port: number,
+  scanned: readonly ScannedHostKey[],
+): HostKeyAssessment {
+  const pinned = pinnedHostKeysForHost(knownHosts, host, port);
+  let revoked: RevokedHostKey | null = null;
+  for (const key of scanned) {
+    revoked = revokedHostKeyForHost(knownHosts, host, port, key.type, key.key);
+    if (revoked !== null) break;
+  }
+  let known: PinnedHostKey | null = null;
+  for (const key of scanned) {
+    known = pinned.find((entry) => entry.key === key.key) ?? null;
+    if (known !== null) break;
+  }
+  const changed = known === null && revoked === null && scanned.length > 0 && pinned.length > 0
+    ? pinned[0]!
+    : null;
+  return { known, revoked, changed };
+}
+
 /** The trust route's branch order: revoked wins, then an exact pin, then a changed key. */
 export function hostKeyTrustAction(
   knownHosts: string,
@@ -254,7 +340,7 @@ export function hostKeyTrustAction(
  * as a host key, and the scanned base64 blob. The scanned line's own host field is never used.
  */
 export function formatKnownHostsLine(hostSpec: string, type: string, key: string): string | null {
-  if (hostSpec === '' || hostSpec.startsWith('-') || /\s/.test(hostSpec)) return null;
+  if (hostSpec === '' || hostSpec.startsWith('-') || /[\s,!]/.test(hostSpec)) return null;
   if (!/^ssh-|^ecdsa-/.test(type) || !KEY_BLOB.test(key)) return null;
   return `${hostSpec} ${type} ${key}`;
 }
