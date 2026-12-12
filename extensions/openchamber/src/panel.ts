@@ -9,12 +9,20 @@ interface IrohHostEntry {
   addrs?: string[];
 }
 
+interface AttachmentEntry {
+  root: string;
+  roots?: Record<string, string>;
+}
+
 interface HostEntry {
   ssh?: string;
   port?: number;
   transport?: IrohHostEntry;
   tags?: string[];
   allow?: string[];
+  maxReplicas?: number;
+  replicaIdleHours?: number;
+  attachments?: Record<string, AttachmentEntry>;
 }
 
 interface HostsFile {
@@ -29,7 +37,9 @@ interface ProjectFile {
   hosts?: string[];
   requires?: string[];
   roots?: Record<string, string>;
+  rootBase?: string;
   excludes?: string[];
+  only?: string[];
   env?: Record<string, string>;
   shell?: string;
   shellArgv?: string[];
@@ -47,25 +57,69 @@ interface ConfigDocuments {
   revision: string;
 }
 
+interface ProbeResult {
+  hostKey?: { type?: string; fingerprint?: string; line?: string } | null;
+  reachable?: boolean;
+  agentVersion?: string | null;
+  doctor?: unknown;
+  error?: string;
+}
+
 const host = connectHost();
-const directory = document.querySelector<HTMLParagraphElement>('#directory')!;
+const directoryLabel = document.querySelector<HTMLParagraphElement>('#directory')!;
 const notice = document.querySelector<HTMLDivElement>('#notice')!;
 const hostsView = document.querySelector<HTMLDivElement>('#hosts')!;
+const attachmentsView = document.querySelector<HTMLDivElement>('#attachments')!;
 const hostsConfig = document.querySelector<HTMLTextAreaElement>('#hosts-config')!;
 const projectConfig = document.querySelector<HTMLTextAreaElement>('#project-config')!;
 const result = document.querySelector<HTMLPreElement>('#result')!;
-const reload = document.querySelector<HTMLButtonElement>('#reload')!;
-const save = document.querySelector<HTMLButtonElement>('#save')!;
+const reload = document.querySelector<HTMLButtonElement>('#project-reload')!;
+const saveJson = document.querySelector<HTMLButtonElement>('#save-json')!;
 const defaultDirectory = document.querySelector<HTMLInputElement>('#default-directory')!;
 const defaultStatus = document.querySelector<HTMLParagraphElement>('#default-status')!;
 const setDefault = document.querySelector<HTMLButtonElement>('#set-default')!;
 const useProjectDefault = document.querySelector<HTMLButtonElement>('#use-project-default')!;
 const clearDefault = document.querySelector<HTMLButtonElement>('#clear-default')!;
 
+const hostAlias = document.querySelector<HTMLInputElement>('#host-alias')!;
+const hostTransport = document.querySelector<HTMLSelectElement>('#host-transport')!;
+const hostTags = document.querySelector<HTMLInputElement>('#host-tags')!;
+const hostMaxReplicas = document.querySelector<HTMLInputElement>('#host-max-replicas')!;
+const hostIdleHours = document.querySelector<HTMLInputElement>('#host-idle-hours')!;
+const hostSshFields = document.querySelector<HTMLDivElement>('#host-ssh-fields')!;
+const hostIrohFields = document.querySelector<HTMLDivElement>('#host-iroh-fields')!;
+const hostSsh = document.querySelector<HTMLInputElement>('#host-ssh')!;
+const hostPort = document.querySelector<HTMLInputElement>('#host-port')!;
+const hostNode = document.querySelector<HTMLInputElement>('#host-node')!;
+const hostRelay = document.querySelector<HTMLInputElement>('#host-relay')!;
+const hostAddrs = document.querySelector<HTMLInputElement>('#host-addrs')!;
+const allowWorkspace = document.querySelector<HTMLInputElement>('#allow-workspace')!;
+const allowScratch = document.querySelector<HTMLInputElement>('#allow-scratch')!;
+const allowTransfer = document.querySelector<HTMLInputElement>('#allow-transfer')!;
+const allowAttach = document.querySelector<HTMLInputElement>('#allow-attach')!;
+const hostCheck = document.querySelector<HTMLButtonElement>('#host-check')!;
+const hostSave = document.querySelector<HTMLButtonElement>('#host-save')!;
+const hostCancel = document.querySelector<HTMLButtonElement>('#host-cancel')!;
+const hostProbe = document.querySelector<HTMLPreElement>('#host-probe')!;
+const hostTrustRow = document.querySelector<HTMLDivElement>('#host-trust-row')!;
+
+const projectMeta = document.querySelector<HTMLParagraphElement>('#project-meta')!;
+const projectRestrict = document.querySelector<HTMLInputElement>('#project-restrict')!;
+const projectHosts = document.querySelector<HTMLDivElement>('#project-hosts')!;
+const projectRequires = document.querySelector<HTMLInputElement>('#project-requires')!;
+const projectShell = document.querySelector<HTMLInputElement>('#project-shell')!;
+const projectEnvNames = document.querySelector<HTMLInputElement>('#project-env-names')!;
+const projectExcludes = document.querySelector<HTMLTextAreaElement>('#project-excludes')!;
+const projectOnly = document.querySelector<HTMLTextAreaElement>('#project-only')!;
+const projectPlan = document.querySelector<HTMLButtonElement>('#project-plan')!;
+const projectSave = document.querySelector<HTMLButtonElement>('#project-save')!;
+const projectResult = document.querySelector<HTMLPreElement>('#project-result')!;
+
 let currentDirectory: string | null = null;
 let loadVersion = 0;
 let revision: string | null = null;
-let lastDocuments: ConfigDocuments | null = null;
+let documents: ConfigDocuments | null = null;
+let editingAlias: string | null = null;
 const drafts = new Map<string, { hosts: string; project: string }>();
 
 function showNotice(message: string, tone: 'info' | 'warning' | 'error' | 'success' = 'info'): void {
@@ -92,11 +146,12 @@ function parseObject(text: string, what: string): Record<string, unknown> {
 }
 
 async function service(path: string, body: Record<string, unknown>): Promise<unknown> {
-  if (!currentDirectory) throw new Error('Open a project first.');
+  const hostRoute = path === '/host-probe' || path === '/trust-host';
+  if (!currentDirectory && !hostRoute) throw new Error('Open a project first.');
   const response = await host.serviceRequest({
     method: 'POST',
     path,
-    body: JSON.stringify({ ...body, directory: currentDirectory }),
+    body: JSON.stringify(currentDirectory === null ? body : { ...body, directory: currentDirectory }),
   });
   const parsed = JSON.parse(response.body || '{}') as { ok?: boolean; error?: { message?: string }; result?: unknown };
   if (response.status < 200 || response.status >= 300 || parsed.ok === false) {
@@ -152,148 +207,149 @@ async function saveDefault(value: string | null): Promise<void> {
     throw new Error(parsed.error?.message ?? `Tug service returned HTTP ${response.status}`);
   }
   await loadDefault();
-}
-
-function parseHosts(text: string): HostsFile {
-  const value = parseObject(text, 'Host registry');
-  if (!value.hosts || typeof value.hosts !== 'object' || Array.isArray(value.hosts)) {
-    throw new Error('Host registry needs a hosts object.');
+  if (currentDirectory === null && value !== null) {
+    currentDirectory = value;
+    directoryLabel.textContent = `Default workspace: ${value}`;
+    void load();
   }
-  return value as unknown as HostsFile;
 }
 
-function parseProject(text: string): ProjectFile {
-  const value = parseObject(text, 'Project configuration');
-  if (typeof value.name !== 'string' || !value.name) {
-    throw new Error('Project configuration needs a name.');
-  }
-  if (value.hosts !== undefined && !Array.isArray(value.hosts)) {
-    throw new Error('Project hosts must be an array when present; omit it to use every host.');
-  }
-  if (value.requires !== undefined && !Array.isArray(value.requires)) {
-    throw new Error('Project requires must be an array of host tags when present.');
-  }
-  return value as unknown as ProjectFile;
+function splitList(value: string): string[] {
+  return [...new Set(value.split(/[\n,]+/).map((entry) => entry.trim()).filter(Boolean))];
 }
 
-function eligibleHosts(documents: ConfigDocuments): string[] {
-  const all = Object.keys(documents.hosts.hosts ?? {});
-  const candidates = documents.project.hosts ?? all;
-  const requires = documents.project.requires ?? [];
-  return candidates.filter((alias) => {
-    const tags = documents.hosts.hosts?.[alias]?.tags ?? [];
-    return requires.every((tag) => tags.includes(tag));
-  });
-}
-
-function displayedHosts(documents: ConfigDocuments): string[] {
-  return documents.project.hosts ?? eligibleHosts(documents);
-}
-
-function hostProblem(documents: ConfigDocuments, alias: string): string | null {
-  const entry = documents.hosts.hosts?.[alias];
-  if (!entry) return 'missing from host registry';
-  const requires = documents.project.requires ?? [];
-  const missing = requires.filter((tag) => !(entry.tags ?? []).includes(tag));
-  return missing.length > 0 ? `does not satisfy requires: ${missing.join(', ')}` : null;
-}
-
-function endpointLabel(entry: HostEntry | undefined, problem: string | null): string {
-  if (!entry) return problem ?? 'missing from host registry';
+function endpointLabel(entry: HostEntry | undefined): string {
+  if (!entry) return 'missing';
   const endpoint = entry.transport?.kind === 'iroh'
     ? `iroh:${entry.transport.nodeId} · relay ${entry.transport.relay ?? 'n0'}`
     : entry.ssh ?? '(no endpoint)';
-  return `${endpoint}${entry.tags && entry.tags.length > 0 ? ` · ${entry.tags.join(', ')}` : ''}${entry.allow ? ` · ${entry.allow.join(', ')}` : ''}${problem ? ` · ${problem}` : ''}`;
+  const tags = entry.tags && entry.tags.length > 0 ? ` · ${entry.tags.join(', ')}` : '';
+  const allow = entry.allow === undefined ? '' : ` · allow ${entry.allow.join(', ') || 'none'}`;
+  const pool = ` · pool ${entry.maxReplicas ?? 4}/${entry.replicaIdleHours ?? 168}h`;
+  return `${endpoint}${tags}${allow}${pool}`;
 }
 
-function renderHosts(documents: ConfigDocuments): void {
+function renderHosts(): void {
   hostsView.replaceChildren();
-  const all = Object.keys(documents.hosts.hosts ?? {});
+  const all = Object.keys(documents?.hosts.hosts ?? {});
   if (all.length === 0) {
-    const note = document.createElement('p');
-    note.textContent = 'No hosts in the global registry yet.';
-    hostsView.append(note);
+    hostsView.append(Object.assign(document.createElement('p'), { textContent: 'No hosts in the global registry yet.' }));
     return;
   }
-  const displayed = displayedHosts(documents);
-  if (displayed.length === 0) {
-    const note = document.createElement('p');
-    note.textContent = documents.project.hosts !== undefined
-      ? 'project.hosts is an empty allowlist. Omit it to use every registry host.'
-      : `No host matches project.requires: ${(documents.project.requires ?? []).join(', ') || '(none)'}.`;
-    hostsView.append(note);
-    return;
-  }
-  for (const alias of displayed) {
-    const entry = documents.hosts.hosts?.[alias];
-    const problem = hostProblem(documents, alias);
-    const row = document.createElement('div');
-    row.className = 'host';
+  for (const alias of all.sort()) {
+    const entry = documents?.hosts.hosts[alias];
+    const card = document.createElement('div');
+    card.className = 'host';
     const title = document.createElement('div');
-    title.className = 'row';
+    title.className = 'spread';
     const name = document.createElement('strong');
     name.textContent = alias;
-    const ssh = document.createElement('small');
-    ssh.textContent = endpointLabel(entry, problem);
-    title.append(name, ssh);
+    const endpoint = document.createElement('small');
+    endpoint.textContent = endpointLabel(entry);
+    title.append(name, endpoint);
     const actions = document.createElement('div');
     actions.className = 'row';
-    actions.style.marginTop = '8px';
-    const allowsWorkspace = entry === undefined || entry.allow === undefined || entry.allow.includes('workspace');
-    if (entry && allowsWorkspace) {
-      for (const [label, action] of [['Status', 'status'], ['Plan', 'plan'], ['Inspect recovery', 'recovery']] as const) {
-        const button = document.createElement('button');
-        button.textContent = label;
-        button.dataset.action = action;
-        button.dataset.host = alias;
-        actions.append(button);
-      }
-    } else if (entry) {
-      const note = document.createElement('small');
-      note.textContent = 'Not allowed for workspace operations.';
-      actions.append(note);
+    actions.style.marginTop = '6px';
+    for (const [label, action, extra] of [
+      ['Check', 'check', ''],
+      ['Edit', 'edit', ''],
+      ['Remove', 'remove', 'danger'],
+    ] as const) {
+      const button = document.createElement('button');
+      button.textContent = label;
+      button.dataset.action = action;
+      button.dataset.host = alias;
+      if (extra) button.className = extra;
+      actions.append(button);
     }
-    row.append(title, actions);
-    hostsView.append(row);
+    card.append(title, actions);
+    hostsView.append(card);
   }
 }
 
-function fill(documents: ConfigDocuments, directory: string): void {
-  lastDocuments = documents;
-  const draft = drafts.get(directory);
-  revision = documents.revision;
-  hostsConfig.value = draft?.hosts ?? `${JSON.stringify(documents.hosts, null, 2)}\n`;
-  projectConfig.value = draft?.project ?? `${JSON.stringify(documents.project, null, 2)}\n`;
-  renderHosts(documents);
-  const count = Object.keys(documents.hosts.hosts ?? {}).length;
-  const explicit = documents.project.hosts;
-  const requires = documents.project.requires ?? [];
-  const eligible = eligibleHosts(documents).length;
-  const problems = (explicit ?? []).filter((alias) => hostProblem(documents, alias) !== null).length;
-  const scope = explicit === undefined
-    ? `all configured hosts (${eligible} eligible)`
-    : `${eligible} of ${explicit.length} selected`;
-  const requirement = requires.length > 0 ? ` · requires ${requires.join(', ')}` : '';
-  const attention = explicit !== undefined && explicit.length === 0
-    ? ' · hosts is empty'
-    : problems > 0
-      ? ` · ${problems} need attention`
-      : '';
-  const warning = explicit !== undefined && (explicit.length === 0 || problems > 0);
+function renderAttachments(): void {
+  attachmentsView.replaceChildren();
+  const all = documents?.hosts.hosts ?? {};
+  let count = 0;
+  for (const alias of Object.keys(all).sort()) {
+    for (const [name, attachment] of Object.entries(all[alias]?.attachments ?? {})) {
+      count += 1;
+      const line = document.createElement('div');
+      line.className = 'host';
+      const title = document.createElement('strong');
+      title.textContent = `${alias}:${name}`;
+      const root = document.createElement('small');
+      const secondaries = Object.entries(attachment.roots ?? {}).map(([rootName, path]) => `${rootName}=${path}`);
+      root.textContent = `${attachment.root}${secondaries.length > 0 ? ` · ${secondaries.join(' · ')}` : ''}`;
+      line.append(title, document.createElement('br'), root);
+      attachmentsView.append(line);
+    }
+  }
+  if (count === 0) {
+    attachmentsView.append(Object.assign(document.createElement('p'), { textContent: 'No attached sources in the host registry.' }));
+  }
+}
+
+function renderProject(): void {
+  if (!documents) return;
+  const project = documents.project;
+  projectMeta.textContent = `${documents.workspaceRoot} · scope ${project.scope ?? 'name'}${
+    project.source?.kind === 'subtree' ? ` · subtree ${project.source.path}` : ''
+  }${project.source?.kind === 'attached' ? ` · attached ${project.source.host}:${project.source.attachment}` : ''}`;
+  projectRequires.value = (project.requires ?? []).join(', ');
+  projectShell.value = project.shell ?? '';
+  projectEnvNames.value = Object.keys(project.env ?? {}).join(', ');
+  projectExcludes.value = (project.excludes ?? []).join('\n');
+  projectOnly.value = (project.only ?? []).join('\n');
+  projectRestrict.checked = project.hosts !== undefined;
+  projectHosts.replaceChildren();
+  const selected = new Set(project.hosts ?? Object.keys(documents.hosts.hosts));
+  for (const alias of Object.keys(documents.hosts.hosts).sort()) {
+    const label = document.createElement('label');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = selected.has(alias);
+    checkbox.value = alias;
+    checkbox.disabled = !projectRestrict.checked;
+    checkbox.dataset.host = alias;
+    label.append(checkbox, document.createTextNode(alias));
+    projectHosts.append(label);
+  }
+  if (Object.keys(documents.hosts.hosts).length === 0) {
+    projectHosts.append(Object.assign(document.createElement('span'), {
+      className: 'warning',
+      textContent: 'No hosts yet. Add one first.',
+    }));
+  }
+}
+
+function renderNotice(): void {
+  if (!documents) return;
+  const hosts = Object.keys(documents.hosts.hosts).length;
   const missing = panelProjectNotice(documents.configMissing);
   if (missing) {
-    // The editors are already filled with the default project and the existing host registry;
-    // saving this form creates the project file without dropping hosts used by other projects.
     showNotice(missing.message, missing.tone);
-  } else {
-    const subtree = documents.project.source?.kind === 'subtree'
-      ? ` Subtree ${documents.project.source.path}; root ${documents.workspaceRoot}.`
-      : '';
-    const shellArgv = Array.isArray(documents.project.shellArgv)
-      ? ` Shell prefix ${documents.project.shellArgv.join(' ')}.`
-      : '';
-    showNotice(`${count} host(s), ${scope}${requirement}${attention}.${subtree}${shellArgv}`, warning ? 'warning' : 'success');
+    return;
   }
+  const selected = documents.project.hosts === undefined
+    ? `all hosts (${hosts})`
+    : `${documents.project.hosts.length} selected of ${hosts}`;
+  const requires = (documents.project.requires ?? []).length > 0
+    ? ` · requires ${documents.project.requires!.join(', ')}`
+    : '';
+  showNotice(`${hosts} host(s), ${selected}${requires}.`, 'success');
+}
+
+function fill(documentsValue: ConfigDocuments, directory: string): void {
+  documents = documentsValue;
+  revision = documentsValue.revision;
+  const draft = drafts.get(directory);
+  hostsConfig.value = draft?.hosts ?? `${JSON.stringify(documentsValue.hosts, null, 2)}\n`;
+  projectConfig.value = draft?.project ?? `${JSON.stringify(documentsValue.project, null, 2)}\n`;
+  renderHosts();
+  renderAttachments();
+  renderProject();
+  renderNotice();
 }
 
 async function load(): Promise<void> {
@@ -302,67 +358,387 @@ async function load(): Promise<void> {
   const version = ++loadVersion;
   showNotice('Loading Tug configuration…');
   try {
-    const documents = await loadDocuments(active);
+    const loaded = await loadDocuments(active);
     if (currentDirectory !== active || version !== loadVersion) return;
-    fill(documents, active);
+    fill(loaded, active);
   } catch (error) {
     if (currentDirectory !== active || version !== loadVersion) return;
     revision = null;
-    lastDocuments = null;
-    const draft = drafts.get(active);
-    hostsConfig.value = draft?.hosts ?? '';
-    projectConfig.value = draft?.project ?? '';
+    documents = null;
+    hostsConfig.value = '';
+    projectConfig.value = '';
     hostsView.replaceChildren();
-    const notice = panelLoadNotice(error);
-    if (notice) {
-      showNotice(notice.message, notice.tone);
-    } else {
-      showNotice(error instanceof Error ? error.message : String(error), 'error');
-    }
+    attachmentsView.replaceChildren();
+    projectHosts.replaceChildren();
+    const noticeValue = panelLoadNotice(error);
+    showNotice(noticeValue?.message ?? (error instanceof Error ? error.message : String(error)), noticeValue?.tone ?? 'error');
   }
+}
+
+function hostFormVisible(value: boolean): void {
+  const iroh = hostTransport.value === 'iroh';
+  hostSshFields.classList.toggle('hidden', iroh);
+  hostIrohFields.classList.toggle('hidden', !iroh);
+  hostProbe.hidden = true;
+  hostTrustRow.replaceChildren();
+  if (!value) {
+    hostAlias.value = '';
+    hostTags.value = '';
+    hostMaxReplicas.value = '';
+    hostIdleHours.value = '';
+    hostSsh.value = '';
+    hostPort.value = '';
+    hostNode.value = '';
+    hostRelay.value = '';
+    hostAddrs.value = '';
+    editingAlias = null;
+    for (const checkbox of [allowWorkspace, allowScratch, allowTransfer, allowAttach]) checkbox.checked = true;
+  }
+}
+
+function loadHostIntoForm(alias: string): void {
+  const entry = documents?.hosts.hosts[alias];
+  if (!entry) return;
+  editingAlias = alias;
+  hostAlias.value = alias;
+  hostTags.value = (entry.tags ?? []).join(', ');
+  hostMaxReplicas.value = entry.maxReplicas === undefined ? '' : String(entry.maxReplicas);
+  hostIdleHours.value = entry.replicaIdleHours === undefined ? '' : String(entry.replicaIdleHours);
+  hostTransport.value = entry.transport?.kind === 'iroh' ? 'iroh' : 'ssh';
+  hostSsh.value = entry.ssh ?? '';
+  hostPort.value = entry.port === undefined ? '' : String(entry.port);
+  hostNode.value = entry.transport?.nodeId ?? '';
+  hostRelay.value = entry.transport?.relay ?? '';
+  hostAddrs.value = (entry.transport?.addrs ?? []).join(', ');
+  const allow = entry.allow === undefined ? ['workspace', 'scratch', 'transfer', 'attach'] : entry.allow;
+  allowWorkspace.checked = allow.includes('workspace');
+  allowScratch.checked = allow.includes('scratch');
+  allowTransfer.checked = allow.includes('transfer');
+  allowAttach.checked = allow.includes('attach');
+  hostFormVisible(true);
+  hostProbe.hidden = true;
+  hostTrustRow.replaceChildren();
+}
+
+function readHostForm(): { alias: string; entry: HostEntry } {
+  const alias = hostAlias.value.trim();
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(alias)) {
+    throw new Error('Alias must start with a lowercase letter or digit and contain only a-z, 0-9, dot, underscore or dash.');
+  }
+  const tags = splitList(hostTags.value);
+  const maxReplicas = hostMaxReplicas.value.trim() === '' ? undefined : Number(hostMaxReplicas.value);
+  const replicaIdleHours = hostIdleHours.value.trim() === '' ? undefined : Number(hostIdleHours.value);
+  if (maxReplicas !== undefined && (!Number.isInteger(maxReplicas) || maxReplicas < 1 || maxReplicas > 16)) {
+    throw new Error('Max replicas must be an integer between 1 and 16.');
+  }
+  if (replicaIdleHours !== undefined && (!Number.isInteger(replicaIdleHours) || replicaIdleHours < 1)) {
+    throw new Error('Idle hours must be a positive integer.');
+  }
+  const allow: string[] = [];
+  if (allowWorkspace.checked) allow.push('workspace');
+  if (allowScratch.checked) allow.push('scratch');
+  if (allowTransfer.checked) allow.push('transfer');
+  if (allowAttach.checked) allow.push('attach');
+  const base = {
+    ...(tags.length > 0 ? { tags } : {}),
+    ...(allow.length === 4 ? {} : { allow }),
+    ...(maxReplicas === undefined ? {} : { maxReplicas }),
+    ...(replicaIdleHours === undefined ? {} : { replicaIdleHours }),
+    ...(editingAlias !== null && documents?.hosts.hosts[editingAlias]?.attachments !== undefined
+      ? { attachments: documents.hosts.hosts[editingAlias]!.attachments }
+      : {}),
+  };
+  if (hostTransport.value === 'iroh') {
+    const nodeId = hostNode.value.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(nodeId)) throw new Error('An iroh node id is 64 lowercase hex characters.');
+    const relay = hostRelay.value.trim();
+    const addrs = splitList(hostAddrs.value);
+    return {
+      alias,
+      entry: {
+        ...base,
+        transport: {
+          kind: 'iroh',
+          nodeId,
+          ...(relay === '' ? {} : { relay }),
+          ...(addrs.length === 0 ? {} : { addrs }),
+        },
+      },
+    };
+  }
+  const ssh = hostSsh.value.trim();
+  if (ssh === '') throw new Error('An SSH target is required.');
+  const portValue = hostPort.value.trim();
+  const portNumber = portValue === '' ? 22 : Number(portValue);
+  if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) {
+    throw new Error('Port must be an integer between 1 and 65535.');
+  }
+  return { alias, entry: { ...base, ssh, port: portNumber } };
+}
+
+async function saveHost(): Promise<void> {
+  if (!documents) return;
+  const { alias, entry } = readHostForm();
+  const hosts = JSON.parse(JSON.stringify(documents.hosts)) as HostsFile;
+  const previous = editingAlias;
+  if (previous !== null && previous !== alias) delete hosts.hosts[previous];
+  hosts.hosts[alias] = entry;
+  const saved = await service('/hosts', {
+    hosts,
+    ...(revision ? { revision } : {}),
+  }) as ConfigDocuments;
+  if (currentDirectory !== null) fill(saved, currentDirectory);
+  hostFormVisible(false);
+  showNotice(`Host ${alias} saved.`, 'success');
+}
+
+function showProbe(value: ProbeResult, ssh: string, port: number): void {
+  const lines: string[] = [];
+  if (value.hostKey?.fingerprint) {
+    lines.push(`Host key  ${value.hostKey.type ?? 'key'} ${value.hostKey.fingerprint}`);
+  } else {
+    lines.push('Host key  not scanned');
+  }
+  lines.push(`SSH       ${value.reachable ? 'reachable' : 'not reachable from the service'}`);
+  if (value.agentVersion) lines.push(`Agent     ${value.agentVersion}`);
+  if (value.error) lines.push(`Detail    ${value.error}`);
+  if (value.doctor !== undefined) lines.push(`Doctor    ${JSON.stringify(value.doctor)}`);
+  hostProbe.hidden = false;
+  hostProbe.textContent = lines.join('\n');
+  hostTrustRow.replaceChildren();
+  if (value.hostKey?.line) {
+    const trust = document.createElement('button');
+    trust.textContent = 'Trust this host';
+    trust.addEventListener('click', () => {
+      void (async () => {
+        try {
+          const trusted = await service('/trust-host', { ssh, port }) as { fingerprint?: string; trusted?: boolean };
+          showNotice(trusted.trusted ? `Host key trusted: ${trusted.fingerprint ?? ''}` : 'Host key was not trusted.', trusted.trusted ? 'success' : 'error');
+          trust.disabled = true;
+        } catch (error) {
+          showNotice(error instanceof Error ? error.message : String(error), 'error');
+        }
+      })();
+    });
+    hostTrustRow.append(trust);
+  }
+}
+
+function renderProjectResult(value: unknown): void {
+  projectResult.hidden = false;
+  projectResult.textContent = JSON.stringify(value, null, 2);
+}
+
+function collectProject(): ProjectFile {
+  if (!documents) throw new Error('Open a project first.');
+  const project: ProjectFile = { ...documents.project };
+  project.excludes = splitList(projectExcludes.value);
+  if (documents.configMissing && project.excludes.length === 0) {
+    throw new Error('Add at least one exclude (for example .git, node_modules/ and target/) before creating the project.');
+  }
+  const only = splitList(projectOnly.value);
+  if (only.length === 0) delete project.only;
+  else project.only = only;
+  project.requires = splitList(projectRequires.value);
+  const shell = projectShell.value.trim();
+  if (shell === '') delete project.shell;
+  else project.shell = shell;
+  const names = splitList(projectEnvNames.value);
+  const env: Record<string, string> = {};
+  for (const name of names) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new Error(`Environment name ${JSON.stringify(name)} is not a valid name.`);
+    env[name] = documents.project.env?.[name] ?? '';
+  }
+  project.env = env;
+  if (projectRestrict.checked) {
+    const selected = [...projectHosts.querySelectorAll<HTMLInputElement>('input[data-host]')]
+      .filter((input) => input.checked)
+      .map((input) => input.dataset.host!)
+      .filter(Boolean);
+    project.hosts = selected;
+  } else {
+    delete project.hosts;
+  }
+  return project;
 }
 
 host.onReady((ready) => {
   applyHostReady(ready, document.documentElement);
   currentDirectory = ready.directory;
-  directory.textContent = currentDirectory ?? 'Open a project to configure Tug.';
-  void loadDefault();
-  if (currentDirectory) void load();
+  directoryLabel.textContent = currentDirectory ?? 'Open a project to configure Tug.';
+  void loadDefault().then(() => {
+    if (currentDirectory === null) {
+      const fallback = defaultDirectory.value.trim();
+      if (fallback !== '') {
+        currentDirectory = fallback;
+        directoryLabel.textContent = `Default workspace: ${fallback}`;
+        void load();
+      }
+    } else {
+      void load();
+    }
+  });
 });
 
 host.onDirectory((value) => {
   loadVersion += 1;
-  currentDirectory = value;
-  directory.textContent = value ?? 'Open a project to configure Tug.';
   result.hidden = true;
-  if (value) void load();
-  else {
-    revision = null;
-    hostsConfig.value = '';
-    projectConfig.value = '';
-    hostsView.replaceChildren();
+  if (value) {
+    currentDirectory = value;
+    directoryLabel.textContent = value;
+    void load();
+    return;
+  }
+  const fallback = defaultDirectory.value.trim();
+  if (fallback !== '') {
+    currentDirectory = fallback;
+    directoryLabel.textContent = `Default workspace: ${fallback}`;
+    void load();
+    return;
+  }
+  currentDirectory = null;
+  directoryLabel.textContent = 'Open a project to configure Tug.';
+  revision = null;
+  documents = null;
+  hostsConfig.value = '';
+  projectConfig.value = '';
+  hostsView.replaceChildren();
+  attachmentsView.replaceChildren();
+  projectHosts.replaceChildren();
+});
+
+hostTransport.addEventListener('change', () => {
+  const iroh = hostTransport.value === 'iroh';
+  hostSshFields.classList.toggle('hidden', iroh);
+  hostIrohFields.classList.toggle('hidden', !iroh);
+});
+
+projectRestrict.addEventListener('change', () => {
+  for (const input of projectHosts.querySelectorAll<HTMLInputElement>('input[data-host]')) {
+    input.disabled = !projectRestrict.checked;
   }
 });
 
-function rememberDraft(): void {
-  if (currentDirectory) {
-    drafts.set(currentDirectory, { hosts: hostsConfig.value, project: projectConfig.value });
-  }
-}
+hostCancel.addEventListener('click', () => {
+  hostFormVisible(false);
+});
 
-hostsConfig.addEventListener('input', rememberDraft);
-projectConfig.addEventListener('input', rememberDraft);
+hostCheck.addEventListener('click', () => {
+  void (async () => {
+    try {
+      const ssh = hostSsh.value.trim();
+      if (ssh === '') throw new Error('Enter an SSH target first.');
+      const port = hostPort.value.trim() === '' ? 22 : Number(hostPort.value);
+      const value = await service('/host-probe', { ssh, port }) as ProbeResult;
+      showProbe(value, ssh, port);
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : String(error), 'error');
+    }
+  })();
+});
+
+hostSave.addEventListener('click', () => {
+  void saveHost()
+    .catch((error: unknown) => showNotice(error instanceof Error ? error.message : String(error), 'error'));
+});
+
+hostsView.addEventListener('click', (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]');
+  if (!button) return;
+  const action = button.dataset.action;
+  const alias = button.dataset.host;
+  if (!action || !alias) return;
+  if (action === 'edit') {
+    loadHostIntoForm(alias);
+    return;
+  }
+  if (action === 'check') {
+    const entry = documents?.hosts.hosts[alias];
+    if (!entry) return;
+    if (entry.transport?.kind === 'iroh') {
+      showNotice('iroh hosts are trusted by their node id; the agent handshake verifies the node.', 'info');
+      return;
+    }
+    button.disabled = true;
+    void (async () => {
+      try {
+        const port = entry.port ?? 22;
+        const value = await service('/host-probe', { ssh: entry.ssh, port }) as ProbeResult;
+        showProbe(value, entry.ssh!, port);
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : String(error), 'error');
+      } finally {
+        button.disabled = false;
+      }
+    })();
+    return;
+  }
+  if (action === 'remove') {
+    if (!window.confirm(`Remove host ${alias}? Other projects that select it will fail until it is added again.`)) return;
+    void (async () => {
+      if (!documents) return;
+      const hosts = JSON.parse(JSON.stringify(documents.hosts)) as HostsFile;
+      delete hosts.hosts[alias];
+      try {
+        const saved = await service('/hosts', {
+          hosts,
+          ...(revision ? { revision } : {}),
+        }) as ConfigDocuments;
+        if (currentDirectory !== null) fill(saved, currentDirectory);
+        showNotice(`Host ${alias} removed.`, 'success');
+      } catch (error) {
+        showNotice(error instanceof Error ? error.message : String(error), 'error');
+      }
+    })();
+  }
+});
+
+projectPlan.addEventListener('click', () => {
+  void (async () => {
+    try {
+      const project = collectProject();
+      if (!documents) return;
+      const alias = projectRestrict.checked
+        ? projectHosts.querySelector<HTMLInputElement>('input[data-host]:checked')?.dataset.host
+        : Object.keys(documents.hosts.hosts).sort()[0];
+      if (!alias) throw new Error('Select a host first.');
+      const value = await service('/plan', { host: alias, excludes: project.excludes ?? [] });
+      renderProjectResult(value);
+      showNotice(`Plan checked on ${alias}.`, 'success');
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : String(error), 'error');
+    }
+  })();
+});
+
+projectSave.addEventListener('click', () => {
+  void (async () => {
+    try {
+      const project = collectProject();
+      const saved = await service('/project', {
+        project,
+        ...(revision ? { revision } : {}),
+      }) as ConfigDocuments;
+      if (currentDirectory !== null) fill(saved, currentDirectory);
+      showNotice('Project configuration saved. Nothing was written to the repository.', 'success');
+    } catch (error) {
+      showNotice(error instanceof Error ? error.message : String(error), 'error');
+    }
+  })();
+});
+
 reload.addEventListener('click', () => {
   void loadDefault();
   void load();
 });
+
 setDefault.addEventListener('click', () => {
   void saveDefault(defaultDirectory.value.trim() || null)
     .then(() => showNotice('Default workspace saved.', 'success'))
     .catch((error: unknown) => showNotice(error instanceof Error ? error.message : String(error), 'error'));
 });
 useProjectDefault.addEventListener('click', () => {
-  const project = lastDocuments?.workspaceRoot ?? currentDirectory;
+  const project = documents?.workspaceRoot ?? currentDirectory;
   if (!project) {
     showNotice('Open a project first.', 'error');
     return;
@@ -376,49 +752,34 @@ clearDefault.addEventListener('click', () => {
     .then(() => showNotice('Default workspace cleared.', 'success'))
     .catch((error: unknown) => showNotice(error instanceof Error ? error.message : String(error), 'error'));
 });
-save.addEventListener('click', () => {
-  void (async () => {
-    const active = currentDirectory;
-    if (!active) {
-      showNotice('Open a project first.', 'error');
-      return;
-    }
-    try {
-      const hosts = parseHosts(hostsConfig.value);
-      const project = parseProject(projectConfig.value);
-      const saved = await service('/config', {
-        hosts,
-        project,
-        ...(revision ? { revision } : {}),
-      }) as ConfigDocuments;
-      if (currentDirectory !== active) return;
-      drafts.delete(active);
-      fill(saved, active);
-      showNotice('Local Tug configuration saved. Nothing was written to the repository.', 'success');
-    } catch (error) {
-      if (currentDirectory !== active) return;
-      showNotice(error instanceof Error ? error.message : String(error), 'error');
-    }
-  })();
+
+hostsConfig.addEventListener('input', () => {
+  if (currentDirectory) drafts.set(currentDirectory, { hosts: hostsConfig.value, project: projectConfig.value });
+});
+projectConfig.addEventListener('input', () => {
+  if (currentDirectory) drafts.set(currentDirectory, { hosts: hostsConfig.value, project: projectConfig.value });
 });
 
-hostsView.addEventListener('click', (event) => {
-  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]');
-  if (!button) return;
-  const action = button.dataset.action;
-  const alias = button.dataset.host;
-  if (!action || !alias) return;
-  button.disabled = true;
-  showNotice(`${action} on ${alias}…`);
+saveJson.addEventListener('click', () => {
   void (async () => {
     try {
-      const path = action === 'status' ? '/status' : action === 'plan' ? '/plan' : '/recovery';
-      showResult(await service(path, { host: alias }));
-      showNotice(`${action} completed.`, 'success');
+      const parsedHosts = parseObject(hostsConfig.value, 'Host registry') as unknown as HostsFile;
+      const parsedProject = parseObject(projectConfig.value, 'Project configuration') as unknown as ProjectFile;
+      if (!parsedHosts.hosts || typeof parsedHosts.hosts !== 'object' || Array.isArray(parsedHosts.hosts)) {
+        throw new Error('Host registry needs a hosts object.');
+      }
+      if (typeof parsedProject.name !== 'string' || !parsedProject.name) {
+        throw new Error('Project configuration needs a name.');
+      }
+      const saved = await service('/config', {
+        hosts: parsedHosts,
+        project: parsedProject,
+        ...(revision ? { revision } : {}),
+      }) as ConfigDocuments;
+      if (currentDirectory !== null) fill(saved, currentDirectory);
+      showNotice('Local Tug configuration saved. Nothing was written to the repository.', 'success');
     } catch (error) {
       showNotice(error instanceof Error ? error.message : String(error), 'error');
-    } finally {
-      button.disabled = false;
     }
   })();
 });

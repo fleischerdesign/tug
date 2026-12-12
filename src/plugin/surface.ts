@@ -26,7 +26,7 @@
  *
  * Codes are existing controller or agent codes. No code is invented here.
  *
- * There is no `tug_projects` tool in 0.20.0; a later slice that adds one adds its rows here too.
+ * There is no `tug_projects` tool; a later slice that adds one adds its rows here too.
  */
 
 export type SurfaceTool =

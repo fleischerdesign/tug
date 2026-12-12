@@ -52,6 +52,39 @@ export function serviceHeartbeatPath(env: NodeJS.ProcessEnv = process.env): stri
   return path.join(runtimeStateDir(env), 'service.json');
 }
 
+/**
+ * The plugin resolves the project configuration with `TUG_CONFIG_DIR` if the user set it. The
+ * service is started by OpenChamber, which does not inherit that variable, so the plugin writes
+ * its resolved directory here and the service reads it before touching configuration. Both then
+ * edit and read the same files.
+ */
+export function configPointerPath(env: NodeJS.ProcessEnv = process.env): string {
+  return path.join(runtimeStateDir(env), 'config.json');
+}
+
+export function readConfigPointer(env: NodeJS.ProcessEnv = process.env): string | null {
+  try {
+    const value = readJsonFile(configPointerPath(env));
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
+    const record = value as Record<string, unknown>;
+    if (record.version !== 1 || typeof record.configDir !== 'string' || !path.isAbsolute(record.configDir)) {
+      return null;
+    }
+    return path.resolve(record.configDir);
+  } catch {
+    return null;
+  }
+}
+
+export function writeConfigPointer(configDir: string, env: NodeJS.ProcessEnv = process.env): void {
+  ensurePrivateDir(runtimeStateDir(env));
+  writeJsonAtomic(configPointerPath(env), {
+    version: 1,
+    configDir: path.resolve(configDir),
+    updatedAt: Date.now(),
+  });
+}
+
 export function readRuntimePointer(env: NodeJS.ProcessEnv = process.env): RuntimePointer | null {
   try {
     const value = readJsonFile(runtimePointerPath(env));

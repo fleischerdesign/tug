@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tug</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 4px 6px 6px;
+      font: 12px/1.4 var(--oc-font, system-ui, sans-serif);
+      color: var(--oc-foreground, #ddd);
+      background: transparent;
+      overflow: hidden;
+    }
+    .row { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding: 1px 0; }
+    .row .label { flex: 0 0 auto; color: var(--oc-foreground, #ddd); }
+    .row .value { margin-inline-start: auto; color: var(--oc-muted, #888); text-align: end; overflow-wrap: anywhere; }
+    .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--oc-muted, #888); flex: 0 0 auto; }
+    .dot.success { background: var(--oc-success, #5ecb8b); }
+    .dot.warning { background: var(--oc-warning, #e5b567); }
+    .dot.error { background: var(--oc-error, #ef6666); }
+    .dot.info { background: var(--oc-info, #6aa9ef); }
+    .note { color: var(--oc-muted, #888); padding: 2px 0; overflow-wrap: anywhere; }
+    .note.warning { color: var(--oc-warning-text, #e5b567); }
+    .note.error { color: var(--oc-error-text, #ef6666); }
+    .head { display: flex; align-items: center; gap: 8px; margin-top: 5px; color: var(--oc-muted, #888); font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+    .head::after { content: ""; flex: 1; height: 1px; background: var(--oc-border, #333); opacity: .6; }
+    .job { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 8px; padding: 3px 0; border-top: 1px solid var(--oc-border, #333); }
+    .job:first-of-type { border-top: 0; }
+    .job .command { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .job .meta { grid-column: 2 / 4; color: var(--oc-muted, #888); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .job .state { color: var(--oc-muted, #888); font-size: 11px; }
+    button { border: 1px solid var(--oc-border, #333); background: var(--oc-muted-surface, #222); color: inherit; border-radius: 5px; padding: 2px 6px; font: inherit; cursor: pointer; }
+    button:hover { background: var(--oc-hover, #333); }
+    .actions { display: flex; justify-content: flex-end; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div id="body"></div>
+  <script src="./main.js"></script>
+</body>
+</html>

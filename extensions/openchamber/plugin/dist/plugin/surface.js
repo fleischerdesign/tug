@@ -26,7 +26,7 @@
  *
  * Codes are existing controller or agent codes. No code is invented here.
  *
- * There is no `tug_projects` tool in 0.20.0; a later slice that adds one adds its rows here too.
+ * There is no `tug_projects` tool; a later slice that adds one adds its rows here too.
  */
 const TARGET_REQUIRED_ALTERNATIVE = 'This chat has no project workspace. Run `tug init` or call `tug_init` in the project, pass target="scratch" for remote-only execution, or open a project / set a default workspace.';
 const CONFIG_MISSING_ALTERNATIVE = 'no Tug project is selected; run `tug_init` or open a project';

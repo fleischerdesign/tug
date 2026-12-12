@@ -20,9 +20,10 @@ Then:
 - In OpenCode without OpenChamber: install the `@fleischerdesign/tug` npm package and add
   `@fleischerdesign/tug/plugin` to the plugin list.
 
-The extension contributes the Tug OpenCode plugin, native tool cards/tables, a project
-configuration panel, and a read-only Work Status section. It is a normal runtime extension, does not
-patch OpenChamber or OpenCode, and does not require Nix.
+The extension contributes the Tug OpenCode plugin, native tool cards/tables, a guided host and
+project panel, a session-aware Work Status section, sidebar marks for live jobs, and an agent
+skill. It is a normal runtime extension, does not patch OpenChamber or OpenCode, and does not
+require Nix.
 
 ## Configuration
 
@@ -34,15 +35,21 @@ $XDG_CONFIG_HOME/tug/
   workspaces/<project-id>.json
 ```
 
-Use `tug init --host workstation --ssh philipp@10.10.100.20`, `tug init --host workstation`
-(an existing alias) or edit both documents in the extension panel. `tug_init` can create the
-project file from the existing registry without a new target. Nothing is written to the
-repository. The panel refuses a stale save and a host removal that another project still selects. The panel is the configuration and observability surface;
-the agent runs work through the tools. `tug_run` synchronizes first when needed, so there is no
-user-facing sync toggle. A chat without a project uses OpenChamber's internal chat-data directory; the
-status section then uses the configured default workspace (`tug default <project-dir>`) and names it,
-or shows “no project selected” when none is set. A real unconfigured project gets a short hint that the
-legacy `tug.json` is not required.
+Use the panel's host form (SSH or iroh, tags, `allow`, pool limits) and project form; it writes the
+same files as `tug init` and never the repository. The host form can scan the SSH host key and show
+its SHA-256 fingerprint; *Trust this host* appends that key to `~/.ssh/known_hosts` only after the
+confirmation. Raw JSON remains under *Advanced*. `tug_init` can create the project file from the
+existing registry without a new target. The panel refuses a stale save and a host removal that
+another project still selects. The agent runs work through the tools; `tug_run` synchronizes first
+when needed, so there is no user-facing sync toggle. A chat without a project uses OpenChamber's
+internal chat-data directory; the status section then uses the configured default workspace
+(`tug default <project-dir>`) and names it, or shows “no project selected” when none is set. A real
+unconfigured project gets a short hint that the legacy `tug.json` is not required.
+
+The Work Status section is a frame, so it knows the chat's session. It shows the pool rows and the
+jobs of that session, plus its child sessions' jobs when the `sessions` capability is granted. The
+empty state with no host opens the panel; with hosts but no project it names `tug_init`, which the
+agent can run. A sidebar mark shows one live job per session; it disappears when the job ends.
 
 ## Agent workflow
 
@@ -51,10 +58,17 @@ legacy `tug.json` is not required.
 - `tug_run` is the normal execution tool: it synchronizes, runs, and returns a compact result.
 - `tug_hosts` lists aliases and tags; `tug_run` accepts `host: "auto"` with tags.
 - `tug_jobs` lists the session's background jobs; `tug_job_status` and `tug_job_cancel` inspect
-  and cancel them.
+  and cancel them. The agent ends its turn while a background job runs; the terminal record wakes
+  the owning session.
 - `tug_sync` remains for explicit plan/apply review and destructive changes.
 - `tug_run` with `sync: "never"` is the low-level no-sync variant. The model-facing `tug_exec`
   tool was removed in 0.16.3; the CLI keeps `tug exec` as an alias.
+- The packaged skill describes the flow between tools (first run, `host=auto`, background,
+  worktrees, attached source, artifacts); each tool description keeps its own contract.
+- A git worktree of the same repository shares the project file and gets its own workspace and
+  replica pool; it needs no second `tug_init`.
+- Attached sources are registered with the human-only `tug attach` commands and listed in the
+  panel. They are never copied or synchronized.
 
 ## Background jobs
 
@@ -90,6 +104,23 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
 - `tug_fetch` evaluates `edit` and, outside the project, `external_directory`.
 - Status and sync planning are read-only.
 - A configured SSH host is a trust declaration; permissions are not a remote sandbox.
+- 0.21.0 adds the `sessions` capability, sidebar `marks`, the packaged `skills`, and
+  `ssh-keyscan`/`ssh-keygen` to the service's declared `exec` scope. That is one re-approval; until
+  it is granted the extension is inactive and the plugin stays out of the managed OpenCode config.
+- The host-key flow never accepts a key silently: the panel shows the scanned SHA-256 fingerprint
+  and only the *Trust this host* click appends it to `known_hosts`.
+- A panel or Work Status service does not inherit `SSH_AUTH_SOCK`. An SSH probe can therefore fail
+  while an agent job, whose request carries the socket, succeeds. The panel reports the probe
+  separately and does not block the host on it.
+
+## Surfaces and limits
+
+- The Work Status section runs only while the panel is shown and the section is expanded. Marks
+  cover the ambient view and are not drawn in VS Code, on the phone, or in isolated spaces.
+- Marks cover jobs the detached supervisor owns; a job started while the service was unavailable
+  lives in plugin storage and has no mark.
+- The panel is a convenience over the CLI. `--id` binding, `scope:"name"`, `--adopt`,
+  `--accept-root`, workspace removal and agent installation stay CLI-only.
 
 ## Build
 

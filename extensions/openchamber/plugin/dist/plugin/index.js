@@ -2,14 +2,14 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { hostAllows, createProjectFromRegistry, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
+import { configDirOf, hostAllows, createProjectFromRegistry, loadHostsOnlyConfig, loadSessionConfig, workspaceLabel } from '../config.js';
 import { parseDurationMs } from '../duration.js';
 import { agentPathOverride, assertNoRemovedEnvironment } from '../env.js';
 import { TugError, friendlyErrorMessage } from '../errors.js';
 import { HostUnreachableError, hostViews, probeHost, resolveHost, selectHost, withProbes } from '../hosts.js';
 import { assertRelativePath } from '../paths.js';
 import { inspectProcesses, unavailableProcessReport } from '../processes.js';
-import { configuredStateRoot } from '../jobs/paths.js';
+import { configuredStateRoot, writeConfigPointer } from '../jobs/paths.js';
 import { createFileScanCacheStore } from '../protocol/scan-cache.js';
 import { emptyScanStats } from '../protocol/workspace.js';
 import { commandLabelOf, exitLabelOf, stateLabelOf, targetLabelOf } from '../labels.js';
@@ -539,6 +539,14 @@ export default {
     id: 'tug',
     async setup(ctx, options = {}) {
         assertNoRemovedEnvironment();
+        try {
+            // The service is started without this process's environment; the pointer keeps both on the
+            // directory the plugin actually reads.
+            writeConfigPointer(configDirOf());
+        }
+        catch {
+            // The pointer is an optimization; a read-only temp directory must not break the plugin.
+        }
         const scanOptions = scanCacheOptionsFor();
         const connect = options.connect ?? connectHost;
         const connectAttachment = options.connectAttached ?? connectAttached;
