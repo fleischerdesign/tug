@@ -347,7 +347,10 @@ export function attachedSurfaceInstruction(values) {
     const rootText = roots.length === 0
         ? ''
         : ` Secondary roots: ${roots.map((entry) => `${entry.name}=${entry.root} (keys tug:${values.host}/${values.attachment ?? '<attachment>'}@${entry.name}/...)`).join(', ')}.`;
-    return `This project is attached: its files live on ${values.host} at ${values.root}. Relative paths and paths under ${values.directory} mean that remote tree for ${remoteNative.join(', ')}, even if a local file exists. Exceptions stay local: .opencode/, opencode.json(c), AGENTS.md and CLAUDE.md in the project root. Any other absolute path is local to the controller host. shell runs remotely in the project; set workdir outside the project to run locally.${rootText} One command runs on one host: never mix local and project paths in one command; move files with tug_upload/tug_download. Remote shell has only the declared environment. The remote shell has no PATH unless the project declares env.PATH. No LSP; session undo does not restore remote files. Every result starts with its host. Attached surface: ${surface}.`;
+    const shellText = values.shellArgv === undefined
+        ? ''
+        : ` shell runs as ${values.shellArgv.join(' ')} plus the command.`;
+    return `This project is attached: its files live on ${values.host} at ${values.root}. Relative paths and paths under ${values.directory} mean that remote tree for ${remoteNative.join(', ')}, even if a local file exists. Exceptions stay local: .opencode/, opencode.json(c), AGENTS.md and CLAUDE.md in the project root. Any other absolute path is local to the controller host. shell runs remotely in the project; set workdir outside the project to run locally.${shellText}${rootText} One command runs on one host: never mix local and project paths in one command; move files with tug_upload/tug_download. Remote shell has only the declared environment. The remote shell has no PATH unless the project declares env.PATH. No LSP; session undo does not restore remote files. Every result starts with its host. Attached surface: ${surface}.`;
 }
 function isNativeTool(tool) {
     return tool === 'read' || tool === 'write' || tool === 'edit' || tool === 'glob'

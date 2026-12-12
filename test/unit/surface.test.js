@@ -243,6 +243,18 @@ describe('surface table integrity', () => {
     assert.ok(instruction.includes('UNSUPPORTED_CAPABILITY'));
   });
 
+  test('the attached instruction names the shell argv prefix', () => {
+    const values = {
+      host: 'worker',
+      root: '/remote/tree',
+      directory: '/workspace/project',
+      shellArgv: ['bash', '-lc'],
+    };
+    const instruction = attachedSurfaceInstruction(values);
+    assert.ok(instruction.length <= 2000, `instruction is ${instruction.length} characters`);
+    assert.match(instruction, /shell runs as bash -lc plus the command/);
+  });
+
   test('the attached instruction names secondary roots and their permission keys', () => {
     const values = {
       host: 'worker',

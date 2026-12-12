@@ -26,7 +26,7 @@ import type { HostTransport, IrohTransport } from './protocol/transport.js';
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
 const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours', 'attachments']);
 const IROH_KEYS = new Set(['kind', 'nodeId', 'relay', 'addrs']);
-const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'only', 'env', 'shell', 'source', 'search']);
+const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'only', 'env', 'shell', 'shellArgv', 'source', 'search']);
 const DEFAULTS_KEYS = new Set(['version', 'directory']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh']);
 const CONFIG_VERSION = 1;
@@ -101,6 +101,19 @@ export interface ExcludeMatcher {
 }
 
 export type Shell = 'bash' | 'sh' | 'dash' | 'zsh';
+export const DEFAULT_SHELL_ARGV: readonly string[] = ['bash', '-c'];
+
+/** The legacy scalar maps to one argv prefix. */
+export function shellArgvFor(shell: Shell): string[] {
+  return [shell, '-c'];
+}
+
+export function isDefaultShellArgv(value: readonly string[] | undefined): boolean {
+  return value === undefined
+    || (value.length === DEFAULT_SHELL_ARGV.length
+      && value.every((entry, index) => entry === DEFAULT_SHELL_ARGV[index]));
+}
+
 export type HostOperation = 'workspace' | 'scratch' | 'transfer' | 'attach';
 const HOST_OPERATIONS: readonly HostOperation[] = ['workspace', 'scratch', 'transfer', 'attach'];
 
@@ -119,6 +132,8 @@ export interface WorkspaceConfig {
   readonly only: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly shell: Shell;
+  /** argv prefix; the command is appended as one final argument. */
+  readonly shellArgv?: readonly string[];
   readonly projectId?: string;
   /** Where this effective workspace came from; shown to the model and the panel. */
   readonly source?: 'project' | 'default' | 'scratch';
@@ -197,7 +212,8 @@ export interface ProjectConfigFile {
   /** Literal, anchored include prefixes. Absent and empty are the same unrestricted set. */
   readonly only?: string[];
   readonly env: Record<string, string>;
-  readonly shell: Shell;
+  readonly shell?: Shell;
+  readonly shellArgv?: readonly string[];
   readonly source?: ProjectSource;
   readonly search?: SearchConfig;
 }
@@ -614,6 +630,7 @@ export function loadHostsOnlyConfig(directory: string = process.cwd(), options: 
     only: [],
     env: {},
     shell: 'bash',
+    shellArgv: [...DEFAULT_SHELL_ARGV],
     projectId: paths.projectId,
   };
 }
@@ -1050,7 +1067,7 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
     excludes: [...project.excludes],
     ...(project.only === undefined ? {} : { only: [...project.only] }),
     env: { ...project.env },
-    shell: project.shell,
+    ...(project.shell === undefined ? {} : { shell: project.shell }),
   };
 
   validateProjectSelection(projectConfig, hosts, paths);
@@ -1294,7 +1311,9 @@ export async function createProjectFromRegistry(
     excludes,
     ...(normalizedOnly.length === 0 ? {} : { only: normalizedOnly }),
     env: { ...(sourceProject?.env ?? {}) },
-    shell: sourceProject?.shell ?? 'bash',
+    ...(sourceProject?.shellArgv === undefined
+      ? { shell: sourceProject?.shell ?? 'bash' }
+      : { shellArgv: [...sourceProject.shellArgv] }),
     ...(target.subtree === undefined ? {} : { source: { kind: 'subtree', path: target.subtree } }),
   };
   const project = parseProjectConfig(draft, paths.projectFile, name);
@@ -1514,7 +1533,10 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
       excludes: [],
       only: [],
       env: project.env,
-      shell: project.shell,
+      shell: project.shell ?? 'bash',
+      shellArgv: project.shellArgv === undefined
+        ? shellArgvFor(project.shell ?? 'bash')
+        : [...project.shellArgv],
       projectId: paths.projectId,
       source: 'project',
       attached: { host: source.host, attachment: source.attachment, root: attachment.root },
@@ -1579,7 +1601,10 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
     excludes: project.excludes,
     only: project.only ?? [],
     env: project.env,
-    shell: project.shell,
+    shell: project.shell ?? 'bash',
+    shellArgv: project.shellArgv === undefined
+      ? shellArgvFor(project.shell ?? 'bash')
+      : [...project.shellArgv],
     projectId: paths.projectId,
     source: 'project',
     ...(subtree === undefined ? {} : { subtree }),
@@ -1779,6 +1804,11 @@ function parseProjectConfig(value: unknown, file: string, nameFallback: string):
       throw new TugError('config-invalid', 'project.source.kind must be "attached" or "subtree"');
     }
   }
+  const shell = top.shell === undefined ? undefined : readShell(top);
+  const shellArgv = top.shellArgv === undefined ? undefined : readShellArgv(top);
+  if (shell !== undefined && shellArgv !== undefined) {
+    throw new TugError('config-invalid', 'project.shell and project.shellArgv are mutually exclusive');
+  }
   return {
     version,
     name,
@@ -1790,7 +1820,8 @@ function parseProjectConfig(value: unknown, file: string, nameFallback: string):
     excludes: readExcludes(top),
     ...(top.only === undefined ? {} : { only: normalizeOnly(top.only, 'project.only') }),
     env: readEnv(top),
-    shell: readShell(top),
+    ...(shell === undefined ? {} : { shell }),
+    ...(shellArgv === undefined ? {} : { shellArgv }),
     ...(source === undefined ? {} : { source }),
     ...(top.search === undefined ? {} : { search: readSearch(top.search, 'project.search') }),
   };
@@ -2136,11 +2167,34 @@ function readEnv(top: Record<string, unknown>): Record<string, string> {
 }
 
 function readShell(top: Record<string, unknown>): Shell {
-  const shellValue = top.shell === undefined ? 'bash' : requireString(top, 'shell', 'top-level');
+  const shellValue = requireString(top, 'shell', 'top-level');
   if (!SHELLS.has(shellValue)) {
     throw new TugError('config-invalid', `shell ${JSON.stringify(shellValue)} must be one of ${[...SHELLS].join(', ')}`);
   }
   return shellValue as Shell;
+}
+
+function readShellArgv(top: Record<string, unknown>): string[] {
+  const value = top.shellArgv;
+  if (!Array.isArray(value)) {
+    throw new TugError('config-invalid', 'project.shellArgv must be an array of strings');
+  }
+  if (value.length === 0) {
+    throw new TugError('config-invalid', 'project.shellArgv must have at least one element');
+  }
+  const argv = value.map((entry, index) => {
+    if (typeof entry !== 'string') {
+      throw new TugError('config-invalid', `project.shellArgv[${index}] must be a string`);
+    }
+    if (entry.includes('\0')) {
+      throw new TugError('config-invalid', `project.shellArgv[${index}] must not contain NUL`);
+    }
+    return entry;
+  });
+  if (argv[0]!.length === 0) {
+    throw new TugError('config-invalid', 'project.shellArgv[0] must not be empty');
+  }
+  return argv;
 }
 
 function readSearch(value: unknown, where: string): SearchConfig {

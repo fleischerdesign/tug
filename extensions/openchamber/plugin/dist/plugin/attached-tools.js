@@ -450,6 +450,7 @@ export async function installAttachedTools(ctx, runtime) {
             root: session.target.root,
             directory: session.directory,
             attachment: session.target.attachment,
+            shellArgv: session.config.shellArgv ?? [session.config.shell, '-c'],
             roots: Object.entries(session.target.roots)
                 .sort(([left], [right]) => left.localeCompare(right))
                 .map(([name, root]) => ({ name, root })),
@@ -793,13 +794,14 @@ export async function installAttachedTools(ctx, runtime) {
             }
             const cwd = route.relative === '.' ? undefined : route.relative;
             const rootPath = attachedRootPath(session.target, route.root);
+            const argv = [...(session.config.shellArgv ?? [session.config.shell, '-c']), command];
             const metadata = {
                 workspace: session.config.name,
                 host: session.host.alias,
                 attachment: session.target.attachment,
                 ...(route.root === undefined ? {} : { root: route.root }),
                 rootPath,
-                argv: [session.config.shell, '-c', command],
+                argv,
                 cwd: cwd ?? '.',
             };
             await runtime.assertPermission(ctx, context, 'tug.run', [JSON.stringify(metadata)], metadata, [JSON.stringify(metadata)]);
@@ -812,21 +814,43 @@ export async function installAttachedTools(ctx, runtime) {
                 if (runtime.startBackground === undefined) {
                     throw new AgentError('SUPERVISOR_UNAVAILABLE', 'the attached background job path is not configured; retry after the plugin reloads', true);
                 }
-                const record = await runtime.startBackground({
+                const start = (root, workdir) => runtime.startBackground({
                     session,
                     context,
-                    argv: [session.config.shell, '-c', command],
-                    ...(cwd === undefined ? {} : { cwd }),
-                    ...(route.root === undefined ? {} : { root: route.root }),
+                    argv,
+                    ...(workdir === undefined ? {} : { cwd: workdir }),
+                    ...(root === undefined ? {} : { root }),
                     env: session.config.env,
                     ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout } : {}),
                 });
+                let record;
+                try {
+                    record = await start(route.root, cwd);
+                }
+                catch (error) {
+                    if (!(error instanceof AgentError) || error.code !== 'PATH_UNSAFE' || typeof error.details.resolved !== 'string') {
+                        throw error;
+                    }
+                    // One follow-up for a workdir that resolves into another registered root. The second
+                    // start has no catch of its own; a second PATH_UNSAFE goes to the job/status.
+                    const retryRoot = typeof error.details.resolvedRoot === 'string' ? error.details.resolvedRoot : undefined;
+                    const retryCwd = error.details.resolved;
+                    const retryMetadata = {
+                        ...metadata,
+                        ...(retryRoot === undefined ? { root: undefined } : { root: retryRoot }),
+                        rootPath: attachedRootPath(session.target, retryRoot),
+                        cwd: retryCwd,
+                    };
+                    await runtime.assertPermission(ctx, context, 'tug.run', [JSON.stringify(retryMetadata)], retryMetadata, [JSON.stringify(retryMetadata)]);
+                    await runtime.assertPermission(ctx, context, 'shell', [command], retryMetadata, [command]);
+                    record = await start(retryRoot, retryCwd);
+                }
                 const notice = `Background job ${record.jobId} started; fetch its output with tug_job_status jobId=${record.jobId}`;
                 return tagged(withNativeOutput(native, { content: notice, metadata: { jobId: record.jobId, background: true } }, { output: notice, exitCode: null, wallTimeSeconds: 0 }), session, 'attached');
             }
             const client = await clientFor(session, context);
             const run = (root, workdir) => execAttached(client, session.target, {
-                argv: [session.config.shell, '-c', command],
+                argv,
                 ...(workdir === undefined ? {} : { cwd: workdir }),
                 ...(root === undefined ? {} : { root }),
                 env: session.config.env,

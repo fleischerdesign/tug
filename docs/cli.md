@@ -124,7 +124,9 @@ exits 6 without running a command when the replica would change; `--sync never` 
 escape hatch when the caller knows the replica is current.
 A never run claims an existing replica only (`createDerived:false`), using owner affinity then most
 recent use, so it cannot land in a fresh empty derived tree; replica 0 still serves an adopted or
-never-synced workspace. A background `sync:"never"` job does no source scan/upload: it pins the
+never-synced workspace. Without a declared `env.PATH`, a managed exec uses the agent fallback
+`/usr/local/bin:/usr/bin:/bin`; a request/project `PATH` replaces it completely. `LANG=C.UTF-8`
+and `TZ=UTC` are fallback defaults and are overridden the same way. A background `sync:"never"` job does no source scan/upload: it pins the
 current committed snapshot and the supervisor materializes it under the current policy on whichever
 replica it claims, deleting managed files that are not in the pinned set. Entries excluded by the
 current policy are removed from that materialized manifest and are never written or deleted, so a
@@ -314,7 +316,9 @@ the repository-relative path as `subtree`; the human output prints
 
 In an attached project `tug status` does not probe a managed root. It reports `kind: "attached"`,
 `state: "ATTACHED"`, the remote root, `rootIdentity`, the identity comparison and the free/total
-space. `--json` carries the same object. `--processes` is not applicable and reports
+space. `--json` carries the same object. A non-default attached shell prefix is shown as
+`shellArgv` in the same status view; the attached native shell runs `[...shellArgv, command]`
+(default `["bash","-c"]`). `--processes` is not applicable and reports
 `processes: unavailable (attached projects have no replica pool)` while status still exits 0.
 
 `tug status --processes` reads the host's `/proc` through one fixed unmanaged `exec.start` and joins
@@ -411,6 +415,22 @@ exit 0
 excludes, verifies and repairs the committed manifest filtered by them, and never touches an
 excluded path. A changed exclusion takes effect on the next exec. A managed exec without the
 project sync policy is refused with `INVALID_REQUEST` before any claim.
+
+## Long jobs
+
+Use `tug_run`/`shell` with `background: true` when the command should stay attached to Tug: Tug
+keeps the job record, streams bounded output, and reports the terminal state through
+`tug_job_status`. The detached supervisor survives a plugin or extension reload; it does not
+survive an OpenChamber/app restart, and an attached or managed background job ends with its
+supervisor. A long build is a good fit when the output matters to the session and the job can be
+inspected with `tug_job_status`.
+
+Use a **detached** job, outside Tug, when the work must outlive OpenChamber or when it needs no Tug
+tracking: for example `systemd-run --user --unit=tug-build …` or
+`setsid nohup ./build.sh >build.log 2>&1 &`. Start such a job from `shell`/`tug_run` if the launch
+itself is short, then read the log with the native `read`, `tug_read` or `tug_download`. Tug
+deliberately does not track a detached process: it has no job id, no cancellation and no terminal
+state from Tug. This is a deliberate boundary, not a missing guarantee.
 
 ## Fetch
 

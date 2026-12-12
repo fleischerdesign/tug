@@ -164,7 +164,7 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [], res
 
 const NATIVE_NAMES = ['read', 'write', 'edit', 'glob', 'grep', 'shell', 'patch'];
 
-async function harness(project, client, declared) {
+async function harness(project, client, declared, startBackground) {
   const natives = new Map();
   const local = [];
   for (const name of NATIVE_NAMES) {
@@ -192,7 +192,7 @@ async function harness(project, client, declared) {
   const cleanup = await installAttachedTools(ctx, {
     connect: async () => client,
     assertPermission: async (...args) => { permissions.push(args); },
-    startBackground: async ({ session, argv }) => ({
+    startBackground: startBackground ?? (async ({ session, argv }) => ({
       key: 'attached:job-1',
       jobId: 'job-1',
       sessionID: 'ses_attached_tools',
@@ -209,7 +209,7 @@ async function harness(project, client, declared) {
       stderrBytes: 0,
       stdoutTail: '',
       stderrTail: '',
-    }),
+    })),
   });
   return { tools: natives, local, permissions, cleanup };
 }
@@ -341,6 +341,142 @@ describe('attached native wrapper outputs', () => {
     );
     for (const [name, result] of Object.entries(withoutOutput.results)) {
       assert.equal(Object.hasOwn(result, 'output'), false, `${name} must omit output when the native tool does`);
+    }
+  });
+
+  test('shellArgv is the argv prefix in permissions and background start', async () => {
+    const { project, configDir } = attachedProject();
+    const paths = configPaths(project, { configDir });
+    const raw = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));
+    delete raw.shell;
+    raw.shellArgv = ['bash', '-lc'];
+    fs.writeFileSync(paths.projectFile, JSON.stringify(raw));
+    const starts = [];
+    const job = (session, argv) => ({
+      key: 'attached:job-1', jobId: 'job-1', sessionID: 'ses_attached_tools',
+      workspace: session.config.name, directory: session.directory, target: 'attached',
+      host: session.host.alias, argv: [...argv], state: 'running', supervised: true,
+      notificationID: 'attached:job-1', startedAt: Date.now(),
+      stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
+    });
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { tools, permissions, cleanup } = await harness(
+      project,
+      fakeClient({}),
+      new Set(['shell']),
+      async (input) => { starts.push(input); return job(input.session, input.argv); },
+    );
+    try {
+      await tools.get('shell').execute({ command: 'echo custom', background: true }, context);
+      assert.deepEqual(starts[0].argv, ['bash', '-lc', 'echo custom']);
+      const run = permissions.find((entry) => entry[2] === 'tug.run');
+      assert.deepEqual(run[4].argv, ['bash', '-lc', 'echo custom']);
+      const shell = permissions.find((entry) => entry[2] === 'shell');
+      assert.deepEqual(shell[4].argv, ['bash', '-lc', 'echo custom']);
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
+  test('background shell retries one cross-root workdir and keeps a second error', async () => {
+    const { project, configDir } = attachedProject();
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const job = (session, argv) => ({
+      key: 'attached:job-1', jobId: 'job-1', sessionID: 'ses_attached_tools',
+      workspace: session.config.name, directory: session.directory, target: 'attached',
+      host: session.host.alias, argv: [...argv], state: 'running', supervised: true,
+      notificationID: 'attached:job-1', startedAt: Date.now(),
+      stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
+    });
+    const starts = [];
+    const { tools, permissions, cleanup } = await harness(
+      project,
+      fakeClient({}),
+      new Set(['shell']),
+      async (input) => {
+        starts.push(input);
+        if (starts.length === 1) {
+          throw new AgentError('PATH_UNSAFE', 'cross-root workdir', false, {
+            reason: 'symlink',
+            resolved: 'soong/build.log',
+            resolvedRoot: 'out',
+          });
+        }
+        return job(input.session, input.argv);
+      },
+    );
+    try {
+      const result = await tools.get('shell').execute({ command: 'cat build.log', workdir: 'nested', background: true }, context);
+      assert.match(String(result.content), /Background job job-1 started/);
+      assert.equal(starts.length, 2);
+      assert.equal(starts[0].cwd, 'nested');
+      assert.equal(starts[1].root, 'out');
+      assert.equal(starts[1].cwd, 'soong/build.log');
+      const shell = permissions.filter((entry) => entry[2] === 'shell');
+      assert.equal(shell.length, 2);
+      assert.equal(shell.at(-1)[4].root, 'out');
+      assert.equal(shell.at(-1)[4].cwd, 'soong/build.log');
+      const run = permissions.filter((entry) => entry[2] === 'tug.run');
+      assert.equal(run.length, 2);
+      assert.equal(run.at(-1)[4].root, 'out');
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+
+    process.env.TUG_CONFIG_DIR = configDir;
+    let attempts = 0;
+    const failing = await harness(
+      project,
+      fakeClient({}),
+      new Set(['shell']),
+      async () => {
+        attempts += 1;
+        throw new AgentError('PATH_UNSAFE', 'still unsafe', false, {
+          reason: 'symlink',
+          resolved: 'soong/build.log',
+          resolvedRoot: 'out',
+        });
+      },
+    );
+    try {
+      await assert.rejects(
+        () => failing.tools.get('shell').execute({ command: 'true', workdir: 'nested', background: true }, context),
+        (error) => error.code === 'PATH_UNSAFE',
+      );
+      assert.equal(attempts, 2, 'exactly one retry, no third attempt');
+    } finally {
+      await failing.cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+
+    process.env.TUG_CONFIG_DIR = configDir;
+    let unresolved = 0;
+    const noResolved = await harness(
+      project,
+      fakeClient({}),
+      new Set(['shell']),
+      async () => {
+        unresolved += 1;
+        throw new AgentError('PATH_UNSAFE', 'missing parent', false, { reason: 'missing-parent' });
+      },
+    );
+    try {
+      await assert.rejects(
+        () => noResolved.tools.get('shell').execute({ command: 'true', workdir: 'nested', background: true }, context),
+        (error) => error.code === 'PATH_UNSAFE',
+      );
+      assert.equal(unresolved, 1, 'no retry without resolved');
+    } finally {
+      await noResolved.cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
     }
   });
 

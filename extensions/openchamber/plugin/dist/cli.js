@@ -1,7 +1,7 @@
 /** Command line interface on top of tug.agent.v1. */
 import fs from 'node:fs';
 import path from 'node:path';
-import { createProjectFromRegistry, initProjectConfig, loadDefaults, loadHostsOnlyConfig, loadSessionConfig, saveDefaults, hostAllows, workspaceLabel, } from './config.js';
+import { createProjectFromRegistry, initProjectConfig, loadDefaults, loadHostsOnlyConfig, loadSessionConfig, saveDefaults, hostAllows, workspaceLabel, isDefaultShellArgv, } from './config.js';
 import { parseDurationMs } from './duration.js';
 import { poolSummary, attachedState } from './status.js';
 import { EXIT, TugError, friendlyErrorMessage } from './errors.js';
@@ -654,6 +654,7 @@ async function cmdStatus(parsed) {
                 store: summary.store,
                 root: config.dir,
                 ...(config.subtree === undefined ? {} : { subtree: config.subtree }),
+                ...(isDefaultShellArgv(config.shellArgv) ? {} : { shellArgv: config.shellArgv }),
                 surface: surfaceStatus(),
                 ...(processes === null ? {} : { processes }),
             }, null, 2) + '\n');
@@ -662,6 +663,9 @@ async function cmdStatus(parsed) {
             process.stdout.write(`${workspaceLabel(config)}: generation ${info.generation} ${info.manifestDigest}${info.recovery ? ' RECOVERY' : ''}\n`);
             if (config.subtree !== undefined) {
                 process.stdout.write(`subtree: ${config.subtree} (root ${config.dir})\n`);
+            }
+            if (!isDefaultShellArgv(config.shellArgv)) {
+                process.stdout.write(`shellArgv: ${config.shellArgv?.join(' ') ?? ''}\n`);
             }
             if (summary.supported && summary.label !== '')
                 process.stdout.write(`pool: ${summary.label}\n`);
@@ -681,6 +685,7 @@ async function cmdAttachedStatus(config, host, parsed, wantProcesses) {
         if (flagSet(parsed.flags, 'json')) {
             const view = {
                 ...value,
+                ...(isDefaultShellArgv(config.shellArgv) ? {} : { shellArgv: config.shellArgv }),
                 surface: surfaceStatus(),
                 ...(wantProcesses ? { processes: unavailableProcessReport('attached projects have no replica pool') } : {}),
             };
@@ -694,6 +699,9 @@ async function cmdAttachedStatus(config, host, parsed, wantProcesses) {
         }
         if (typeof value.identity === 'string')
             process.stdout.write(`identity: ${value.identity}\n`);
+        if (!isDefaultShellArgv(config.shellArgv)) {
+            process.stdout.write(`shellArgv: ${config.shellArgv?.join(' ') ?? ''}\n`);
+        }
         for (const root of value.roots ?? []) {
             process.stdout.write(`root ${target.attachment}@${root.rootName}: ${root.root} identity ${root.identity}\n`);
         }
@@ -1159,6 +1167,7 @@ async function cmdHosts(parsed) {
             workspace: workspaceLabel(config),
             root: config.dir,
             ...(config.subtree === undefined ? {} : { subtree: config.subtree }),
+            ...(isDefaultShellArgv(config.shellArgv) ? {} : { shellArgv: config.shellArgv }),
             hosts: rows,
             selected,
         }, null, 2)}\n`);
@@ -1178,6 +1187,9 @@ async function cmdHosts(parsed) {
     }
     if (config.subtree !== undefined) {
         process.stdout.write(`subtree\t${config.subtree}\t${config.dir}\n`);
+    }
+    if (!isDefaultShellArgv(config.shellArgv)) {
+        process.stdout.write(`shellArgv\t${config.shellArgv?.join(' ') ?? ''}\n`);
     }
     if (selected)
         process.stdout.write(`selected\t${selected}\n`);

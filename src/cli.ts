@@ -11,6 +11,7 @@ import {
   saveDefaults,
   hostAllows,
   workspaceLabel,
+  isDefaultShellArgv,
 } from './config.js';
 import type { HostConfig, HostOperation, WorkspaceConfig } from './config.js';
 import { parseDurationMs } from './duration.js';
@@ -671,6 +672,7 @@ async function cmdStatus(parsed: Parsed): Promise<void> {
         store: summary.store,
         root: config.dir,
         ...(config.subtree === undefined ? {} : { subtree: config.subtree }),
+        ...(isDefaultShellArgv(config.shellArgv) ? {} : { shellArgv: config.shellArgv }),
         surface: surfaceStatus(),
         ...(processes === null ? {} : { processes }),
       }, null, 2) + '\n');
@@ -678,6 +680,9 @@ async function cmdStatus(parsed: Parsed): Promise<void> {
       process.stdout.write(`${workspaceLabel(config)}: generation ${info.generation} ${info.manifestDigest}${info.recovery ? ' RECOVERY' : ''}\n`);
       if (config.subtree !== undefined) {
         process.stdout.write(`subtree: ${config.subtree} (root ${config.dir})\n`);
+      }
+      if (!isDefaultShellArgv(config.shellArgv)) {
+        process.stdout.write(`shellArgv: ${config.shellArgv?.join(' ') ?? ''}\n`);
       }
       if (summary.supported && summary.label !== '') process.stdout.write(`pool: ${summary.label}\n`);
       if (processes !== null) printProcessReport(processes);
@@ -700,6 +705,7 @@ async function cmdAttachedStatus(
     if (flagSet(parsed.flags, 'json')) {
       const view = {
         ...value,
+        ...(isDefaultShellArgv(config.shellArgv) ? {} : { shellArgv: config.shellArgv }),
         surface: surfaceStatus(),
         ...(wantProcesses ? { processes: unavailableProcessReport('attached projects have no replica pool') } : {}),
       };
@@ -712,6 +718,9 @@ async function cmdAttachedStatus(
       process.stdout.write(`rootIdentity: ${JSON.stringify(value.rootIdentity)}\n`);
     }
     if (typeof value.identity === 'string') process.stdout.write(`identity: ${value.identity}\n`);
+    if (!isDefaultShellArgv(config.shellArgv)) {
+      process.stdout.write(`shellArgv: ${config.shellArgv?.join(' ') ?? ''}\n`);
+    }
     for (const root of value.roots ?? []) {
       process.stdout.write(`root ${target.attachment}@${root.rootName}: ${root.root} identity ${root.identity}\n`);
     }
@@ -1179,6 +1188,7 @@ async function cmdHosts(parsed: Parsed): Promise<void> {
       workspace: workspaceLabel(config),
       root: config.dir,
       ...(config.subtree === undefined ? {} : { subtree: config.subtree }),
+      ...(isDefaultShellArgv(config.shellArgv) ? {} : { shellArgv: config.shellArgv }),
       hosts: rows,
       selected,
     }, null, 2)}\n`);
@@ -1197,6 +1207,9 @@ async function cmdHosts(parsed: Parsed): Promise<void> {
   }
   if (config.subtree !== undefined) {
     process.stdout.write(`subtree\t${config.subtree}\t${config.dir}\n`);
+  }
+  if (!isDefaultShellArgv(config.shellArgv)) {
+    process.stdout.write(`shellArgv\t${config.shellArgv?.join(' ') ?? ''}\n`);
   }
   if (selected) process.stdout.write(`selected\t${selected}\n`);
   if (tags.length > 0 && !selected) process.exitCode = 2;

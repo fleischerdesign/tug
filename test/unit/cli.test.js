@@ -445,6 +445,39 @@ describe('tug init', () => {
   });
 });
 
+describe('shell argv display', () => {
+  test('tug hosts shows a non-default shellArgv and omits the default', () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'shell-argv-hosts-'));
+    const configDir = path.join(root, 'config');
+    fs.mkdirSync(configDir);
+    writeHosts(configDir, { node: { ssh: 'u@h' } });
+    writeProject(root, configDir, { name: 'shell-argv', shellArgv: ['bash', '-lc'] });
+    const json = spawnSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(json.status, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout).shellArgv, ['bash', '-lc']);
+    const text = spawnSync(process.execPath, [cli, 'hosts', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /shellArgv\tbash -lc/);
+
+    const plain = fs.mkdtempSync(path.join(tmp, 'shell-argv-default-'));
+    const plainConfig = path.join(plain, 'config');
+    fs.mkdirSync(plainConfig);
+    writeHosts(plainConfig, { node: { ssh: 'u@h' } });
+    writeProject(plain, plainConfig, { name: 'shell-argv-default' });
+    const plainRun = spawnSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', plainConfig], {
+      cwd: plain,
+      encoding: 'utf8',
+    });
+    assert.equal(Object.hasOwn(JSON.parse(plainRun.stdout), 'shellArgv'), false);
+  });
+});
+
 describe('host facts and auto selection', () => {
   test('tug hosts --probe adds live facts and keeps an unreachable row', { timeout: 30_000 }, async () => {
     const root = fs.mkdtempSync(path.join(tmp, 'hosts-probe-'));

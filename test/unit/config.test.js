@@ -127,6 +127,57 @@ describe('split configuration validation (CFG-01…CFG-08)', () => {
   });
 });
 
+describe('shell argv prefix', () => {
+  test('defaults to bash -c and maps every legacy shell value', () => {
+    const fallback = writeSplit();
+    assert.deepEqual(loadConfig(fallback.directory, { configDir: fallback.configDir }).shellArgv, ['bash', '-c']);
+    for (const shell of ['bash', 'sh', 'dash', 'zsh']) {
+      const { directory, configDir } = writeSplit({ shell });
+      const config = loadConfig(directory, { configDir });
+      assert.equal(config.shell, shell);
+      assert.deepEqual(config.shellArgv, [shell, '-c']);
+    }
+  });
+
+  test('accepts a custom prefix, including empty later arguments', () => {
+    const { directory, configDir } = writeSplit({ shellArgv: ['bash', '-lc'] });
+    const config = loadConfig(directory, { configDir });
+    assert.equal(config.shell, 'bash');
+    assert.deepEqual(config.shellArgv, ['bash', '-lc']);
+
+    const empty = writeSplit({ shellArgv: ['bash', '-c', ''] });
+    assert.deepEqual(loadConfig(empty.directory, { configDir: empty.configDir }).shellArgv, ['bash', '-c', '']);
+  });
+
+  test('refuses empty, NUL, empty-program and non-string argv, and shell plus shellArgv', () => {
+    for (const shellArgv of [[], [''], ['bash', 1], ['bash', 'a\0b'], 'bash', null]) {
+      const { directory, configDir } = writeSplit({ shellArgv });
+      assert.throws(
+        () => loadConfig(directory, { configDir }),
+        (error) => error.code === 'config-invalid' && /shellArgv/.test(error.message),
+        `shellArgv ${JSON.stringify(shellArgv)} must be refused`,
+      );
+    }
+    const conflict = writeSplit({ shell: 'bash' });
+    const raw = JSON.parse(fs.readFileSync(conflict.paths.projectFile, 'utf8'));
+    raw.shellArgv = ['bash', '-c'];
+    writeJson(conflict.paths.projectFile, raw);
+    assert.throws(
+      () => loadConfig(conflict.directory, { configDir: conflict.configDir }),
+      (error) => error.code === 'config-invalid' && /mutually exclusive/.test(error.message),
+    );
+  });
+
+  test('tug init still writes the legacy shell key and no shellArgv', () => {
+    const workspace = fs.mkdtempSync(path.join(tmp, 'shell-init-'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'shell-init-config-'));
+    initProjectConfig(workspace, { alias: 'node', ssh: 'u@h', configDir });
+    const raw = JSON.parse(fs.readFileSync(configPaths(workspace, { configDir }).projectFile, 'utf8'));
+    assert.equal(raw.shell, 'bash');
+    assert.equal(Object.hasOwn(raw, 'shellArgv'), false);
+  });
+});
+
 describe('attachment secondary roots', () => {
   test('parses named roots and preserves them when the primary root is re-added', () => {
     const configDir = fs.mkdtempSync(path.join(tmp, 'attachment-roots-config-'));

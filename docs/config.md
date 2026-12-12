@@ -354,8 +354,18 @@ property.
 | `excludes` | string[] | baseline rsync-compatible patterns, relative to the workspace root |
 | `only` | string[] | optional anchored include prefixes, relative to the workspace root |
 | `env` | object | environment variables passed to remote commands |
-| `shell` | string | `bash`, `sh`, `dash` or `zsh` |
+| `shell` | string | legacy alias: `bash`, `sh`, `dash` or `zsh`; maps to `shellArgv` as `[shell,"-c"]` |
+| `shellArgv` | string[] | argv prefix for the attached native `shell`; default `["bash","-c"]`; mutually exclusive with `shell` |
 | `source` | object | optional `{kind:"attached",…}` or `{kind:"subtree",path}` source; absent means the repository root |
+
+`shellArgv` is the argv prefix used by the attached native `shell`: the command is appended as the
+last argument, so `["bash","-lc"]` runs `bash -lc <command>`. The array must have at least one
+element; the first element must be non-empty, every element must be a string without NUL, and later
+empty arguments are allowed. `shell` and `shellArgv` are mutually exclusive; the legacy `shell`
+value maps to `[shell,"-c"]`, and neither key means `["bash","-c"]`. `tug init` continues to write
+`shell`, so an untouched project file stays byte-identical. Managed `tug_run`/`tug exec` keep their
+free `argv`; `shellArgv` applies only to the attached native shell and is carried into that
+command's permission metadata. See [ADR-0019](adr/0019-shell-argv-prefix.md).
 
 Host selection is the intersection of the two optional filters:
 

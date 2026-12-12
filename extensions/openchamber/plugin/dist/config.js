@@ -17,7 +17,7 @@ import { endpointFields, endpointIdentity, normalizeIrohAddr, normalizeIrohNodeI
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
 const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours', 'attachments']);
 const IROH_KEYS = new Set(['kind', 'nodeId', 'relay', 'addrs']);
-const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'only', 'env', 'shell', 'source', 'search']);
+const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'only', 'env', 'shell', 'shellArgv', 'source', 'search']);
 const DEFAULTS_KEYS = new Set(['version', 'directory']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh']);
 const CONFIG_VERSION = 1;
@@ -51,6 +51,16 @@ function resolveHost(alias, entry, root) {
 }
 export function hostAllows(host, operation) {
     return host.allow === undefined || host.allow.includes(operation);
+}
+export const DEFAULT_SHELL_ARGV = ['bash', '-c'];
+/** The legacy scalar maps to one argv prefix. */
+export function shellArgvFor(shell) {
+    return [shell, '-c'];
+}
+export function isDefaultShellArgv(value) {
+    return value === undefined
+        || (value.length === DEFAULT_SHELL_ARGV.length
+            && value.every((entry, index) => entry === DEFAULT_SHELL_ARGV[index]));
 }
 const HOST_OPERATIONS = ['workspace', 'scratch', 'transfer', 'attach'];
 export function defaultRemoteRoot(name, rootBase = '~/.cache/tug') {
@@ -330,6 +340,7 @@ export function loadHostsOnlyConfig(directory = process.cwd(), options = {}) {
         only: [],
         env: {},
         shell: 'bash',
+        shellArgv: [...DEFAULT_SHELL_ARGV],
         projectId: paths.projectId,
     };
 }
@@ -747,7 +758,7 @@ export function initProjectConfig(cwd, options) {
         excludes: [...project.excludes],
         ...(project.only === undefined ? {} : { only: [...project.only] }),
         env: { ...project.env },
-        shell: project.shell,
+        ...(project.shell === undefined ? {} : { shell: project.shell }),
     };
     validateProjectSelection(projectConfig, hosts, paths);
     compileExcludes(projectConfig.excludes);
@@ -931,7 +942,9 @@ export async function createProjectFromRegistry(cwd = process.cwd(), options = {
         excludes,
         ...(normalizedOnly.length === 0 ? {} : { only: normalizedOnly }),
         env: { ...(sourceProject?.env ?? {}) },
-        shell: sourceProject?.shell ?? 'bash',
+        ...(sourceProject?.shellArgv === undefined
+            ? { shell: sourceProject?.shell ?? 'bash' }
+            : { shellArgv: [...sourceProject.shellArgv] }),
         ...(target.subtree === undefined ? {} : { source: { kind: 'subtree', path: target.subtree } }),
     };
     const project = parseProjectConfig(draft, paths.projectFile, name);
@@ -1144,7 +1157,10 @@ function loadSplitConfig(paths) {
             excludes: [],
             only: [],
             env: project.env,
-            shell: project.shell,
+            shell: project.shell ?? 'bash',
+            shellArgv: project.shellArgv === undefined
+                ? shellArgvFor(project.shell ?? 'bash')
+                : [...project.shellArgv],
             projectId: paths.projectId,
             source: 'project',
             attached: { host: source.host, attachment: source.attachment, root: attachment.root },
@@ -1208,7 +1224,10 @@ function loadSplitConfig(paths) {
         excludes: project.excludes,
         only: project.only ?? [],
         env: project.env,
-        shell: project.shell,
+        shell: project.shell ?? 'bash',
+        shellArgv: project.shellArgv === undefined
+            ? shellArgvFor(project.shell ?? 'bash')
+            : [...project.shellArgv],
         projectId: paths.projectId,
         source: 'project',
         ...(subtree === undefined ? {} : { subtree }),
@@ -1407,6 +1426,11 @@ function parseProjectConfig(value, file, nameFallback) {
             throw new TugError('config-invalid', 'project.source.kind must be "attached" or "subtree"');
         }
     }
+    const shell = top.shell === undefined ? undefined : readShell(top);
+    const shellArgv = top.shellArgv === undefined ? undefined : readShellArgv(top);
+    if (shell !== undefined && shellArgv !== undefined) {
+        throw new TugError('config-invalid', 'project.shell and project.shellArgv are mutually exclusive');
+    }
     return {
         version,
         name,
@@ -1418,7 +1442,8 @@ function parseProjectConfig(value, file, nameFallback) {
         excludes: readExcludes(top),
         ...(top.only === undefined ? {} : { only: normalizeOnly(top.only, 'project.only') }),
         env: readEnv(top),
-        shell: readShell(top),
+        ...(shell === undefined ? {} : { shell }),
+        ...(shellArgv === undefined ? {} : { shellArgv }),
         ...(source === undefined ? {} : { source }),
         ...(top.search === undefined ? {} : { search: readSearch(top.search, 'project.search') }),
     };
@@ -1744,11 +1769,33 @@ function readEnv(top) {
     return env;
 }
 function readShell(top) {
-    const shellValue = top.shell === undefined ? 'bash' : requireString(top, 'shell', 'top-level');
+    const shellValue = requireString(top, 'shell', 'top-level');
     if (!SHELLS.has(shellValue)) {
         throw new TugError('config-invalid', `shell ${JSON.stringify(shellValue)} must be one of ${[...SHELLS].join(', ')}`);
     }
     return shellValue;
+}
+function readShellArgv(top) {
+    const value = top.shellArgv;
+    if (!Array.isArray(value)) {
+        throw new TugError('config-invalid', 'project.shellArgv must be an array of strings');
+    }
+    if (value.length === 0) {
+        throw new TugError('config-invalid', 'project.shellArgv must have at least one element');
+    }
+    const argv = value.map((entry, index) => {
+        if (typeof entry !== 'string') {
+            throw new TugError('config-invalid', `project.shellArgv[${index}] must be a string`);
+        }
+        if (entry.includes('\0')) {
+            throw new TugError('config-invalid', `project.shellArgv[${index}] must not contain NUL`);
+        }
+        return entry;
+    });
+    if (argv[0].length === 0) {
+        throw new TugError('config-invalid', 'project.shellArgv[0] must not be empty');
+    }
+    return argv;
 }
 function readSearch(value, where) {
     const raw = asRecord(value, where);

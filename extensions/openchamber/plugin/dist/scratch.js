@@ -25,6 +25,7 @@ export function scratchConfig(options) {
         excludes: [],
         env: {},
         shell: 'bash',
+        shellArgv: ['bash', '-c'],
         source: 'scratch',
     };
 }

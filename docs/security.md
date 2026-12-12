@@ -55,7 +55,9 @@ exclusively. `write.lock` is per attachment.
 
 Native-name wrappers use `tug:<endpoint>/<attachment>/<rel>` for the primary root,
 `tug:<endpoint>/<attachment>@<root>/<rel>` for a secondary root, and `tug.run` plus the exact
-`shell` command for remote execution, matching `tug_run`. Registration, re-acceptance and removal
+`shell` command for remote execution, matching `tug_run`. The attached native shell executes
+`[...shellArgv, command]`, and its `tug.run`/`shell` descriptor and metadata carry that same argv;
+the single cross-root workdir retry rechecks both with the secondary key before starting again. Registration, re-acceptance and removal
 of every root are human-only CLI operations; no model-facing tool key exists for them.
 
 

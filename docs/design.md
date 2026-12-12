@@ -311,7 +311,8 @@ An attached workspace uses the same `exec.start` with no claim. The agent opens 
 `cwd` by fd, changes the child directory with `fchdir`, sets `PWD` to the root-relative `cwd`,
 keeps `attach.lock` shared until the job is terminal and passes only the declared environment.
 The controller wrapper routes native `shell` by `workdir`; a local command needs a `workdir`
-outside the project. One command runs on exactly one host.
+outside the project. It executes `[...shellArgv, command]`, with `shell` as the legacy alias for
+`[shell,"-c"]`; managed `tug_run` keeps its free argv. One command runs on exactly one host.
 
 An attachment may also have named secondary roots. Each is a separate `attached-root` registry
 entry with its own identity; the primary marker is unchanged. The configured name→path set is sent
@@ -320,7 +321,9 @@ routes there for the native file tools and shell `workdir`; the result names hos
 the permission key becomes `tug:<host>/<attachment>@<root>/<rel>`. A symlink may leave one root
 only when its target lands in another registered root of the same attachment; the agent reports
 `PATH_UNSAFE` with `resolved`/`resolvedRoot`, and the wrapper asks with the secondary key before
-following once. `resolvedRoot` is absent for same-root and primary hops. `cwd` stays in the
+following once. The same one-retry rule covers the background shell start, so a cross-root
+`workdir` does not have to fall back to a foreground call. `resolvedRoot` is absent for same-root
+and primary hops. `cwd` stays in the
 primary root. A replaced secondary root is `ROOT_MISMATCH` for that root alone; the attachment's
 `attach.lock` protects every root against remove/remove-root, while `write.lock` is per
 attachment.
@@ -427,7 +430,12 @@ the job is terminal. The supervisor unpins on the same connection once `exec.sta
 start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
 the job outcome. A protocol-4 supervisor is a 0.19 supervisor: it is structurally recognised,
 gets no new work, and the plugin requests a cooperative drain once, runs in-process and releases
-the pin until the old supervisor exits; its jobs are never grace-interrupted. A dead recognised
+the pin until the old supervisor exits; its jobs are never grace-interrupted. A background job is tracked for the lifetime of its supervisor. Work that must outlive an
+OpenChamber restart belongs in a detached process (`systemd-run --user` or `setsid nohup … >log`),
+outside Tug tracking; its log can be read afterwards with the native read/download tools. Tug
+deliberately provides no job id, cancellation or terminal state for detached work.
+
+A dead recognised
 lock is cleared and replaced by the current protocol. Supervisor protocol 5 is the current one;
 the known set is `{4, 5}`. Only protocol 5 is admitted for new work; 3 and 6 are not recognised.
 

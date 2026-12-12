@@ -35,7 +35,9 @@ export function writeProject(directory, configDir, overrides = {}) {
     excludes: overrides.excludes ?? [],
     ...(overrides.only === undefined ? {} : { only: overrides.only }),
     env: overrides.env ?? {},
-    shell: overrides.shell ?? 'bash',
+    ...(overrides.shellArgv === undefined
+      ? { shell: overrides.shell ?? 'bash' }
+      : { shellArgv: overrides.shellArgv }),
     ...(overrides.source === undefined ? {} : { source: overrides.source }),
     ...(overrides.search === undefined ? {} : { search: overrides.search }),
   };

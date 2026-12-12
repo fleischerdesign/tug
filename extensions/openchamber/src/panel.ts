@@ -32,6 +32,7 @@ interface ProjectFile {
   excludes?: string[];
   env?: Record<string, string>;
   shell?: string;
+  shellArgv?: string[];
   source?: { kind?: string; path?: string; host?: string; attachment?: string };
 }
 
@@ -288,7 +289,10 @@ function fill(documents: ConfigDocuments, directory: string): void {
     const subtree = documents.project.source?.kind === 'subtree'
       ? ` Subtree ${documents.project.source.path}; root ${documents.workspaceRoot}.`
       : '';
-    showNotice(`${count} host(s), ${scope}${requirement}${attention}.${subtree}`, warning ? 'warning' : 'success');
+    const shellArgv = Array.isArray(documents.project.shellArgv)
+      ? ` Shell prefix ${documents.project.shellArgv.join(' ')}.`
+      : '';
+    showNotice(`${count} host(s), ${scope}${requirement}${attention}.${subtree}${shellArgv}`, warning ? 'warning' : 'success');
   }
 }
 
