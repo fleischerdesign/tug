@@ -43,8 +43,10 @@ revoked. Trust pins on a single click once the fingerprint is shown; the service
 refuses with a clear error if the host no longer offers that fingerprint, so it cannot pin a key
 the user did not see. The service reads every `userknownhostsfile` and `globalknownhostsfile` path
 that `ssh -G` reports (including `~/.ssh/known_hosts2` and `/etc/ssh/ssh_known_hosts`), and writes
-only to the first user file. The scan and the `ssh-keygen -R` hint use the `HostName`/`HostKeyAlias`
-that `ssh -G` resolves, so a config alias pins under the name ssh looks up.
+only to the first user file. The scan uses the `HostName` that `ssh -G` resolves (the name ssh
+connects to), while the known_hosts check, the pinned line and the `ssh-keygen -R` hint use
+`HostKeyAlias` when set, the name ssh looks the key up under. Without either, both are the
+configured SSH host.
 
 A changed host key is refused: when any key is already pinned for this host and port and the
 scanned blob is not one of them, including a different key type, the panel names the pinned type

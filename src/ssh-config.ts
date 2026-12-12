@@ -64,6 +64,28 @@ export function parseSshConfig(output: string): SshConfig {
   };
 }
 
+/** A config-derived name is only usable when it cannot become an option or a malformed field. */
+function usableSshName(value: string | null): string | null {
+  return value !== null && value !== '' && !value.startsWith('-') && !/\s/.test(value) ? value : null;
+}
+
+export interface SshNames {
+  /** The name ssh-keyscan resolves and connects to: HostName, else the raw host. */
+  readonly scanHost: string;
+  /** The name known_hosts matches and stores: HostKeyAlias, else the scan host. */
+  readonly lookupHost: string;
+}
+
+/**
+ * OpenSSH connects to HostName but looks the host key up under HostKeyAlias. The scan must use the
+ * former and every known_hosts check and write the latter, so a pin lands where ssh will find it.
+ */
+export function sshNames(config: SshConfig, rawHost: string): SshNames {
+  const scanHost = usableSshName(config.hostname) ?? rawHost;
+  const lookupHost = usableSshName(config.hostkeyalias) ?? scanHost;
+  return { scanHost, lookupHost };
+}
+
 /** `ssh -G` expands these already; expand a leading `~` and `%d` again for a defensive parser. */
 export function expandSshPath(value: string, home: string): string {
   const expanded = value.replace(/%d/g, home);

@@ -58,6 +58,7 @@ import {
   hostSpecFor,
   parseSshConfig,
   parseSshTarget,
+  sshNames,
   type SshConfig,
   type SshTarget,
 } from '../../../src/ssh-config.js';
@@ -350,42 +351,34 @@ async function scanHostKeys(host: string, port: number): Promise<HostKey[]> {
 }
 
 interface SshHostConfig extends SshConfig {
+  readonly scanHost: string;
   readonly lookupHost: string;
-}
-
-/** A config-derived name is only usable when it cannot become an ssh-keyscan option. */
-function usableLookupHost(value: string | null): string | null {
-  return value !== null && value !== '' && !value.startsWith('-') && !/\s/.test(value) ? value : null;
 }
 
 /** The target's effective ssh configuration, or the current defaults when `ssh -G` fails. */
 async function sshHostConfig(target: SshTarget, port: number): Promise<SshHostConfig> {
   const home = os.homedir();
-  const fallback: SshHostConfig = {
-    hostname: null,
-    hostkeyalias: null,
-    userKnownHostsFiles: [
-      path.join(home, '.ssh', 'known_hosts'),
-      path.join(home, '.ssh', 'known_hosts2'),
-    ],
-    globalKnownHostsFiles: ['/etc/ssh/ssh_known_hosts', '/etc/ssh/ssh_known_hosts2'],
-    lookupHost: target.host,
-  };
   const result = await runCommand(
     'ssh',
     ['-G', '-o', 'BatchMode=yes', '-p', String(port), target.target],
     5000,
   );
-  if (!result.ok) return fallback;
-  const parsed = parseSshConfig(result.stdout);
-  const lookupHost = usableLookupHost(parsed.hostkeyalias)
-    ?? usableLookupHost(parsed.hostname)
-    ?? target.host;
+  const parsed: SshConfig = result.ok
+    ? parseSshConfig(result.stdout)
+    : {
+        hostname: null,
+        hostkeyalias: null,
+        userKnownHostsFiles: [
+          path.join(home, '.ssh', 'known_hosts'),
+          path.join(home, '.ssh', 'known_hosts2'),
+        ],
+        globalKnownHostsFiles: ['/etc/ssh/ssh_known_hosts', '/etc/ssh/ssh_known_hosts2'],
+      };
   return {
     ...parsed,
     userKnownHostsFiles: parsed.userKnownHostsFiles.map((file) => expandSshPath(file, home)),
     globalKnownHostsFiles: parsed.globalKnownHostsFiles.map((file) => expandSshPath(file, home)),
-    lookupHost,
+    ...sshNames(parsed, target.host),
   };
 }
 
@@ -433,7 +426,7 @@ function sshCommandArgs(ssh: string, port: number, command: string): string[] {
 
 async function probeHost(target: SshTarget, port: number): Promise<Record<string, unknown>> {
   const config = await sshHostConfig(target, port);
-  const keys = await scanHostKeys(config.lookupHost, port);
+  const keys = await scanHostKeys(config.scanHost, port);
   const key = preferredHostKey(keys);
   const fingerprint = key === null ? null : await fingerprintOf(key);
   const knownHosts = readKnownHostsFiles([
@@ -484,7 +477,7 @@ async function trustHost(target: SshTarget, port: number, expectedFingerprint: u
     throw new AgentError('INVALID_REQUEST', 'the SHA-256 fingerprint shown for the host key is required before trusting it');
   }
   const config = await sshHostConfig(target, port);
-  const keys = await scanHostKeys(config.lookupHost, port);
+  const keys = await scanHostKeys(config.scanHost, port);
   if (keys.length === 0) return { trusted: false, error: 'no SSH host key was returned' };
   const scanned = [];
   for (const key of keys) scanned.push({ key, fingerprint: await fingerprintOf(key) });

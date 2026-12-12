@@ -5,6 +5,7 @@ import {
   hostSpecFor,
   parseSshConfig,
   parseSshTarget,
+  sshNames,
 } from '../../dist/ssh-config.js';
 
 describe('ssh -G parsing', () => {
@@ -50,6 +51,53 @@ describe('ssh -G parsing', () => {
     const parsed = parseSshConfig('hostname only.example.com\n');
     assert.deepEqual(parsed.userKnownHostsFiles, []);
     assert.deepEqual(parsed.globalKnownHostsFiles, []);
+  });
+});
+
+describe('ssh scan and lookup names', () => {
+  test('HostName only: scan and look up the hostname', () => {
+    const config = parseSshConfig('hostname real.example.com\n');
+    assert.deepEqual(sshNames(config, 'foo'), {
+      scanHost: 'real.example.com',
+      lookupHost: 'real.example.com',
+    });
+  });
+
+  test('HostName and HostKeyAlias: scan the hostname, look up the alias', () => {
+    const config = parseSshConfig('hostname real.example.com\nhostkeyalias bar\n');
+    assert.deepEqual(sshNames(config, 'foo'), {
+      scanHost: 'real.example.com',
+      lookupHost: 'bar',
+    });
+  });
+
+  test('HostKeyAlias only: scan the raw host, look up the alias', () => {
+    const config = parseSshConfig('hostkeyalias bar\n');
+    assert.deepEqual(sshNames(config, 'foo'), {
+      scanHost: 'foo',
+      lookupHost: 'bar',
+    });
+  });
+
+  test('nothing set: scan and look up the raw host', () => {
+    const config = parseSshConfig('');
+    assert.deepEqual(sshNames(config, 'foo'), {
+      scanHost: 'foo',
+      lookupHost: 'foo',
+    });
+  });
+
+  test('an option-looking hostname or alias is not used', () => {
+    const dashes = parseSshConfig('hostname -oProxyCommand=none\nhostkeyalias bad alias\n');
+    assert.deepEqual(sshNames(dashes, 'foo'), {
+      scanHost: 'foo',
+      lookupHost: 'foo',
+    });
+    const spaces = parseSshConfig('hostname real example.com\nhostkeyalias -oProxyCommand=none\n');
+    assert.deepEqual(sshNames(spaces, 'foo'), {
+      scanHost: 'foo',
+      lookupHost: 'foo',
+    });
   });
 });
 
