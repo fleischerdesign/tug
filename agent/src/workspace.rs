@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fsat::canonicalize_lenient;
 use crate::model::{Entry, Manifest};
 
 pub const STATE_DIR_MODE: u32 = 0o700;
@@ -1005,36 +1006,6 @@ pub fn validate_workspace_id(id: &str) -> Result<(), String> {
 
 /// Resolve the nearest existing ancestor and append the missing components.
 /// The result is the real path the agent will operate on, not a path alias.
-fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
-    let mut missing = Vec::new();
-    let mut current = path.to_path_buf();
-    loop {
-        match fs::symlink_metadata(&current) {
-            Ok(_) => break,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let name = current
-                    .file_name()
-                    .ok_or_else(|| format!("cannot resolve {}", path.display()))?
-                    .to_os_string();
-                missing.push(name);
-                current = current
-                    .parent()
-                    .ok_or_else(|| format!("cannot resolve {}", path.display()))?
-                    .to_path_buf();
-            }
-            Err(error) => {
-                return Err(format!("cannot resolve {}: {error}", path.display()));
-            }
-        }
-    }
-    let mut resolved = fs::canonicalize(&current)
-        .map_err(|error| format!("cannot resolve {}: {error}", current.display()))?;
-    for component in missing.iter().rev() {
-        resolved.push(component);
-    }
-    Ok(resolved)
-}
-
 pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
     let expanded = if let Some(rest) = input.strip_prefix("~/") {
         let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;

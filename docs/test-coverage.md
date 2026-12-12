@@ -283,8 +283,8 @@ promise in prose.
 
 ## Attached source (0.18.0)
 
-- `agent/src/fsat.rs`: regular leaf, leaf/parent symlink with resolved, absolute-inside, escape,
-dangling, 41-hop loop, FIFO, missing leaf/parent, create-parents.
+- `agent/src/fsat.rs`: regular leaf, leaf/parent symlink with resolved, absolute-inside, alias
+  spelling of a root, escape, dangling, 41-hop loop, FIFO, missing leaf/parent, create-parents.
 - `agent/src/session.rs`: registration, status/list/remove keeping the root, missing registration,
   attached put with parents and mode, attached exec with `fchdir` cwd.
 - `test/unit/attached-route.test.js`: relative/D/R routing, metadata exceptions, normalization,

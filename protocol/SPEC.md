@@ -338,8 +338,9 @@ Path resolution and permission keys:
 - Every root is walked with `openat(..., O_NOFOLLOW)` per component. A symlink that stays inside
   the current root reports `PATH_UNSAFE {reason:"symlink", target, resolved}` as before. A symlink
   that leaves the current root is accepted only when its absolute target lands in another
-  **registered root of the same attachment**; the report adds `resolvedRoot:<name>` and `resolved`
-  relative to that root. A chain may cross several registered roots. A hop to an unregistered
+  **registered root of the same attachment**; roots are compared by their resolved spelling, so
+  an alias such as macOS `/var` versus `/private/var` does not change the result. The report adds
+  `resolvedRoot:<name>` and `resolved` relative to that root. A chain may cross several registered roots. A hop to an unregistered
   path, a dangling link or a loop has no `resolved`. `resolvedRoot` is absent when the final root
   is the primary root or the same secondary root; absence always means the primary root, so a
   primary-only `PATH_UNSAFE` payload is byte-identical to 0.19.

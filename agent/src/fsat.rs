@@ -559,13 +559,57 @@ fn normalize_absolute(path: &Path) -> Option<PathBuf> {
 
 fn relative_to_root(root: &Path, target: &Path) -> Option<String> {
     let normalized = normalize_absolute(target)?;
-    let relative = normalized.strip_prefix(root).ok()?;
+    if let Some(relative) = strip_root(root, &normalized) {
+        return Some(relative);
+    }
+    // One directory can have several spellings: macOS resolves /var to /private/var, and a root
+    // registered under one spelling may be the target of a link written under the other. Compare
+    // the resolved spellings as a second chance; a lexical match above always wins.
+    let root = canonicalize_lenient(root).ok()?;
+    let target = canonicalize_lenient(&normalized).ok()?;
+    strip_root(&root, &target)
+}
+
+fn strip_root(root: &Path, target: &Path) -> Option<String> {
+    let relative = target.strip_prefix(root).ok()?;
     let value = relative.to_string_lossy();
     if value.is_empty() {
         None
     } else {
         Some(value.to_string())
     }
+}
+
+/// Resolve the nearest existing ancestor and append the missing components.
+/// The result is the real path the agent will operate on, not a path alias.
+pub(crate) fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&current) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let name = current
+                    .file_name()
+                    .ok_or_else(|| format!("cannot resolve {}", path.display()))?
+                    .to_os_string();
+                missing.push(name);
+                current = current
+                    .parent()
+                    .ok_or_else(|| format!("cannot resolve {}", path.display()))?
+                    .to_path_buf();
+            }
+            Err(error) => {
+                return Err(format!("cannot resolve {}: {error}", path.display()));
+            }
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&current)
+        .map_err(|error| format!("cannot resolve {}: {error}", current.display()))?;
+    for component in missing.iter().rev() {
+        resolved.push(component);
+    }
+    Ok(resolved)
 }
 
 /// Resolve a link target to a canonical root-relative path by walking the chain without
@@ -1448,6 +1492,31 @@ mod tests {
         symlink("src", path.join("link")).unwrap();
         let error = read_file(&root, "link/a.txt").unwrap_err();
         assert_eq!(error.data.as_ref().unwrap()["resolved"], "src/a.txt");
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    #[test]
+    fn an_absolute_target_matches_a_root_held_under_another_spelling() {
+        let (path, root) = temp_root();
+        std::fs::write(path.join("target.txt"), b"x").unwrap();
+        // macOS spells the temporary directory /var/... while the registered root is
+        // canonicalized to /private/var/...; an explicit alias exercises the same mismatch here.
+        let alias = path.with_file_name(format!(
+            "{}-alias",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        symlink(&path, &alias).unwrap();
+        let set = RootSet {
+            mounts: vec![RootMount {
+                name: Some("out".into()),
+                root,
+            }],
+        };
+        assert_eq!(
+            set.find_absolute(&alias.join("target.txt")),
+            Some((Some("out".to_string()), "target.txt".to_string()))
+        );
+        std::fs::remove_file(&alias).unwrap();
         std::fs::remove_dir_all(&path).unwrap();
     }
 
