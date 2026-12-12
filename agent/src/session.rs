@@ -1,8 +1,7 @@
 //! Session: handshake, dispatch, streams, and the stdio run loop.
 //!
-//! Capabilities are advertised only when their handlers exist. v1 currently provides
-//! `workspace.sync`; execution and artifact capabilities follow and are added to `Capabilities`
-//! together with their dispatch arms.
+//! Protocol 1.4 advertises every implemented capability by its unversioned name and integer
+//! version; the handshake array is the one place a capability name carries `@version`.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
@@ -31,16 +30,20 @@ use crate::sync::{self, TxnRecord};
 use crate::workspace::{self, Registry, Replica};
 
 pub const PROTOCOL_MAJOR: u64 = 1;
-/// Protocol 1.3 is a clean break: agent and controller are upgraded together. Exactly minor 3 is
-/// accepted; a 1.2 or earlier controller and a 1.4 or newer controller are both refused instead of
+/// Protocol 1.4 is a clean break: agent and controller are upgraded together. Exactly minor 4 is
+/// accepted; a 1.3 or earlier controller and a 1.5 or newer controller are both refused instead of
 /// being served through a guessed contract.
-pub const PROTOCOL_MINOR: u64 = 3;
-/// Every protocol 1.3 agent provides these; a controller requires them at handshake.
-pub const REQUIRED_CAPABILITIES: [&str; 3] = [
-    "workspace.replicas@1",
-    "workspace.policy@1",
-    "workspace.invariant@1",
+pub const PROTOCOL_MINOR: u64 = 4;
+/// Every protocol 1.4 agent provides these; a controller requires them at handshake. The version
+/// is part of the contract: `workspace.policy@2` is never satisfied by an agent that advertises
+/// policy version 1.
+pub const REQUIRED_CAPABILITIES: [(&str, u64); 3] = [
+    ("workspace.replicas", 1),
+    ("workspace.policy", 2),
+    ("workspace.invariant", 1),
 ];
+/// The optional attached-source capability. It is never part of a required list.
+pub const WORKSPACE_ATTACH_VERSION: u64 = 2;
 pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug)]
@@ -78,56 +81,45 @@ impl Default for Capabilities {
 }
 
 impl Capabilities {
-    pub fn to_json(&self) -> Value {
-        let mut map = Map::new();
-        if self.workspace_sync {
-            map.insert("workspace.sync".into(), json!(1));
+    /// The advertised version of one capability, or `None` when the agent does not provide it.
+    /// This is the only capability lookup; the wire never carries a versioned map key.
+    pub fn version(&self, name: &str) -> Option<u64> {
+        match name {
+            "workspace.sync" if self.workspace_sync => Some(1),
+            "workspace.probe" if self.workspace_probe => Some(1),
+            "workspace.preview" if self.workspace_preview => Some(1),
+            "workspace.replicas" if self.workspace_replicas => Some(1),
+            "workspace.policy" if self.workspace_policy => Some(2),
+            "workspace.invariant" if self.workspace_invariant => Some(1),
+            "workspace.attach" if self.workspace_attach => Some(WORKSPACE_ATTACH_VERSION),
+            "exec" if self.exec => Some(1),
+            "artifact" if self.artifact => Some(1),
+            "transfer" if self.transfer => Some(1),
+            _ => None,
         }
-        if self.workspace_probe {
-            map.insert("workspace.probe".into(), json!(1));
-        }
-        if self.workspace_preview {
-            map.insert("workspace.preview".into(), json!(1));
-        }
-        if self.workspace_replicas {
-            map.insert("workspace.replicas".into(), json!(1));
-        }
-        if self.workspace_policy {
-            map.insert("workspace.policy".into(), json!(1));
-        }
-        if self.workspace_invariant {
-            // Versioned spelling; the unversioned name is accepted in a required list.
-            map.insert("workspace.invariant@1".into(), json!(1));
-        }
-        if self.workspace_attach {
-            map.insert("workspace.attach@1".into(), json!(1));
-        }
-        if self.exec {
-            map.insert("exec".into(), json!(1));
-        }
-        if self.artifact {
-            map.insert("artifact".into(), json!(1));
-        }
-        if self.transfer {
-            map.insert("transfer".into(), json!(1));
-        }
-        Value::Object(map)
     }
 
-    pub fn supports(&self, name: &str) -> bool {
-        match name {
-            "workspace.sync" => self.workspace_sync,
-            "workspace.probe" => self.workspace_probe,
-            "workspace.preview" => self.workspace_preview,
-            "workspace.replicas" => self.workspace_replicas,
-            "workspace.policy" => self.workspace_policy,
-            "workspace.invariant" => self.workspace_invariant,
-            "workspace.attach" => self.workspace_attach,
-            "exec" => self.exec,
-            "artifact" => self.artifact,
-            "transfer" => self.transfer,
-            _ => false,
+    /// The handshake response map: every capability exactly once, by its unversioned name, with
+    /// its integer version. There is no second, versioned spelling on this side of the wire.
+    pub fn to_json(&self) -> Value {
+        let mut map = Map::new();
+        for (name, field) in [
+            ("workspace.sync", self.workspace_sync),
+            ("workspace.probe", self.workspace_probe),
+            ("workspace.preview", self.workspace_preview),
+            ("workspace.replicas", self.workspace_replicas),
+            ("workspace.policy", self.workspace_policy),
+            ("workspace.invariant", self.workspace_invariant),
+            ("workspace.attach", self.workspace_attach),
+            ("exec", self.exec),
+            ("artifact", self.artifact),
+            ("transfer", self.transfer),
+        ] {
+            if field {
+                map.insert(name.into(), json!(self.version(name).unwrap_or(1)));
+            }
         }
+        Value::Object(map)
     }
 }
 
@@ -140,7 +132,8 @@ enum UploadKind {
 /// The attached branch of an upload: the root descriptor, the target pair and the metadata that
 /// must be re-checked at publish time. The temp file lives next to the target.
 struct AttachedUpload {
-    root: crate::fsat::Root,
+    roots: crate::fsat::RootSet,
+    root_name: Option<String>,
     parent: File,
     state: PathBuf,
     stream: u32,
@@ -251,6 +244,16 @@ struct OutStream {
 pub enum Action {
     Reply(String),
     Close(Option<String>),
+}
+
+/// A handshake capability is written `name@version`, exactly once per capability. A bare name or
+/// a non-numeric version is not a capability this protocol understands.
+fn parse_capability(text: &str) -> Option<(&str, u64)> {
+    let (name, version) = text.split_once('@')?;
+    if name.is_empty() || name.contains('@') {
+        return None;
+    }
+    Some((name, version.parse().ok()?))
 }
 
 impl Drop for Session {
@@ -399,13 +402,12 @@ impl Session {
             );
             return Action::Close(Some(response));
         }
-        for required in REQUIRED_CAPABILITIES {
-            let name = required.split('@').next().unwrap_or(required);
-            if !self.capabilities.supports(name) {
+        for (name, version) in REQUIRED_CAPABILITIES {
+            if self.capabilities.version(name) != Some(version) {
                 let response = rpc::error(
                     &request.id,
                     "UNSUPPORTED_CAPABILITY",
-                    &format!("agent does not provide {required}"),
+                    &format!("agent does not provide {name}@{version}"),
                     false,
                 );
                 return Action::Close(Some(response));
@@ -413,18 +415,21 @@ impl Session {
         }
         if let Some(required) = request.params.get("capabilities").and_then(Value::as_array) {
             for entry in required {
-                let name = entry
-                    .as_str()
-                    .unwrap_or_default()
-                    .split('@')
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
-                if !self.capabilities.supports(&name) {
+                let text = entry.as_str().unwrap_or_default();
+                let Some((name, version)) = parse_capability(text) else {
                     let response = rpc::error(
                         &request.id,
                         "UNSUPPORTED_CAPABILITY",
-                        &format!("agent does not provide {name}"),
+                        &format!("capability {text:?} is not written as name@version"),
+                        false,
+                    );
+                    return Action::Close(Some(response));
+                };
+                if self.capabilities.version(name) != Some(version) {
+                    let response = rpc::error(
+                        &request.id,
+                        "UNSUPPORTED_CAPABILITY",
+                        &format!("agent does not provide {name}@{version}"),
                         false,
                     );
                     return Action::Close(Some(response));
@@ -458,16 +463,25 @@ impl Session {
     }
 
     fn doctor(&mut self, request: &Request) -> Action {
-        let result = json!({
+        Action::Reply(rpc::response(&request.id, self.doctor_result()))
+    }
+
+    /// The diagnostic payload shared by the RPC and the standalone `tug-agent doctor` entry point.
+    pub fn doctor_result(&self) -> serde_json::Value {
+        let (state, workspace_state) = crate::fsinfo::state_root_facts();
+        let warnings = crate::fsinfo::warnings(&[state.clone(), workspace_state.clone()]);
+        json!({
             "protocol": { "major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR },
             "agent": { "version": AGENT_VERSION, "installationId": self.installation },
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "stateDir": identity::state_root().display().to_string(),
             "workspaceStateDir": workspace::state_root().display().to_string(),
+            "state": state.to_json(),
+            "workspaceState": workspace_state.to_json(),
+            "warnings": warnings,
             "capabilities": self.capabilities.to_json(),
-        });
-        Action::Reply(rpc::response(&request.id, result))
+        })
     }
 
     fn workspace_open(&mut self, request: &Request) -> Action {
@@ -587,7 +601,55 @@ impl Session {
                 "acceptDigest is only valid with register:true (the human CLI)",
             );
         }
-        match workspace::attach_workspace(id, root, register, accept_digest) {
+        let root_name = request.params.get("rootName").and_then(Value::as_str);
+        let roots = match request.params.get("roots") {
+            None | Some(Value::Null) => None,
+            Some(Value::Object(entries)) => {
+                let mut roots = std::collections::BTreeMap::new();
+                for (name, value) in entries {
+                    let Some(path) = value.as_str() else {
+                        return usage_error(request, "roots values must be absolute paths");
+                    };
+                    roots.insert(name.clone(), path.to_string());
+                }
+                Some(roots)
+            }
+            Some(_) => return usage_error(request, "roots must be an object of root names"),
+        };
+        if let Some(name) = root_name {
+            if !register {
+                return usage_error(request, "rootName is only valid with register:true");
+            }
+            match workspace::attach_secondary_root(id, name, root, accept_digest) {
+                Ok(state) => {
+                    let base = workspace::state_root().join(id);
+                    let mut result = json!({
+                        "workspaceId": id,
+                        "rootName": name,
+                        "root": state.root,
+                        "kind": "attached-root",
+                        "state": "ATTACHED",
+                        "rootIdentity": state.root_identity,
+                        "roots": workspace::attached_roots_json(&base),
+                    });
+                    if let Some(space) = workspace::free_space(std::path::Path::new(&state.root))
+                        .map(|(free, total)| json!({"freeBytes": free, "totalBytes": total}))
+                    {
+                        result["space"] = space;
+                    }
+                    return Action::Reply(rpc::response(&request.id, result));
+                }
+                Err(error) => {
+                    return Action::Reply(match error.data {
+                        Some(data) => {
+                            rpc::error_data(&request.id, error.code, &error.message, false, data)
+                        }
+                        None => rpc::error(&request.id, error.code, &error.message, false),
+                    })
+                }
+            }
+        }
+        match workspace::attach_workspace(id, root, register, accept_digest, roots.as_ref()) {
             Ok(workspace) => {
                 let attached = workspace::read_attached(&workspace.state).ok().flatten();
                 let space = workspace::free_space(&workspace.root)
@@ -599,6 +661,10 @@ impl Session {
                     "state": "ATTACHED",
                     "rootIdentity": attached.and_then(|value| value.root_identity),
                 });
+                let roots = workspace::attached_roots_json(&workspace.state);
+                if !roots.is_empty() {
+                    result["roots"] = json!(roots);
+                }
                 if let Some(space) = space {
                     result["space"] = space;
                 }
@@ -616,6 +682,44 @@ impl Session {
         let Some(id) = request.params.get("workspaceId").and_then(Value::as_str) else {
             return usage_error(request, "workspaceId is required");
         };
+        if let Some((base, name)) = id.split_once('@') {
+            let state = if workspace::validate_workspace_id(base).is_ok()
+                && workspace::validate_root_name(name).is_ok()
+            {
+                workspace::attached_root_state(&workspace::state_root().join(base), name)
+            } else {
+                return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
+            };
+            let Some(attached) = workspace::read_attached_root(&state).ok().flatten() else {
+                return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
+            };
+            let current = crate::fsat::identity_at_path(std::path::Path::new(&attached.root));
+            let identity = match (&attached.root_identity, current) {
+                (_, None) => "missing",
+                (Some(recorded), Some(actual)) => match recorded.compare(&actual) {
+                    crate::workspace::RootComparison::Same => "same",
+                    crate::workspace::RootComparison::Renumbered => "renumbered",
+                    crate::workspace::RootComparison::Unverifiable => "unverifiable",
+                    crate::workspace::RootComparison::Replaced => "replaced",
+                },
+                (None, Some(_)) => "unverifiable",
+            };
+            return Action::Reply(rpc::response(
+                &request.id,
+                json!({
+                    "workspaceId": id,
+                    "rootName": name,
+                    "root": attached.root,
+                    "kind": "attached-root",
+                    "state": "ATTACHED",
+                    "generation": 0,
+                    "manifestDigest": crate::model::Manifest::empty().digest,
+                    "rootIdentity": attached.root_identity,
+                    "identity": identity,
+                    "recovery": false,
+                }),
+            ));
+        }
         if self.registry.get(id).is_none() {
             return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
         }
@@ -915,6 +1019,17 @@ impl Session {
             .get("expectUnknown")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if let Some(name) = request.params.get("rootName").and_then(Value::as_str) {
+            return match workspace::remove_secondary_root(id, name, dry_run) {
+                Ok(value) => Action::Reply(rpc::response(&request.id, value)),
+                Err(error) => Action::Reply(match error.data {
+                    Some(data) => {
+                        rpc::error_data(&request.id, error.code, &error.message, false, data)
+                    }
+                    None => rpc::error(&request.id, error.code, &error.message, false),
+                }),
+            };
+        }
         match crate::admin::remove(id, root, dry_run, expect_unknown) {
             Ok(value) => Action::Reply(rpc::response(&request.id, value)),
             Err(error) => Action::Reply(pool_error_response(&request.id, error)),
@@ -1015,7 +1130,11 @@ impl Session {
             Ok(excludes) => excludes,
             Err(error) => return usage_error(request, &error),
         };
-        let compiled = match crate::model::matcher_digest_for(&excludes) {
+        let only = match only_param(&request.params) {
+            Ok(only) => only,
+            Err(error) => return usage_error(request, &error),
+        };
+        let compiled = match crate::model::matcher_digest_for(&excludes, &only) {
             Ok(digest) => digest,
             Err(error) => return usage_error(request, &error),
         };
@@ -1030,7 +1149,7 @@ impl Session {
             ));
         }
         let matcher_digest = compiled;
-        let claim_policy = Policy { excludes };
+        let claim_policy = Policy { excludes, only };
         if let Some(digest) = desired.as_deref() {
             if !crate::model::is_digest(digest) {
                 return usage_error(request, "desiredManifestDigest must be sha256:<hex>");
@@ -1347,7 +1466,11 @@ impl Session {
             Ok(excludes) => excludes,
             Err(error) => return usage_error(request, &error),
         };
-        match crate::model::compile_matcher_digest(&excludes) {
+        let only = match only_param(&request.params) {
+            Ok(only) => only,
+            Err(error) => return usage_error(request, &error),
+        };
+        match crate::model::compile_matcher_digest(&excludes, &only) {
             Ok((ast, matcher_digest)) => Action::Reply(rpc::response(
                 &request.id,
                 json!({"ast": ast, "matcherDigest": matcher_digest}),
@@ -1356,10 +1479,14 @@ impl Session {
         }
     }
 
-    /// Differential oracle: compile the excludes, check the caller's digest, classify each path.
+    /// Differential oracle: compile excludes and only, check the caller's digest, classify.
     fn policy_classify(&mut self, request: &Request) -> Action {
         let excludes = match excludes_param(&request.params) {
             Ok(excludes) => excludes,
+            Err(error) => return usage_error(request, &error),
+        };
+        let only = match only_param(&request.params) {
+            Ok(only) => only,
             Err(error) => return usage_error(request, &error),
         };
         let Some(provided) = request.params.get("matcherDigest").and_then(Value::as_str) else {
@@ -1368,7 +1495,14 @@ impl Session {
         if !crate::model::is_digest(provided) {
             return usage_error(request, "matcherDigest must be sha256:<hex>");
         }
-        let ast = match crate::model::compile_matcher(&excludes) {
+        let policy = crate::model::Policy { excludes, only };
+        let compiled = match policy.compile() {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                return Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", &error, false))
+            }
+        };
+        let ast = match crate::model::compile_matcher(&policy.excludes, &policy.only) {
             Ok(ast) => ast,
             Err(error) => {
                 return Action::Reply(rpc::error(&request.id, "INVALID_REQUEST", &error, false))
@@ -1379,7 +1513,7 @@ impl Session {
             return Action::Reply(rpc::error(
                 &request.id,
                 "POLICY_MISMATCH",
-                &format!("matcher digest {provided} does not match the compiled excludes {actual}"),
+                &format!("matcher digest {provided} does not match the compiled policy {actual}"),
                 false,
             ));
         }
@@ -1417,11 +1551,7 @@ impl Session {
                     &format!("entries[{index}].isDir must be a boolean"),
                 );
             };
-            excluded.push(crate::model::matches_with_ancestors(
-                &ast.patterns,
-                path,
-                is_dir,
-            ));
+            excluded.push(!compiled.is_managed(path, is_dir));
         }
         Action::Reply(rpc::response(&request.id, json!({"excluded": excluded})))
     }
@@ -1482,7 +1612,7 @@ impl Session {
         if !crate::model::is_digest(provided) {
             return usage_error(request, "matcherDigest must be sha256:<hex>");
         }
-        let compiled = match crate::model::matcher_digest_for(&policy.excludes) {
+        let compiled = match crate::model::matcher_digest_for(&policy.excludes, &policy.only) {
             Ok(digest) => digest,
             Err(error) => return usage_error(request, &error),
         };
@@ -1563,13 +1693,14 @@ impl Session {
             Ok(policy) => policy,
             Err(error) => return Action::Reply(error_response(&request.id, &error)),
         };
-        // A manifest that still contains a path excluded by the current policy must go through
-        // plan/commit so the managed set is filtered; an excluded local file is never adopted.
+        // A manifest that still contains a path outside the current managed set must go through
+        // plan/commit so the managed set is filtered; an excluded or non-included local file is
+        // never adopted.
         let manifest_clean = replica
             .manifest
             .entries
             .iter()
-            .all(|entry| !compiled_policy.is_excluded(&entry.path, entry.is_dir()));
+            .all(|entry| compiled_policy.is_managed(&entry.path, entry.is_dir()));
         if let Some(digest) = desired.as_deref() {
             if digest == replica.manifest.digest
                 // A verify-only caller has no source. Its current, policy-filtered manifest is
@@ -1754,7 +1885,7 @@ impl Session {
         if !crate::model::is_digest(matcher_digest) {
             return usage_error(request, "matcherDigest must be sha256:<hex>");
         }
-        let compiled = match crate::model::matcher_digest_for(&policy.excludes) {
+        let compiled = match crate::model::matcher_digest_for(&policy.excludes, &policy.only) {
             Ok(digest) => digest,
             Err(error) => return usage_error(request, &error),
         };
@@ -1762,7 +1893,9 @@ impl Session {
             return Action::Reply(rpc::error(
                 &request.id,
                 "POLICY_MISMATCH",
-                &format!("matcher digest {matcher_digest} does not match the compiled excludes {compiled}"),
+                &format!(
+                    "matcher digest {matcher_digest} does not match the compiled policy {compiled}"
+                ),
                 false,
             ));
         }
@@ -2252,6 +2385,7 @@ impl Session {
         };
         if workspace::is_attached(&workspace.state) {
             let workspace = workspace.clone();
+            let root_name = request.params.get("root").and_then(Value::as_str);
             return self.attached_transfer_put(
                 request,
                 &workspace,
@@ -2262,7 +2396,11 @@ impl Session {
                 expected_digest,
                 mode,
                 create_parents,
+                root_name,
             );
+        }
+        if request.params.get("root").is_some() {
+            return usage_error(request, "root is only valid for an attached workspace");
         }
         if expected_digest.is_some() || mode.is_some() || create_parents {
             return usage_error(
@@ -2351,6 +2489,62 @@ impl Session {
         Action::Reply(rpc::response(&request.id, json!({"streamId": stream})))
     }
 
+    /// Every valid root of the attachment, with the requested root checked explicitly. A broken
+    /// secondary root is omitted so operations on other roots keep working; requesting it is a
+    /// `ROOT_MISMATCH`.
+    fn attached_root_set(
+        workspace: &crate::workspace::Workspace,
+        root_name: Option<&str>,
+    ) -> Result<crate::fsat::RootSet, crate::fsat::FsError> {
+        let primary = crate::fsat::Root::open_checked(
+            &workspace.root,
+            &workspace.state,
+            workspace.root_identity.as_ref(),
+        )
+        .map_err(|error| {
+            crate::fsat::FsError::with_data("ROOT_MISMATCH", error.message, error.data)
+        })?;
+        let mut mounts = vec![crate::fsat::RootMount {
+            name: None,
+            root: primary,
+        }];
+        let roots = crate::workspace::attached_roots(&workspace.state)
+            .map_err(|error| crate::fsat::FsError::new("STORE_CORRUPT", error))?;
+        for (name, state) in roots {
+            let requested = root_name == Some(name.as_str());
+            match crate::fsat::Root::open_checked(
+                std::path::Path::new(&state.root),
+                &workspace.state,
+                state.root_identity.as_ref(),
+            ) {
+                Ok(root) => mounts.push(crate::fsat::RootMount {
+                    name: Some(name),
+                    root,
+                }),
+                Err(error) if requested => {
+                    return Err(crate::fsat::FsError::with_data(
+                        "ROOT_MISMATCH",
+                        error.message,
+                        error.data,
+                    ))
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(name) = root_name {
+            if !mounts
+                .iter()
+                .any(|mount| mount.name.as_deref() == Some(name))
+            {
+                return Err(crate::fsat::FsError::new(
+                    "INVALID_REQUEST",
+                    format!("attached root {name:?} is not registered"),
+                ));
+            }
+        }
+        Ok(crate::fsat::RootSet { mounts })
+    }
+
     #[allow(clippy::too_many_arguments)] // The wire request has these fields; splitting it only moves the list.
     fn attached_transfer_put(
         &mut self,
@@ -2363,6 +2557,7 @@ impl Session {
         expected_digest: Option<&str>,
         mode: Option<u32>,
         create_parents: bool,
+        root_name: Option<&str>,
     ) -> Action {
         if overwrite && expected_digest.is_none() {
             return usage_error(
@@ -2370,30 +2565,21 @@ impl Session {
                 "overwrite:true on an attached workspace requires expectedDigest",
             );
         }
-        let root = match crate::fsat::Root::open_checked(
-            &workspace.root,
-            &workspace.state,
-            workspace.root_identity.as_ref(),
-        ) {
-            Ok(root) => root,
-            Err(error) => {
-                return Action::Reply(rpc::error_data(
-                    &request.id,
-                    "ROOT_MISMATCH",
-                    &error.message,
-                    false,
-                    error.data,
-                ))
-            }
+        let roots = match Self::attached_root_set(workspace, root_name) {
+            Ok(roots) => roots,
+            Err(error) => return fs_error_action(&request.id, error),
         };
+        let root = roots.named(root_name).expect("checked root is present");
         let attach_lock = match crate::fsat::acquire_attach_shared(&workspace.state) {
             Ok(lock) => lock,
             Err(error) => return fs_error_action(&request.id, error),
         };
-        let mut target = match crate::fsat::write_target(&root, path, create_parents) {
-            Ok(target) => target,
-            Err(error) => return fs_error_action(&request.id, error),
-        };
+        let mut target =
+            match crate::fsat::write_target_in(root, Some(&roots), root_name, path, create_parents)
+            {
+                Ok(target) => target,
+                Err(error) => return fs_error_action(&request.id, error),
+            };
         let (previous_digest, previous_tuple) = if let Some(mut existing) = target.existing.take() {
             if !overwrite {
                 return Action::Reply(rpc::error(&request.id, "DEST_EXISTS", path, false));
@@ -2439,6 +2625,7 @@ impl Session {
         let pending = workspace::PendingWrite {
             parent: target.parent_rel.clone(),
             name: target.name.clone(),
+            root: root_name.map(ToString::to_string),
             temp: Some(temp_name.clone()),
             ino: None,
             dev: None,
@@ -2471,9 +2658,7 @@ impl Session {
             let _ = workspace::clear_pending(&workspace.state, &self.journal_key, stream);
             return Action::Reply(rpc::error(&request.id, "INTERNAL", &error, false));
         }
-        let temporary = PathBuf::from(&workspace.root)
-            .join(&target.parent_rel)
-            .join(&temp_name);
+        let temporary = root.path.join(&target.parent_rel).join(&temp_name);
         self.uploads.insert(
             stream,
             Upload {
@@ -2484,7 +2669,7 @@ impl Session {
                 next_seq: 0,
                 hasher: Sha256::new(),
                 temporary,
-                target: PathBuf::from(&workspace.root).join(path),
+                target: root.path.join(path),
                 file,
                 overwrite,
                 result_path: path.to_string(),
@@ -2492,7 +2677,8 @@ impl Session {
                 _claim_lock: None,
                 _attach_lock: Some(attach_lock),
                 attached: Some(AttachedUpload {
-                    root,
+                    roots,
+                    root_name: root_name.map(ToString::to_string),
                     parent: target.parent,
                     state: workspace.state.clone(),
                     stream,
@@ -2515,31 +2701,21 @@ impl Session {
         request: &Request,
         workspace: &crate::workspace::Workspace,
         path: &str,
+        root_name: Option<&str>,
     ) -> Action {
         if request.params.get("replicaId").is_some() {
             return usage_error(request, "replicaId is not valid for an attached workspace");
         }
-        let root = match crate::fsat::Root::open_checked(
-            &workspace.root,
-            &workspace.state,
-            workspace.root_identity.as_ref(),
-        ) {
-            Ok(root) => root,
-            Err(error) => {
-                return Action::Reply(rpc::error_data(
-                    &request.id,
-                    "ROOT_MISMATCH",
-                    &error.message,
-                    false,
-                    error.data,
-                ))
-            }
+        let roots = match Self::attached_root_set(workspace, root_name) {
+            Ok(roots) => roots,
+            Err(error) => return fs_error_action(&request.id, error),
         };
+        let root = roots.named(root_name).expect("checked root is present");
         let attach_lock = match crate::fsat::acquire_attach_shared(&workspace.state) {
             Ok(lock) => lock,
             Err(error) => return fs_error_action(&request.id, error),
         };
-        let mut read = match crate::fsat::read_file(&root, path) {
+        let mut read = match crate::fsat::read_file_in(root, Some(&roots), root_name, path) {
             Ok(read) => read,
             Err(error) => return fs_error_action(&request.id, error),
         };
@@ -2574,17 +2750,18 @@ impl Session {
             }
             buffer.end();
         });
-        Action::Reply(rpc::response(
-            &request.id,
-            json!({
-                "streamId": stream,
-                "size": size,
-                "digest": digest,
-                "path": path,
-                "mode": mode,
-                "mtimeMs": mtime_ms,
-            }),
-        ))
+        let mut value = json!({
+            "streamId": stream,
+            "size": size,
+            "digest": digest,
+            "path": path,
+            "mode": mode,
+            "mtimeMs": mtime_ms,
+        });
+        if let Some(name) = root_name {
+            value["rootName"] = json!(name);
+        }
+        Action::Reply(rpc::response(&request.id, value))
     }
 
     fn transfer_get(&mut self, request: &Request) -> Action {
@@ -2604,7 +2781,11 @@ impl Session {
         };
         if workspace::is_attached(&workspace.state) {
             let workspace = workspace.clone();
-            return self.attached_transfer_get(request, &workspace, path);
+            let root_name = request.params.get("root").and_then(Value::as_str);
+            return self.attached_transfer_get(request, &workspace, path, root_name);
+        }
+        if request.params.get("root").is_some() {
+            return usage_error(request, "root is only valid for an attached workspace");
         }
         let replica_id = request
             .params
@@ -2889,14 +3070,26 @@ impl Session {
         let mut keep_pending = false;
         let result: Result<Value, crate::fsat::FsError> = (|| {
             let _write_lock = crate::fsat::acquire_write_lock(&attached.state)?;
-            if !attached.root.path_matches_fd() {
+            let root = attached
+                .roots
+                .named(attached.root_name.as_deref())
+                .ok_or_else(|| {
+                    crate::fsat::FsError::new("INTERNAL", "attached upload lost its root")
+                })?;
+            if !root.path_matches_fd() {
                 return Err(crate::fsat::FsError::with_data(
                     "ROOT_MISMATCH",
                     "the attached root changed while the write was in flight",
-                    json!({"root": attached.root.path}),
+                    json!({"root": root.path}),
                 ));
             }
-            let mut target = crate::fsat::write_target(&attached.root, &path, false)?;
+            let mut target = crate::fsat::write_target_in(
+                root,
+                Some(&attached.roots),
+                attached.root_name.as_deref(),
+                &path,
+                false,
+            )?;
             let parent_before = crate::fsat::fstat_tuple(&attached.parent)?;
             let parent_now = crate::fsat::fstat_tuple(&target.parent)?;
             if parent_before.dev != parent_now.dev || parent_before.ino != parent_now.ino {
@@ -3015,6 +3208,9 @@ impl Session {
                 "path": path,
                 "mode": format!("{:04o}", target_mode),
             });
+            if let Some(name) = &attached.root_name {
+                value["rootName"] = json!(name);
+            }
             if let Some(previous) = previous_digest {
                 value["previousDigest"] = json!(previous);
             }
@@ -3500,26 +3696,16 @@ impl Session {
         &mut self,
         request: &Request,
         workspace: &crate::workspace::Workspace,
+        root_name: Option<&str>,
     ) -> Action {
         if request.params.get("claimId").is_some() {
             return usage_error(request, "an attached workspace does not take a claimId");
         }
-        let root = match crate::fsat::Root::open_checked(
-            &workspace.root,
-            &workspace.state,
-            workspace.root_identity.as_ref(),
-        ) {
-            Ok(root) => root,
-            Err(error) => {
-                return Action::Reply(rpc::error_data(
-                    &request.id,
-                    "ROOT_MISMATCH",
-                    &error.message,
-                    false,
-                    error.data,
-                ))
-            }
+        let roots = match Self::attached_root_set(workspace, root_name) {
+            Ok(roots) => roots,
+            Err(error) => return fs_error_action(&request.id, error),
         };
+        let root = roots.named(root_name).expect("checked root is present");
         let Some(argv) = request.params.get("argv").and_then(Value::as_array) else {
             return usage_error(request, "argv is required");
         };
@@ -3547,7 +3733,7 @@ impl Session {
                 }
             }
         }
-        let opened = match crate::fsat::open_dir(&root, cwd.as_deref()) {
+        let opened = match crate::fsat::open_dir_in(root, Some(&roots), root_name, cwd.as_deref()) {
             Ok(opened) => opened,
             Err(error) => return fs_error_action(&request.id, error),
         };
@@ -3596,16 +3782,17 @@ impl Session {
                 let _ = exec::persist(&workspace.state, &record);
                 self.scratch_locks.insert(job_id.clone(), attach_lock);
                 self.jobs.insert(job_id.clone(), Arc::new(job));
-                Action::Reply(rpc::response(
-                    &request.id,
-                    json!({
-                        "jobId": job_id,
-                        "state": record.state,
-                        "stdoutStream": stdout_stream,
-                        "stderrStream": stderr_stream,
-                        "repaired": 0,
-                    }),
-                ))
+                let mut value = json!({
+                    "jobId": job_id,
+                    "state": record.state,
+                    "stdoutStream": stdout_stream,
+                    "stderrStream": stderr_stream,
+                    "repaired": 0,
+                });
+                if let Some(name) = root_name {
+                    value["rootName"] = json!(name);
+                }
+                Action::Reply(rpc::response(&request.id, value))
             }
             Err(error) => Action::Reply(error_response(&request.id, &error)),
         }
@@ -3631,7 +3818,11 @@ impl Session {
             ));
         };
         if workspace::is_attached(&workspace.state) {
-            return self.attached_exec_start(request, &workspace);
+            let root_name = request.params.get("root").and_then(Value::as_str);
+            return self.attached_exec_start(request, &workspace, root_name);
+        }
+        if request.params.get("root").is_some() {
+            return usage_error(request, "root is only valid for an attached workspace");
         }
         let (claim_id, mut replica) = if let Some(claim) = explicit_claim {
             let Some(binding) = self.claims.get(claim) else {
@@ -4192,7 +4383,7 @@ fn reject_removed_fields(params: &Value, names: &[&str]) -> Result<(), String> {
     };
     for name in policy.keys() {
         match name.as_str() {
-            "excludes" => {}
+            "excludes" | "only" => {}
             "preserve" | "deleteManaged" | "contract" | "leaseId" => {
                 return Err(format!("policy.{name} was removed in protocol 1.3"))
             }
@@ -4200,6 +4391,24 @@ fn reject_removed_fields(params: &Value, names: &[&str]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Read `only` as an optional array of strings. Missing means empty.
+fn only_param(params: &Value) -> Result<Vec<String>, String> {
+    let Some(value) = params.get("only") else {
+        return Ok(Vec::new());
+    };
+    let Some(entries) = value.as_array() else {
+        return Err("only must be an array of strings".into());
+    };
+    let mut prefixes = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(prefix) = entry.as_str() else {
+            return Err(format!("only[{index}] must be a string"));
+        };
+        prefixes.push(prefix.to_string());
+    }
+    Ok(prefixes)
 }
 
 /// Read `excludes` as an array of strings. Empty is valid; a missing or malformed value is not.
@@ -4396,7 +4605,7 @@ mod tests {
     fn init(session: &mut Session) {
         let value = reply(
             session,
-            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":3}}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":4}}}"#,
         );
         assert!(value.get("result").is_some(), "{value}");
     }
@@ -4419,7 +4628,7 @@ mod tests {
         let (mut session, _guard) = test_session("handshake");
         let response = reply(
             &mut session,
-            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":3}}}"#,
+            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":4}}}"#,
         );
         assert_eq!(response["result"]["protocol"]["major"], 1);
         assert_eq!(
@@ -4430,6 +4639,95 @@ mod tests {
             32
         );
         assert!(response["result"]["limits"]["maxControl"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn doctor_reports_both_state_roots_as_additive_facts() {
+        let (mut session, _guard) = test_session("doctor-facts");
+        init(&mut session);
+        let response = reply(
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":"doctor","method":"doctor","params":{}}"#,
+        );
+        let result = &response["result"];
+        for key in ["state", "workspaceState"] {
+            let facts = &result[key];
+            for field in [
+                "path",
+                "fsType",
+                "network",
+                "writable",
+                "freeBytes",
+                "totalBytes",
+            ] {
+                assert!(
+                    !facts[field].is_null(),
+                    "{key}.{field} is present: {result}"
+                );
+            }
+            assert!(facts["fsType"].is_string());
+            assert!(facts["network"].is_boolean());
+            assert!(facts["writable"].is_boolean());
+            assert!(facts["freeBytes"].is_u64());
+            assert!(facts["totalBytes"].is_u64());
+        }
+        assert!(result["warnings"].is_array());
+        assert_eq!(result["state"]["path"], result["stateDir"]);
+        assert_eq!(
+            result["workspaceState"]["path"],
+            result["workspaceStateDir"]
+        );
+    }
+
+    #[test]
+    fn handshake_advertises_one_unversioned_capability_spelling() {
+        let (mut session, _guard) = test_session("handshake-capabilities");
+        let response = reply(
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
+                "protocol":{"major":1,"minor":4},
+                "capabilities":["workspace.replicas@1","workspace.policy@2","workspace.invariant@1","workspace.attach@2"]}}"#,
+        );
+        let capabilities = response["result"]["capabilities"]
+            .as_object()
+            .expect("capability map");
+        assert_eq!(capabilities["workspace.replicas"], 1);
+        assert_eq!(capabilities["workspace.policy"], 2);
+        assert_eq!(capabilities["workspace.invariant"], 1);
+        assert_eq!(capabilities["workspace.attach"], 2);
+        assert!(
+            capabilities.keys().all(|name| !name.contains('@')),
+            "the response map carries unversioned names only: {capabilities:?}"
+        );
+        assert!(capabilities.get("workspace.policy@2").is_none());
+    }
+
+    #[test]
+    fn handshake_refuses_a_capability_at_the_wrong_version_or_spelling() {
+        for capability in [
+            "workspace.policy@1",
+            "workspace.invariant@2",
+            "workspace.attach@3",
+            "workspace.policy",
+            "workspace.policy@two",
+        ] {
+            let (mut session, _guard) = test_session("handshake-capability-version");
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"session.initialize","params":{{
+                    "protocol":{{"major":1,"minor":4}},
+                    "capabilities":["{capability}"]}}}}"#
+            );
+            match session.handle(&request) {
+                Action::Close(Some(response)) => {
+                    let value: Value = serde_json::from_str(&response).unwrap();
+                    assert_eq!(
+                        value["error"]["code"], "UNSUPPORTED_CAPABILITY",
+                        "{capability}: {value}"
+                    );
+                }
+                _ => panic!("expected close with UNSUPPORTED_CAPABILITY for {capability}"),
+            }
+        }
     }
 
     #[test]
@@ -4493,15 +4791,18 @@ mod tests {
 
     #[test]
     fn protocol_minor_mismatch_closes_before_mutation() {
-        let (mut session, _guard) = test_session("protocol-minor");
-        match session.handle(
-            r#"{"jsonrpc":"2.0","id":2,"method":"session.initialize","params":{"protocol":{"major":1,"minor":0}}}"#,
-        ) {
-            Action::Close(Some(response)) => {
-                let value: Value = serde_json::from_str(&response).unwrap();
-                assert_eq!(value["error"]["code"], "UNSUPPORTED_PROTOCOL");
+        for minor in [3, 5] {
+            let (mut session, _guard) = test_session("protocol-minor");
+            let request = format!(
+                r#"{{"jsonrpc":"2.0","id":2,"method":"session.initialize","params":{{"protocol":{{"major":1,"minor":{minor}}}}}}}"#
+            );
+            match session.handle(&request) {
+                Action::Close(Some(response)) => {
+                    let value: Value = serde_json::from_str(&response).unwrap();
+                    assert_eq!(value["error"]["code"], "UNSUPPORTED_PROTOCOL", "{minor}");
+                }
+                _ => panic!("expected close with error"),
             }
-            _ => panic!("expected close with error"),
         }
     }
 
@@ -4587,6 +4888,288 @@ mod tests {
         );
         assert!(!workspace::state_root().join("attached-a").exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attached_secondary_roots_register_route_and_remove_independently() {
+        let (mut session, _guard) = test_session("attached-roots");
+        init(&mut session);
+        let primary = attached_root("roots-primary");
+        let secondary = attached_root("roots-secondary");
+        fs::write(secondary.join("file.txt"), b"out").unwrap();
+        let id = "attached-roots";
+        let first = attach_value(&mut session, id, &primary, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let added = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"root","method":"workspace.attach","params":{
+                "workspaceId":id,"root":secondary.to_string_lossy(),"rootName":"out","register":true}}),
+        );
+        assert_eq!(added["result"]["kind"], "attached-root", "{added}");
+        assert!(
+            added["result"]["rootIdentity"]["ino"].as_u64().is_some(),
+            "{added}"
+        );
+
+        let status = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"s","method":"workspace.status","params":{"workspaceId":id}}),
+        );
+        assert_eq!(status["result"]["roots"][0]["rootName"], "out", "{status}");
+        let listed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"l","method":"workspace.list","params":{}}),
+        );
+        assert!(
+            listed["result"]["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["workspaceId"] == format!("{id}@out") && entry["kind"] == "attached-root"
+                }),
+            "{listed}"
+        );
+
+        // A symlink from the primary root into the secondary root reports the final root and path.
+        std::os::unix::fs::symlink(secondary.join("file.txt"), primary.join("link.txt")).unwrap();
+        let unsafe_path = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"g","method":"transfer.get","params":{
+                "workspaceId":id,"path":"link.txt"}}),
+        );
+        assert_eq!(unsafe_path["error"]["code"], "PATH_UNSAFE", "{unsafe_path}");
+        assert_eq!(
+            unsafe_path["error"]["data"]["resolvedRoot"], "out",
+            "{unsafe_path}"
+        );
+        assert_eq!(
+            unsafe_path["error"]["data"]["resolved"], "file.txt",
+            "{unsafe_path}"
+        );
+        let read = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"transfer.get","params":{
+                "workspaceId":id,"path":"file.txt","root":"out"}}),
+        );
+        assert!(read["result"]["streamId"].as_u64().is_some(), "{read}");
+        assert_eq!(read["result"]["rootName"], "out", "{read}");
+
+        let exec = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"x","method":"exec.start","params":{
+                "workspaceId":id,"root":"out","argv":["/bin/sh","-c","cat file.txt"]}}),
+        );
+        assert!(exec["result"]["jobId"].is_string(), "{exec}");
+        assert_eq!(exec["result"]["rootName"], "out", "{exec}");
+        let job = exec["result"]["jobId"].as_str().unwrap().to_string();
+        let _ = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"c","method":"exec.cancel","params":{"jobId":job,"graceMs":2000}}),
+        );
+        wait_terminal(&mut session, &job);
+
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&secondary);
+    }
+
+    #[test]
+    fn attached_secondary_root_identity_and_overlap_are_per_root() {
+        let (mut session, _guard) = test_session("attached-root-guard");
+        init(&mut session);
+        let primary = attached_root("root-guard-primary");
+        let secondary = attached_root("root-guard-secondary");
+        let id = "attached-root-guard";
+        let first = attach_value(&mut session, id, &primary, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let inside = primary.join("inside");
+        fs::create_dir_all(&inside).unwrap();
+        let overlap = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"workspace.attach","params":{
+                "workspaceId":id,"root":inside.to_string_lossy(),"rootName":"inside","register":true}}),
+        );
+        assert_eq!(
+            overlap["error"]["code"], "WORKSPACE_ROOT_CONFLICT",
+            "{overlap}"
+        );
+        let added = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"a","method":"workspace.attach","params":{
+                "workspaceId":id,"root":secondary.to_string_lossy(),"rootName":"out","register":true}}),
+        );
+        assert!(added.get("result").is_some(), "{added}");
+        // A managed root inside a secondary root is refused by the ordinary reservation.
+        let nested = secondary.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let conflict = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"m","method":"workspace.open","params":{
+                "workspaceId":"managed-inside-root","root":nested.to_string_lossy(),"adopt":true}}),
+        );
+        assert_eq!(
+            conflict["error"]["code"], "WORKSPACE_ROOT_CONFLICT",
+            "{conflict}"
+        );
+        let base = workspace::state_root().join(id);
+        let child = crate::workspace::attached_root_state(&base, "out");
+        let mut state = crate::workspace::read_attached_root(&child)
+            .unwrap()
+            .unwrap();
+        state.root_identity = Some(crate::workspace::RootIdentity {
+            dev: 1,
+            ino: 2,
+            birth_ns: Some(1),
+        });
+        crate::workspace::write_attached(&child, &state).unwrap();
+        let refused = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"transfer.get","params":{
+                "workspaceId":id,"path":"file.txt","root":"out"}}),
+        );
+        assert_eq!(refused["error"]["code"], "ROOT_MISMATCH", "{refused}");
+        let primary_read = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"p","method":"workspace.status","params":{"workspaceId":id}}),
+        );
+        assert_eq!(primary_read["result"]["identity"], "same", "{primary_read}");
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"rm","method":"workspace.remove","params":{
+                "workspaceId":id,"rootName":"out","dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert!(secondary.exists(), "remove-root deleted the root");
+        assert!(!workspace::state_root().join(format!("{id}@out")).exists());
+        assert!(workspace::state_root().join(id).exists());
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&secondary);
+    }
+
+    #[test]
+    fn attached_root_set_mismatch_and_remove_order_are_refused_and_complete() {
+        let (mut session, _guard) = test_session("attached-root-set");
+        init(&mut session);
+        let primary = attached_root("root-set-primary");
+        let secondary = attached_root("root-set-secondary");
+        let id = "attached-root-set";
+        let first = attach_value(&mut session, id, &primary, true, None);
+        assert!(first.get("result").is_some(), "{first}");
+        let added = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"a","method":"workspace.attach","params":{
+                "workspaceId":id,"root":secondary.to_string_lossy(),"rootName":"out","register":true}}),
+        );
+        assert!(added.get("result").is_some(), "{added}");
+        let mismatch = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"m","method":"workspace.attach","params":{
+                "workspaceId":id,"root":primary.to_string_lossy(),
+                "roots":{"out":secondary.to_string_lossy(),"other":secondary.to_string_lossy()}}}),
+        );
+        assert_eq!(mismatch["error"]["code"], "ROOT_MISMATCH", "{mismatch}");
+        assert_eq!(mismatch["error"]["data"]["reason"], "roots", "{mismatch}");
+        let matched = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"ok","method":"workspace.attach","params":{
+                "workspaceId":id,"root":primary.to_string_lossy(),
+                "roots":{"out":secondary.to_string_lossy()},"register":false}}),
+        );
+        assert!(matched.get("result").is_some(), "{matched}");
+
+        let busy = {
+            let base = workspace::state_root().join(id);
+            let _shared = crate::fsat::acquire_attach_shared(&base).unwrap();
+            call(
+                &mut session,
+                json!({"jsonrpc":"2.0","id":"b","method":"workspace.attach","params":{
+                    "workspaceId":id,"root":attached_root("root-set-busy").to_string_lossy(),
+                    "rootName":"busy","register":true}}),
+            )
+        };
+        assert_eq!(busy["error"]["code"], "WORKSPACE_BUSY", "{busy}");
+
+        let removed = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"rm","method":"workspace.remove","params":{
+                "workspaceId":id,"dryRun":false}}),
+        );
+        assert_eq!(removed["result"]["removed"], true, "{removed}");
+        assert!(!workspace::state_root().join(id).exists());
+        assert!(!workspace::state_root().join(format!("{id}@out")).exists());
+        assert!(primary.exists(), "remove deleted the primary root");
+        assert!(secondary.exists(), "remove deleted the secondary root");
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&secondary);
+    }
+
+    #[test]
+    fn attached_cross_root_chain_and_unregistered_hop_keep_the_resolution_rule() {
+        let (mut session, _guard) = test_session("attached-root-chain");
+        init(&mut session);
+        let primary = attached_root("root-chain-primary");
+        let first = attached_root("root-chain-first");
+        let second = attached_root("root-chain-second");
+        fs::write(second.join("target.txt"), b"target").unwrap();
+        let id = "attached-root-chain";
+        assert!(attach_value(&mut session, id, &primary, true, None)
+            .get("result")
+            .is_some());
+        assert!(call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"a","method":"workspace.attach","params":{
+                "workspaceId":id,"root":first.to_string_lossy(),"rootName":"first","register":true}}),
+        ).get("result").is_some());
+        assert!(call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"b","method":"workspace.attach","params":{
+                "workspaceId":id,"root":second.to_string_lossy(),"rootName":"second","register":true}}),
+        ).get("result").is_some());
+        // primary/link -> first/link2 -> second/target.txt; each hop is registered.
+        std::os::unix::fs::symlink(first.join("link2"), primary.join("link")).unwrap();
+        std::os::unix::fs::symlink(second.join("target.txt"), first.join("link2")).unwrap();
+        let resolved = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"r","method":"transfer.get","params":{
+                "workspaceId":id,"path":"link"}}),
+        );
+        assert_eq!(resolved["error"]["code"], "PATH_UNSAFE", "{resolved}");
+        assert_eq!(
+            resolved["error"]["data"]["resolvedRoot"], "second",
+            "{resolved}"
+        );
+        assert_eq!(
+            resolved["error"]["data"]["resolved"], "target.txt",
+            "{resolved}"
+        );
+        // A hop to a path outside every registered root has no resolution.
+        std::os::unix::fs::symlink("/etc/hostname", primary.join("outside")).unwrap();
+        let outside = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"o","method":"transfer.get","params":{
+                "workspaceId":id,"path":"outside"}}),
+        );
+        assert_eq!(outside["error"]["code"], "PATH_UNSAFE", "{outside}");
+        assert!(
+            outside["error"]["data"].get("resolved").is_none(),
+            "{outside}"
+        );
+        // A same-root resolution never carries resolvedRoot.
+        std::os::unix::fs::symlink(primary.join("inside.txt"), primary.join("same")).unwrap();
+        fs::write(primary.join("inside.txt"), b"inside").unwrap();
+        let same = call(
+            &mut session,
+            json!({"jsonrpc":"2.0","id":"s","method":"transfer.get","params":{
+                "workspaceId":id,"path":"same"}}),
+        );
+        assert_eq!(same["error"]["data"]["resolved"], "inside.txt", "{same}");
+        assert!(
+            same["error"]["data"].get("resolvedRoot").is_none(),
+            "{same}"
+        );
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&first);
+        let _ = fs::remove_dir_all(&second);
     }
 
     #[test]
@@ -5108,6 +5691,7 @@ mod tests {
             &workspace::PendingWrite {
                 parent: ".".into(),
                 name: "file.txt".into(),
+                root: None,
                 temp: Some(".tug-upload-old".into()),
                 ino: Some(metadata.ino()),
                 dev: Some(metadata.dev()),
@@ -5147,6 +5731,7 @@ mod tests {
             &workspace::PendingWrite {
                 parent: ".".into(),
                 name: "file.txt".into(),
+                root: None,
                 temp: Some(".tug-upload-linked".into()),
                 ino: Some(metadata.ino()),
                 dev: Some(metadata.dev()),
@@ -5238,6 +5823,7 @@ mod tests {
             &workspace::PendingWrite {
                 parent: ".".into(),
                 name: "file.txt".into(),
+                root: None,
                 temp: Some(".tug-upload-remove".into()),
                 ino: Some(metadata.ino()),
                 dev: Some(metadata.dev()),
@@ -5404,6 +5990,7 @@ mod tests {
             &workspace::PendingWrite {
                 parent: ".".into(),
                 name: "file.txt".into(),
+                root: None,
                 temp: Some(".tug-upload-crash".into()),
                 ino: Some(metadata.ino()),
                 dev: Some(metadata.dev()),
@@ -7502,7 +8089,7 @@ mod tests {
     }
 
     fn empty_matcher() -> String {
-        crate::model::matcher_digest_for(&[]).unwrap()
+        crate::model::matcher_digest_for(&[], &[]).unwrap()
     }
 
     fn wait_terminal(session: &mut Session, job_id: &str) {
@@ -7898,7 +8485,8 @@ mod tests {
         fs::write(root.join("src/app.txt"), b"drifted again").unwrap();
         fs::create_dir_all(root.join("keep")).unwrap();
         fs::write(root.join("keep/local.txt"), b"local").unwrap();
-        let matcher = crate::model::matcher_digest_for(&["keep/local.txt".to_string()]).unwrap();
+        let matcher =
+            crate::model::matcher_digest_for(&["keep/local.txt".to_string()], &[]).unwrap();
         let claim = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"c3","method":"replica.claim","params":{
@@ -8255,7 +8843,7 @@ mod tests {
     #[test]
     fn run_loop_answers_over_a_byte_stream() {
         let mut request = Vec::new();
-        frame::write_control(&mut request, r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":3}}}"#).unwrap();
+        frame::write_control(&mut request, r#"{"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{"protocol":{"major":1,"minor":4}}}"#).unwrap();
         frame::write_control(
             &mut request,
             r#"{"jsonrpc":"2.0","id":"2","method":"session.shutdown"}"#,

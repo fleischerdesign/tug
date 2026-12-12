@@ -25,7 +25,7 @@ function attachedProject() {
         ssh: 'test@127.0.0.1',
         port: 1,
         allow: ['attach'],
-        attachments: { aosp: { root: '/remote/tree' } },
+        attachments: { aosp: { root: '/remote/tree', roots: { out: '/fast/out' } } },
       },
     },
   }));
@@ -55,14 +55,14 @@ function attachedProject() {
   return { project, configDir };
 }
 
-function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = {}) {
+function fakeClient({ files = new Map(), directories = new Set(), exec = [], resolved = new Map() } = {}) {
   let nextStream = 100;
   const buffers = new Map();
   const jobs = new Map();
   const uploads = [];
   const uploadPaths = new Map();
   return {
-    info: { capabilities: { 'workspace.attach@1': 1 } },
+    info: { capabilities: { 'workspace.attach': 2 } },
     uploads,
     files,
     async request(method, params) {
@@ -76,6 +76,16 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
             space: { freeBytes: 1, totalBytes: 2 },
           };
         case 'transfer.get': {
+          const redirect = resolved.get(params.path);
+          if (redirect !== undefined && params.root !== redirect.root) {
+            throw new AgentError('PATH_UNSAFE', `symlink ${params.path}`, false, {
+              reason: 'symlink',
+              path: params.path,
+              target: redirect.path,
+              resolved: redirect.relative,
+              resolvedRoot: redirect.root,
+            });
+          }
           if (directories.has(params.path)) {
             throw new AgentError('PATH_UNSAFE', `not a regular file: ${params.path}`, false, {
               path: params.path,
@@ -98,7 +108,7 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
           const bytes = files.get(params.path);
           const streamId = nextStream++;
           buffers.set(streamId, bytes);
-          return { streamId, size: bytes.length, digest: digest(bytes), path: params.path, mode: '100644' };
+          return { streamId, size: bytes.length, digest: digest(bytes), path: params.path, mode: '100644', ...(params.root === undefined ? {} : { rootName: params.root }) };
         }
         case 'transfer.put': {
           if (params.createParents === true) {
@@ -144,8 +154,9 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
     },
     async upload(streamId, bytes) {
       uploads.push(bytes);
-      files.set(uploadPaths.get(streamId), bytes);
-      return { digest: digest(bytes), size: bytes.length, path: `stream-${streamId}` };
+      const target = uploadPaths.get(streamId);
+      files.set(target, bytes);
+      return { digest: digest(bytes), size: bytes.length, path: target };
     },
     close() {},
   };
@@ -153,7 +164,7 @@ function fakeClient({ files = new Map(), directories = new Set(), exec = [] } = 
 
 const NATIVE_NAMES = ['read', 'write', 'edit', 'glob', 'grep', 'shell', 'patch'];
 
-async function harness(project, client, declared) {
+async function harness(project, client, declared, startBackground) {
   const natives = new Map();
   const local = [];
   for (const name of NATIVE_NAMES) {
@@ -181,7 +192,7 @@ async function harness(project, client, declared) {
   const cleanup = await installAttachedTools(ctx, {
     connect: async () => client,
     assertPermission: async (...args) => { permissions.push(args); },
-    startBackground: async ({ session, argv }) => ({
+    startBackground: startBackground ?? (async ({ session, argv }) => ({
       key: 'attached:job-1',
       jobId: 'job-1',
       sessionID: 'ses_attached_tools',
@@ -198,7 +209,7 @@ async function harness(project, client, declared) {
       stderrBytes: 0,
       stdoutTail: '',
       stderrTail: '',
-    }),
+    })),
   });
   return { tools: natives, local, permissions, cleanup };
 }
@@ -333,6 +344,142 @@ describe('attached native wrapper outputs', () => {
     }
   });
 
+  test('shellArgv is the argv prefix in permissions and background start', async () => {
+    const { project, configDir } = attachedProject();
+    const paths = configPaths(project, { configDir });
+    const raw = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));
+    delete raw.shell;
+    raw.shellArgv = ['bash', '-lc'];
+    fs.writeFileSync(paths.projectFile, JSON.stringify(raw));
+    const starts = [];
+    const job = (session, argv) => ({
+      key: 'attached:job-1', jobId: 'job-1', sessionID: 'ses_attached_tools',
+      workspace: session.config.name, directory: session.directory, target: 'attached',
+      host: session.host.alias, argv: [...argv], state: 'running', supervised: true,
+      notificationID: 'attached:job-1', startedAt: Date.now(),
+      stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
+    });
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { tools, permissions, cleanup } = await harness(
+      project,
+      fakeClient({}),
+      new Set(['shell']),
+      async (input) => { starts.push(input); return job(input.session, input.argv); },
+    );
+    try {
+      await tools.get('shell').execute({ command: 'echo custom', background: true }, context);
+      assert.deepEqual(starts[0].argv, ['bash', '-lc', 'echo custom']);
+      const run = permissions.find((entry) => entry[2] === 'tug.run');
+      assert.deepEqual(run[4].argv, ['bash', '-lc', 'echo custom']);
+      const shell = permissions.find((entry) => entry[2] === 'shell');
+      assert.deepEqual(shell[4].argv, ['bash', '-lc', 'echo custom']);
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
+  test('background shell retries one cross-root workdir and keeps a second error', async () => {
+    const { project, configDir } = attachedProject();
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const job = (session, argv) => ({
+      key: 'attached:job-1', jobId: 'job-1', sessionID: 'ses_attached_tools',
+      workspace: session.config.name, directory: session.directory, target: 'attached',
+      host: session.host.alias, argv: [...argv], state: 'running', supervised: true,
+      notificationID: 'attached:job-1', startedAt: Date.now(),
+      stdoutBytes: 0, stderrBytes: 0, stdoutTail: '', stderrTail: '',
+    });
+    const starts = [];
+    const { tools, permissions, cleanup } = await harness(
+      project,
+      fakeClient({}),
+      new Set(['shell']),
+      async (input) => {
+        starts.push(input);
+        if (starts.length === 1) {
+          throw new AgentError('PATH_UNSAFE', 'cross-root workdir', false, {
+            reason: 'symlink',
+            resolved: 'soong/build.log',
+            resolvedRoot: 'out',
+          });
+        }
+        return job(input.session, input.argv);
+      },
+    );
+    try {
+      const result = await tools.get('shell').execute({ command: 'cat build.log', workdir: 'nested', background: true }, context);
+      assert.match(String(result.content), /Background job job-1 started/);
+      assert.equal(starts.length, 2);
+      assert.equal(starts[0].cwd, 'nested');
+      assert.equal(starts[1].root, 'out');
+      assert.equal(starts[1].cwd, 'soong/build.log');
+      const shell = permissions.filter((entry) => entry[2] === 'shell');
+      assert.equal(shell.length, 2);
+      assert.equal(shell.at(-1)[4].root, 'out');
+      assert.equal(shell.at(-1)[4].cwd, 'soong/build.log');
+      const run = permissions.filter((entry) => entry[2] === 'tug.run');
+      assert.equal(run.length, 2);
+      assert.equal(run.at(-1)[4].root, 'out');
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+
+    process.env.TUG_CONFIG_DIR = configDir;
+    let attempts = 0;
+    const failing = await harness(
+      project,
+      fakeClient({}),
+      new Set(['shell']),
+      async () => {
+        attempts += 1;
+        throw new AgentError('PATH_UNSAFE', 'still unsafe', false, {
+          reason: 'symlink',
+          resolved: 'soong/build.log',
+          resolvedRoot: 'out',
+        });
+      },
+    );
+    try {
+      await assert.rejects(
+        () => failing.tools.get('shell').execute({ command: 'true', workdir: 'nested', background: true }, context),
+        (error) => error.code === 'PATH_UNSAFE',
+      );
+      assert.equal(attempts, 2, 'exactly one retry, no third attempt');
+    } finally {
+      await failing.cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+
+    process.env.TUG_CONFIG_DIR = configDir;
+    let unresolved = 0;
+    const noResolved = await harness(
+      project,
+      fakeClient({}),
+      new Set(['shell']),
+      async () => {
+        unresolved += 1;
+        throw new AgentError('PATH_UNSAFE', 'missing parent', false, { reason: 'missing-parent' });
+      },
+    );
+    try {
+      await assert.rejects(
+        () => noResolved.tools.get('shell').execute({ command: 'true', workdir: 'nested', background: true }, context),
+        (error) => error.code === 'PATH_UNSAFE',
+      );
+      assert.equal(unresolved, 1, 'no retry without resolved');
+    } finally {
+      await noResolved.cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
   test('a background shell refuses an empty session id before starting a job', async () => {
     const { project, configDir } = attachedProject();
     const client = fakeClient({});
@@ -346,6 +493,48 @@ describe('attached native wrapper outputs', () => {
           && error.code === 'INVALID_REQUEST'
           && /session id/i.test(error.message),
       );
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
+  test('secondary roots use attachment@root permission keys and retry once', async () => {
+    const { project, configDir } = attachedProject();
+    const client = fakeClient({ files: new Map([['soong/build.log', Buffer.from('log\n')]]) });
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { tools, permissions, cleanup } = await harness(project, client, new Set(['read']));
+    try {
+      const result = await tools.get('read').execute({ path: '/fast/out/soong/build.log' }, context);
+      assert.match(String(result.content), /\[worker:attached@out\] /);
+      assert.equal(permissions.at(-1)[2], 'tug.read');
+      assert.deepEqual(permissions.at(-1)[3], ['tug:worker/aosp@out/soong/build.log']);
+      assert.equal(permissions.at(-1)[4].root, 'out');
+    } finally {
+      await cleanup();
+      if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;
+      else process.env.TUG_CONFIG_DIR = oldConfigDir;
+    }
+  });
+
+  test('a cross-root resolved asks with the secondary key and retries once', async () => {
+    const { project, configDir } = attachedProject();
+    const client = fakeClient({
+      files: new Map([['file.txt', Buffer.from('value\n')]]),
+      resolved: new Map([['link.txt', { root: 'out', relative: 'file.txt', path: '/fast/out/file.txt' }]]),
+    });
+    const oldConfigDir = process.env.TUG_CONFIG_DIR;
+    process.env.TUG_CONFIG_DIR = configDir;
+    const { tools, permissions, cleanup } = await harness(project, client, new Set(['read']));
+    try {
+      const result = await tools.get('read').execute({ path: 'link.txt' }, context);
+      assert.match(String(result.content), /\[worker:attached@out\] /);
+      assert.deepEqual(permissions.map((entry) => entry[3][0]), [
+        'tug:worker/aosp/link.txt',
+        'tug:worker/aosp@out/file.txt',
+      ]);
     } finally {
       await cleanup();
       if (oldConfigDir === undefined) delete process.env.TUG_CONFIG_DIR;

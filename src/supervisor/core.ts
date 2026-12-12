@@ -463,7 +463,13 @@ export class SupervisorCore {
         env: request.env,
         ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
         ...(attached
-          ? { attached: { root: record.attachedRoot ?? '' } }
+          ? {
+            attached: {
+              root: record.attachedRoot ?? '',
+              ...(record.attachedRootName === undefined ? {} : { rootName: record.attachedRootName }),
+              ...(record.attachedRoots === undefined ? {} : { roots: record.attachedRoots }),
+            },
+          }
           : {
             ...(request.expectedGeneration === undefined ? {} : { expectedGeneration: request.expectedGeneration }),
             ...(request.expectedManifestDigest === undefined ? {} : { expectedManifestDigest: request.expectedManifestDigest }),
@@ -471,7 +477,14 @@ export class SupervisorCore {
             ...(request.preferReplica === undefined ? {} : { preferReplica: request.preferReplica }),
             ...(request.maxReplicas === undefined ? {} : { maxReplicas: request.maxReplicas }),
             ...(request.idleMs === undefined ? {} : { idleMs: request.idleMs }),
-            ...(request.syncPolicy === undefined ? {} : { syncPolicy: request.syncPolicy }),
+            ...(request.syncPolicy === undefined
+              ? {}
+              : {
+                syncPolicy: {
+                  excludes: request.syncPolicy.excludes,
+                  only: request.syncPolicy.only ?? [],
+                },
+              }),
             ...(record.target === 'scratch' ? { unmanaged: true } : {}),
             assertOwnership: () => !this.requireLock || this.store.ownsLock(this.supervisor.instance),
           }),
@@ -778,6 +791,8 @@ export class SupervisorCore {
       ...(request.target === undefined ? {} : { target: request.target }),
       ...(request.attachment === undefined ? {} : { attachment: request.attachment }),
       ...(request.attachedRoot === undefined ? {} : { attachedRoot: request.attachedRoot }),
+      ...(request.attachedRootName === undefined ? {} : { attachedRootName: request.attachedRootName }),
+      ...(request.attachedRoots === undefined ? {} : { attachedRoots: request.attachedRoots }),
       host: request.host,
       argv: [...request.argv],
       ...(request.cwd === undefined ? {} : { cwd: request.cwd }),

@@ -48,6 +48,21 @@ export interface CollectOptions {
 
 const DEFAULT_TIMEOUT = 30_000;
 const DEFAULT_CREDIT = 4 * 1024 * 1024;
+/** Protocol 1.4 is a clean break: both sides pin exactly this major and minor. */
+export const PROTOCOL_MAJOR = 1;
+export const PROTOCOL_MINOR = 4;
+/**
+ * Capabilities every 1.4 agent provides, with the exact version the controller requires. A
+ * version is part of the contract: `workspace.policy@1` never satisfies the `workspace.policy@2`
+ * requirement.
+ */
+export const REQUIRED_CAPABILITIES = [
+  { name: 'workspace.replicas', version: 1 },
+  { name: 'workspace.policy', version: 2 },
+  { name: 'workspace.invariant', version: 1 },
+] as const;
+/** The one optional capability a 1.4 controller checks before an attached operation. */
+export const WORKSPACE_ATTACH_VERSION = 2;
 
 export class AgentClient {
   private readonly transport: AgentTransport;
@@ -133,7 +148,7 @@ export class AgentClient {
     let result: AgentInfo;
     try {
       result = (await provisional.request('session.initialize', {
-        protocol: { major: 1, minor: 3 },
+        protocol: { major: PROTOCOL_MAJOR, minor: PROTOCOL_MINOR },
         client: { name: 'tug', version: TUG_VERSION, instance: `${process.pid}-${Date.now()}` },
         capabilities: options.capabilities ?? [],
       }, options.timeoutMs ?? 15_000)) as AgentInfo;
@@ -150,29 +165,36 @@ export class AgentClient {
           throw new AgentError('INVALID_FRAME', `agent connection failed: ${detail}`, error.retryable, error.details);
         }
       }
-      // An older release refuses the protocol 1.3 required capabilities. There is exactly one
+      // An older release refuses the protocol 1.4 required capabilities. There is exactly one
       // connection attempt and no fallback: report the version mismatch, not a capability probe.
       if (error instanceof AgentError && error.code === 'UNSUPPORTED_CAPABILITY') {
         throw new AgentError(
           'UNSUPPORTED_PROTOCOL',
-          `the agent is not a protocol 1.3 peer (${error.message}); upgrade controller and agent together`,
+          `the agent is not a protocol 1.4 peer (${error.message}); upgrade controller and agent together`,
           false,
           error.details,
         );
       }
       throw error;
     }
-    if (!result?.protocol || result.protocol.major !== 1 || result.protocol.minor !== 3) {
+    if (!result?.protocol || result.protocol.major !== PROTOCOL_MAJOR || result.protocol.minor !== PROTOCOL_MINOR) {
       provisional.close();
-      throw new AgentError('UNSUPPORTED_PROTOCOL', 'agent does not provide exactly protocol 1.3; upgrade controller and agent together');
+      throw new AgentError('UNSUPPORTED_PROTOCOL', `agent does not provide exactly protocol ${PROTOCOL_MAJOR}.${PROTOCOL_MINOR}; upgrade controller and agent together`);
     }
-    // One managed-sync contract. Every 1.3 agent provides all three; a missing one is a broken
-    // or mismatched install, never a reason to fall back.
-    for (const capability of ['workspace.replicas@1', 'workspace.policy@1', 'workspace.invariant@1']) {
-      const name = capability.split('@')[0]!;
-      if (result.capabilities?.[capability] !== 1 && result.capabilities?.[name] !== 1) {
+    // One spelling per capability: the agent's map is keyed by the unversioned name and carries
+    // the exact integer version. A versioned map key (`workspace.policy@2`) is a second spelling
+    // and is refused even when an unversioned entry is also present.
+    for (const name of Object.keys(result.capabilities ?? {})) {
+      if (name.includes('@')) {
         provisional.close();
-        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${capability}; upgrade controller and agent together`);
+        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent advertises the versioned capability key ${name}; the response map carries unversioned names only`);
+      }
+    }
+    for (const capability of REQUIRED_CAPABILITIES) {
+      const advertised = result.capabilities?.[capability.name];
+      if (advertised !== capability.version) {
+        provisional.close();
+        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${capability.name}@${capability.version} (advertises ${String(advertised)}); upgrade controller and agent together`);
       }
     }
     const maxData = result.limits?.maxData;

@@ -2,7 +2,7 @@
 export { compileExcludes, configDirOf, configPaths, createProjectFromRegistry, defaultRemoteRoot, defaultWorkspaceName, initProjectConfig, loadConfig, loadConfigDocuments, loadHostRegistry, loadProjectConfig, saveConfigDocuments, } from './config.js';
 export { TugError, friendlyErrorMessage } from './errors.js';
 export { EDIT_PREVIEW_CHARS, EDIT_SNIPPET_MAX_CHARS, MODEL_TEXT_MAX_CHARS, PERMISSION_PREVIEW_CHARS, REMOTE_READ_DEFAULT_LINES, REMOTE_TEXT_MAX_FILE_BYTES, applyEdit, assertEditableText, countTextLines, decodeText, editSnippet, encodeText, findOccurrences, lineNumberAt, lineWindow, } from './remote-text.js';
-export { hostViews, selectHost } from './hosts.js';
+export { HostUnreachableError, candidateHosts, hostViews, probeHost, resolveHost, selectHost, withProbes } from './hosts.js';
 export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';
 export { PhaseTimings, RUN_PHASES, emitTimings, formatScanStats, formatTimings } from './timing.js';
 export { PROCESS_SCAN_SCRIPT, inspectProcesses, joinProcessScan, parseProcessScan, processScanArgv, replicaIdForPath, unavailableProcessReport, } from './processes.js';

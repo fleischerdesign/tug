@@ -57,7 +57,7 @@ const host = { alias: 'node', transport: { kind: 'ssh', ssh: 'u@h', port: 22 }, 
 function summary(manifestDigest = 'sha256:desired') {
   return {
     planDigest: 'sha256:plan',
-    planToken: 'tug-plan-v2:test',
+    planToken: 'tug-plan-v3:test',
     changes: [],
     needed: [],
     generation: 3,

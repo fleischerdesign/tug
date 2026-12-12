@@ -3572,7 +3572,7 @@ mod tests {
     }
 
     fn write_grant_journal(state: &Path, replica_id: u64, root_identity: RootIdentity) {
-        let matcher = crate::model::matcher_digest_for(&[]).unwrap();
+        let matcher = crate::model::matcher_digest_for(&[], &[]).unwrap();
         let grant = json!({
             "matcherDigest": matcher,
             "foreignDigest": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
@@ -3704,7 +3704,7 @@ mod tests {
             "after-consent",
             "claim",
             None,
-            crate::model::matcher_digest_for(&[]).unwrap(),
+            crate::model::matcher_digest_for(&[], &[]).unwrap(),
             Vec::new(),
         )
         .unwrap();
@@ -3830,7 +3830,7 @@ mod tests {
         let mut state: Value =
             serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
         state["ownership"] = json!({
-            "matcherDigest": crate::model::matcher_digest_for(&[]).unwrap(),
+            "matcherDigest": crate::model::matcher_digest_for(&[], &[]).unwrap(),
             "foreignDigest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
             "grantedAt": 1,
         });
@@ -4988,6 +4988,7 @@ mod tests {
         verify.verify = true;
         verify.policy = crate::model::Policy {
             excludes: vec!["local.cfg".into()],
+            ..Default::default()
         };
         let handle = claim(&ws, &verify, load_policy(&ws)).unwrap();
         assert!(handle.verified);

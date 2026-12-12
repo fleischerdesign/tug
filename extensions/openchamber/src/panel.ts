@@ -32,6 +32,8 @@ interface ProjectFile {
   excludes?: string[];
   env?: Record<string, string>;
   shell?: string;
+  shellArgv?: string[];
+  source?: { kind?: string; path?: string; host?: string; attachment?: string };
 }
 
 interface ConfigDocuments {
@@ -284,7 +286,13 @@ function fill(documents: ConfigDocuments, directory: string): void {
     // saving this form creates the project file without dropping hosts used by other projects.
     showNotice(missing.message, missing.tone);
   } else {
-    showNotice(`${count} host(s), ${scope}${requirement}${attention}.`, warning ? 'warning' : 'success');
+    const subtree = documents.project.source?.kind === 'subtree'
+      ? ` Subtree ${documents.project.source.path}; root ${documents.workspaceRoot}.`
+      : '';
+    const shellArgv = Array.isArray(documents.project.shellArgv)
+      ? ` Shell prefix ${documents.project.shellArgv.join(' ')}.`
+      : '';
+    showNotice(`${count} host(s), ${scope}${requirement}${attention}.${subtree}${shellArgv}`, warning ? 'warning' : 'success');
   }
 }
 

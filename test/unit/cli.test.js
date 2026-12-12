@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { scanCacheOptionsFor, statusKind } from '../../dist/cli.js';
-import { defaultWorkspaceName } from '../../dist/config.js';
+import { doctorExitCode, scanCacheOptionsFor, statusKind } from '../../dist/cli.js';
+import { configPaths, defaultWorkspaceName, loadConfig } from '../../dist/config.js';
 import { attachedState } from '../../dist/status.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
-import { writeHosts, writeProject } from '../helpers/config.js';
+import { writeHosts, writeJson, writeProject } from '../helpers/config.js';
 import { canonicalPath } from '../helpers/paths.js';
 
 const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-cli-')));
@@ -60,6 +61,13 @@ describe('scan cache adapter policy', () => {
     const verify = scanCacheOptionsFor(envFor('verify', verifyState));
     assert.ok(verify.scanCache, 'verify uses the cache');
     assert.equal(verify.scanVerify, true);
+  });
+});
+
+describe('doctor exit code', () => {
+  test('is 8 exactly when the doctor answer carries a warning', () => {
+    assert.equal(doctorExitCode([]), 0);
+    assert.equal(doctorExitCode([{ code: 'STATE_FS_NETWORK' }]), 8);
   });
 });
 
@@ -292,7 +300,7 @@ describe('tug init', () => {
     });
 
     const created = spawnSync(process.execPath, [
-      cli, 'init', '--host', 'mob', '--requires', 'linux', '--excludes', 'target/,*.log', '--config-dir', configDir,
+      cli, 'init', '--host', 'mob', '--requires', 'linux', '--excludes', 'target/,*.log', '--only', '/src,/docs', '--config-dir', configDir,
     ], { cwd: root, encoding: 'utf8' });
     assert.equal(created.status, 0, created.stderr);
     assert.match(created.stdout, /wrote .*workspaces/);
@@ -301,6 +309,8 @@ describe('tug init', () => {
       encoding: 'utf8',
     }));
     assert.deepEqual(selected.hosts.map((host) => host.alias), ['mob']);
+    const projectFile = configPaths(root, { configDir }).projectFile;
+    assert.deepEqual(JSON.parse(fs.readFileSync(projectFile, 'utf8')).only, ['/docs', '/src']);
 
     const again = spawnSync(process.execPath, [
       cli, 'init', '--host', 'mob', '--config-dir', configDir,
@@ -326,6 +336,89 @@ describe('tug init', () => {
     assert.equal(fs.existsSync(path.join(configDir, 'workspaces')), false);
   });
 
+  test('init --subtree writes the subtree project and reports its effective root', () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'subtree-init-'));
+    execFileSync('git', ['init', '-q', root]);
+    execFileSync('git', ['-C', root, 'remote', 'add', 'origin', 'https://example.invalid/team/cli-subtree.git']);
+    const api = path.join(root, 'services', 'api');
+    fs.mkdirSync(api, { recursive: true });
+    fs.mkdirSync(path.join(root, 'services', 'web'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-init-config-'));
+    writeHosts(configDir, { mob: { ssh: 'u@h' } });
+
+    const result = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--subtree', 'services/api', '--excludes', '', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const paths = configPaths(api, { configDir });
+    assert.match(result.stdout, new RegExp(paths.projectFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    const saved = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));
+    assert.deepEqual(saved.source, { kind: 'subtree', path: 'services/api' });
+    assert.equal(saved.scope, 'checkout');
+    assert.deepEqual(saved.excludes, []);
+    assert.equal(loadConfig(api, { configDir }).dir, fs.realpathSync(api));
+
+    const hosts = spawnSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', configDir], {
+      cwd: api,
+      encoding: 'utf8',
+    });
+    assert.equal(hosts.status, 0, hosts.stderr);
+    const value = JSON.parse(hosts.stdout);
+    assert.equal(value.subtree, 'services/api');
+    assert.equal(value.root, fs.realpathSync(api));
+    assert.equal(value.workspace, 'api');
+
+    const sibling = configPaths(path.join(root, 'services', 'web'), { configDir });
+    assert.notEqual(sibling.projectId, paths.projectId);
+
+    const refused = spawnSync(process.execPath, [
+      cli, 'init', '--subtree', 'services/api', '--from', 'https://example.invalid/old', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /cannot be combined/);
+  });
+
+  test('init --id binds an explicit project identity and refuses a computed conflict', () => {
+    const first = fs.mkdtempSync(path.join(tmp, 'id-init-first-'));
+    execFileSync('git', ['init', '-q', first]);
+    execFileSync('git', ['-C', first, 'remote', 'add', 'origin', 'https://example.invalid/team/id-cli.git']);
+    fs.mkdirSync(path.join(first, 'nested'));
+    const second = fs.mkdtempSync(path.join(tmp, 'id-init-second-'));
+    execFileSync('git', ['init', '-q', second]);
+    execFileSync('git', ['-C', second, 'remote', 'add', 'origin', 'https://example.invalid/team/id-cli.git']);
+    const configDir = fs.mkdtempSync(path.join(tmp, 'id-init-config-'));
+    writeHosts(configDir, { mob: { ssh: 'u@h' } });
+    const id = '0123456789abcdef0123456789abcdef';
+
+    const bound = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--id', id, '--excludes', '', '--config-dir', configDir,
+    ], { cwd: first, encoding: 'utf8' });
+    assert.equal(bound.status, 0, bound.stderr);
+    assert.equal(configPaths(path.join(first, 'nested'), { configDir }).projectId, id);
+    const binding = path.join(
+      configDir,
+      'bindings',
+      crypto.createHash('sha256').update(fs.realpathSync(first)).digest('hex'),
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(binding, 'utf8')), { version: 1, projectId: id });
+
+    const conflict = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--id', 'fedcba9876543210fedcba9876543210', '--excludes', '', '--config-dir', configDir,
+    ], { cwd: first, encoding: 'utf8' });
+    assert.notEqual(conflict.status, 0);
+    assert.match(conflict.stderr, /already bound/);
+
+    const computed = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--excludes', '', '--config-dir', configDir,
+    ], { cwd: second, encoding: 'utf8' });
+    assert.equal(computed.status, 0, computed.stderr);
+    const conflicting = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--id', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '--excludes', '', '--config-dir', configDir,
+    ], { cwd: second, encoding: 'utf8' });
+    assert.notEqual(conflicting.status, 0);
+    assert.match(conflicting.stderr, /computed id/);
+  });
+
   test('--from copies a previous project and --force allows a name-scoped source', () => {
     const source = fs.mkdtempSync(path.join(tmp, 'self-init-source-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'self-init-from-config-'));
@@ -349,6 +442,70 @@ describe('tug init', () => {
     assert.equal(copied.status, 0, copied.stderr);
     assert.match(copied.stdout, /wrote .*workspaces/);
     assert.equal(fs.existsSync(sourceFile), true);
+  });
+});
+
+describe('shell argv display', () => {
+  test('tug hosts shows a non-default shellArgv and omits the default', () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'shell-argv-hosts-'));
+    const configDir = path.join(root, 'config');
+    fs.mkdirSync(configDir);
+    writeHosts(configDir, { node: { ssh: 'u@h' } });
+    writeProject(root, configDir, { name: 'shell-argv', shellArgv: ['bash', '-lc'] });
+    const json = spawnSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(json.status, 0, json.stderr);
+    assert.deepEqual(JSON.parse(json.stdout).shellArgv, ['bash', '-lc']);
+    const text = spawnSync(process.execPath, [cli, 'hosts', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /shellArgv\tbash -lc/);
+
+    const plain = fs.mkdtempSync(path.join(tmp, 'shell-argv-default-'));
+    const plainConfig = path.join(plain, 'config');
+    fs.mkdirSync(plainConfig);
+    writeHosts(plainConfig, { node: { ssh: 'u@h' } });
+    writeProject(plain, plainConfig, { name: 'shell-argv-default' });
+    const plainRun = spawnSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', plainConfig], {
+      cwd: plain,
+      encoding: 'utf8',
+    });
+    assert.equal(Object.hasOwn(JSON.parse(plainRun.stdout), 'shellArgv'), false);
+  });
+});
+
+describe('host facts and auto selection', () => {
+  test('tug hosts --probe adds live facts and keeps an unreachable row', { timeout: 30_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'hosts-probe-'));
+    const configDir = path.join(root, 'config');
+    fs.mkdirSync(configDir);
+    writeHosts(configDir, { dead: { ssh: 'u@127.0.0.1', port: 1 } });
+    writeProject(root, configDir, { name: 'hosts-probe', roots: { dead: path.join(root, 'remote') } });
+    const plain = spawnSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.equal(Object.hasOwn(JSON.parse(plain.stdout).hosts[0], 'reachable'), false);
+
+    const probed = spawnSync(process.execPath, [cli, 'hosts', '--probe', '--json', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    assert.equal(probed.status, 0, probed.stderr);
+    const rows = JSON.parse(probed.stdout).hosts;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].alias, 'dead');
+    assert.equal(rows[0].reachable, false);
+    assert.equal(typeof rows[0].reason, 'string');
+    assert.equal(rows[0].agent, null);
+    assert.equal(rows[0].state, null);
+    assert.equal(rows[0].space, null);
   });
 });
 
@@ -414,6 +571,28 @@ describe('CLI attached status through a local transport', { skip: !fs.existsSync
     assert.equal(human.status, 0, human.stderr);
     assert.match(human.stdout, /processes: unavailable \(attached projects have no replica pool\)/);
 
+    // A secondary root is a separate registration and a separate list line.
+    const secondary = path.join(root, 'secondary');
+    fs.mkdirSync(secondary);
+    const addRoot = run(['attach', 'add-root', 'local', 'aosp', 'out', secondary, '--config-dir', configDir], root);
+    assert.equal(addRoot.status, 0, addRoot.stderr);
+    const listed = run(['attach', 'list', '--config-dir', configDir], root);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.match(listed.stdout, new RegExp(`local:aosp@out ${secondary.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    const configWithRoot = JSON.parse(fs.readFileSync(path.join(configDir, 'hosts.json'), 'utf8'));
+    assert.deepEqual(configWithRoot.hosts.local.attachments.aosp.roots, { out: secondary });
+    const rootStatus = run(['status', '--host', 'local', '--json', '--config-dir', configDir]);
+    assert.equal(rootStatus.status, 0, rootStatus.stderr);
+    const rootValue = JSON.parse(rootStatus.stdout);
+    assert.deepEqual(rootValue.roots.map((entry) => entry.rootName), ['out']);
+    assert.equal(rootValue.roots[0].root, secondary);
+    const removeRoot = run(['attach', 'remove-root', 'local', 'aosp', 'out', '--config-dir', configDir], root);
+    assert.equal(removeRoot.status, 0, removeRoot.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(configDir, 'hosts.json'), 'utf8')).hosts.local.attachments.aosp.roots, undefined);
+    assert.equal(fs.existsSync(secondary), true, 'remove-root deleted the root');
+    const listedAfter = run(['attach', 'list', '--config-dir', configDir], root);
+    assert.doesNotMatch(listedAfter.stdout, /aosp@out/);
+
     // A replaced root keeps reporting the attachment with an identity label instead of crashing.
     fs.rmSync(remoteRoot, { recursive: true, force: true });
     fs.mkdirSync(remoteRoot);
@@ -476,6 +655,193 @@ describe('CLI scratch transfer through a local transport', { skip: !fs.existsSyn
     ], { cwd: root, encoding: 'utf8', env });
     assert.equal(fetched.status, 0, fetched.stderr);
     assert.equal(fs.readFileSync(path.join(destination, 'input.txt'), 'utf8'), 'scratch through the CLI\n');
+  });
+});
+
+describe('CLI doctor and host=auto through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  function localSetup(name) {
+    const root = fs.mkdtempSync(path.join(tmp, name));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      TUG_CONFIG_DIR: configDir,
+      TUG_STATE_DIR: stateDir,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
+    };
+    return { root, home, configDir, stateDir, project, env };
+  }
+
+  test('tug doctor reports state-root facts and the standalone agent uses the same payload', { timeout: 60_000 }, () => {
+    const setup = localSetup('doctor-facts-');
+    writeHosts(setup.configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(setup.project, setup.configDir, { name: 'doctor-facts', roots: { local: path.join(setup.root, 'remote') } });
+    const run = (args, cwd = setup.project) => spawnSync(process.execPath, [cli, ...args], {
+      cwd, encoding: 'utf8', env: setup.env, timeout: 30_000,
+    });
+    const json = run(['doctor', '--host', 'local', '--json', '--config-dir', setup.configDir]);
+    assert.equal(json.status, 0, json.stderr);
+    const report = JSON.parse(json.stdout).hosts[0];
+    assert.equal(report.alias, 'local');
+    assert.equal(report.protocol.major, 1);
+    assert.equal(typeof report.agent.version, 'string');
+    for (const key of ['state', 'workspaceState']) {
+      assert.equal(typeof report[key].path, 'string');
+      assert.equal(typeof report[key].fsType, 'string');
+      assert.equal(typeof report[key].network, 'boolean');
+      assert.equal(typeof report[key].writable, 'boolean');
+      assert.equal(typeof report[key].freeBytes, 'number');
+      assert.equal(typeof report[key].totalBytes, 'number');
+    }
+    assert.ok(Array.isArray(report.warnings));
+
+    const text = run(['doctor', '--host', 'local', '--config-dir', setup.configDir]);
+    assert.equal(text.status, 0, text.stderr);
+    for (const key of ['state', 'workspaceState']) {
+      assert.match(text.stdout, new RegExp(`^  ${key} `, 'm'));
+      // The text line carries the same filesystem type the JSON reports; naming the expected
+      // filesystems here would only repeat the host platform's vocabulary.
+      assert.ok(
+        text.stdout.includes(`(${report[key].fsType},`),
+        `${key} prints the fsType from --json (${report[key].fsType})`,
+      );
+    }
+
+    const standalone = spawnSync(agentBinary, ['doctor'], {
+      cwd: setup.root,
+      encoding: 'utf8',
+      env: { ...setup.env },
+      timeout: 30_000,
+    });
+    assert.equal(standalone.status, 0, standalone.stderr);
+    const direct = JSON.parse(standalone.stdout).result;
+    for (const key of ['state', 'workspaceState']) {
+      for (const field of ['path', 'fsType', 'network', 'writable', 'totalBytes']) {
+        assert.deepEqual(direct[key][field], report[key][field], `${key}.${field}`);
+      }
+      assert.equal(typeof direct[key].freeBytes, 'number');
+      assert.equal(typeof report[key].freeBytes, 'number');
+    }
+    assert.deepEqual(direct.warnings, report.warnings);
+  });
+
+  test('host=auto reuses the selection scan for a managed run', { timeout: 60_000 }, () => {
+    const setup = localSetup('auto-managed-');
+    writeHosts(setup.configDir, { local: { ssh: 'u@local', port: 22 } });
+    const remoteRoot = path.join(setup.root, 'remote');
+    writeProject(setup.project, setup.configDir, {
+      name: 'auto-managed',
+      roots: { local: remoteRoot },
+      excludes: [],
+    });
+    fs.writeFileSync(path.join(setup.project, 'file.txt'), 'selected once\n');
+    const run = spawnSync(process.execPath, [
+      cli, 'run', '--host', 'auto', '--json', '--config-dir', setup.configDir, '--', 'sh', '-c', 'cat file.txt',
+    ], { cwd: setup.project, encoding: 'utf8', env: setup.env, timeout: 30_000 });
+    assert.equal(run.status, 0, run.stderr);
+    const value = JSON.parse(run.stdout);
+    assert.equal(value.host, 'local');
+    assert.equal(value.exitCode, 0);
+    assert.equal(value.scan.scans, 1, 'selection and sync share one local scan');
+  });
+
+  test('host=auto skips an unreachable candidate and reports every dead candidate', { timeout: 60_000 }, () => {
+    const setup = localSetup('auto-run-');
+    writeHosts(setup.configDir, {
+      dead: { ssh: 'u@127.0.0.1', port: 1 },
+      local: { ssh: 'u@local', port: 22 },
+    });
+    const run = (args) => spawnSync(process.execPath, [cli, ...args], {
+      cwd: setup.root, encoding: 'utf8', env: setup.env, timeout: 30_000,
+    });
+    const executed = run(['run', '--scratch', '--host', 'auto', '--config-dir', setup.configDir, '--', 'sh', '-c', 'echo auto-ok']);
+    assert.equal(executed.status, 0, executed.stderr);
+    assert.equal(executed.stdout, 'auto-ok\n');
+
+    const deadConfig = path.join(setup.root, 'dead-config');
+    fs.mkdirSync(deadConfig);
+    writeHosts(deadConfig, {
+      first: { ssh: 'u@127.0.0.1', port: 1 },
+      second: { ssh: 'u@127.0.0.1', port: 2 },
+    });
+    const failing = path.join(setup.root, 'ssh-fail');
+    fs.writeFileSync(failing, '#!/bin/sh\nexit 255\n');
+    fs.chmodSync(failing, 0o755);
+    const refused = spawnSync(process.execPath, [
+      cli, 'run', '--scratch', '--host', 'auto', '--config-dir', deadConfig, '--', 'true',
+    ], { cwd: setup.root, encoding: 'utf8', env: { ...setup.env, TUG_SSH_PATH: failing }, timeout: 30_000 });
+    assert.equal(refused.status, 4, refused.stderr);
+    assert.match(refused.stderr, /node-unreachable/);
+    assert.match(refused.stderr, /first \(/);
+    assert.match(refused.stderr, /second \(/);
+  });
+
+  test('other commands keep auto as a usage error', () => {
+    const setup = localSetup('auto-usage-');
+    writeHosts(setup.configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(setup.project, setup.configDir, { name: 'auto-usage', roots: { local: path.join(setup.root, 'remote') } });
+    const status = spawnSync(process.execPath, [cli, 'status', '--host', 'auto', '--config-dir', setup.configDir], {
+      cwd: setup.project, encoding: 'utf8', env: setup.env, timeout: 30_000,
+    });
+    assert.notEqual(status.status, 0);
+    assert.match(status.stderr, /unknown host/);
+  });
+});
+
+describe('CLI subtree status through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('reports the subtree path and effective root', { timeout: 60_000 }, () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'subtree-status-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const repository = path.join(root, 'repository');
+    const remoteRoot = path.join(root, 'remote');
+    for (const dir of [home, configDir, stateDir, repository, remoteRoot]) fs.mkdirSync(dir);
+    execFileSync('git', ['init', '-q', repository]);
+    execFileSync('git', ['-C', repository, 'remote', 'add', 'origin', 'https://example.invalid/team/status-subtree.git']);
+    const api = path.join(repository, 'services', 'api');
+    fs.mkdirSync(api, { recursive: true });
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      TUG_CONFIG_DIR: configDir,
+      TUG_STATE_DIR: stateDir,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
+    };
+    const run = (args, cwd) => spawnSync(process.execPath, [cli, ...args], {
+      cwd, encoding: 'utf8', env, timeout: 30_000,
+    });
+
+    const init = run(['init', '--host', 'local', '--subtree', 'services/api', '--excludes', '', '--config-dir', configDir], repository);
+    assert.equal(init.status, 0, init.stderr);
+    const paths = configPaths(api, { configDir });
+    const project = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));
+    writeJson(paths.projectFile, { ...project, roots: { local: remoteRoot } });
+
+    const json = run(['status', '--host', 'local', '--json', '--config-dir', configDir], api);
+    assert.equal(json.status, 0, json.stderr);
+    const value = JSON.parse(json.stdout);
+    assert.equal(value.subtree, 'services/api');
+    assert.equal(value.root, fs.realpathSync(api));
+
+    const text = run(['status', '--host', 'local', '--config-dir', configDir], api);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /subtree: services\/api \(root /);
   });
 });
 

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, DOWNLOAD_IDLE_TIMEOUT_MS, DOWNLOAD_TOTAL_TIMEOUT_MS, downloadFile, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, openWorkspaceUnmanaged, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, resetScratchRootWarningsForTest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, doctor, DOWNLOAD_IDLE_TIMEOUT_MS, DOWNLOAD_TOTAL_TIMEOUT_MS, downloadFile, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, openWorkspaceUnmanaged, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, resetScratchRootWarningsForTest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
 import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 import { canonicalPath } from '../helpers/paths.js';
@@ -30,6 +30,50 @@ describe('admin request timeouts', () => {
     await evictReplica(client, 'w', '/replica', 1, true);
     assert.deepEqual(calls.map(([method]) => method), ['workspace.remove', 'replica.evict']);
     assert.deepEqual(calls.map(([, , timeout]) => timeout), [1_800_000, 1_800_000]);
+  });
+});
+
+describe('doctor additive facts', () => {
+  test('parses both state roots and warnings, and tolerates an older payload', async () => {
+    const client = {
+      request: async (method, params) => {
+        assert.equal(method, 'doctor');
+        assert.deepEqual(params, {});
+        return {
+          protocol: { major: 1, minor: 4 },
+          agent: { version: '0.20.0' },
+          os: 'linux',
+          arch: 'x86_64',
+          stateDir: '/state',
+          workspaceStateDir: '/workspaces',
+          state: { path: '/state', fsType: 'tmpfs', network: false, writable: true, freeBytes: 10, totalBytes: 20 },
+          workspaceState: { path: '/workspaces', fsType: 'ext4', network: false, writable: true, freeBytes: 30, totalBytes: 40 },
+          warnings: [{ code: 'STATE_FS_NETWORK', path: '/state', fsType: 'nfs', message: 'network' }],
+          capabilities: { 'workspace.sync': 1 },
+        };
+      },
+    };
+    const report = await doctor(client);
+    assert.equal(report.protocol.major, 1);
+    assert.equal(report.agent.version, '0.20.0');
+    assert.equal(report.state.fsType, 'tmpfs');
+    assert.equal(report.workspaceState.freeBytes, 30);
+    assert.deepEqual(report.warnings, [{ code: 'STATE_FS_NETWORK', path: '/state', fsType: 'nfs', message: 'network' }]);
+
+    const older = await doctor({
+      request: async () => ({
+        protocol: { major: 1, minor: 4 },
+        agent: { version: '0.20.0' },
+        os: 'linux',
+        arch: 'x86_64',
+        stateDir: '/state',
+        workspaceStateDir: '/workspaces',
+        capabilities: {},
+      }),
+    });
+    assert.equal(older.state, undefined);
+    assert.equal(older.workspaceState, undefined);
+    assert.deepEqual(older.warnings, []);
   });
 });
 
@@ -355,12 +399,14 @@ describe('root consent claim parameters', () => {
       root: '/replica',
       matcherDigest: digest,
       excludes: [],
+      only: ['/src'],
       prefer: 1,
       acceptRoot: { replicaId: 1, consentDigest: digest },
     });
     assert.equal(calls.length, 1);
     assert.equal(calls[0][0], 'replica.claim');
     assert.equal(calls[0][1].prefer, 1);
+    assert.deepEqual(calls[0][1].only, ['/src']);
     assert.deepEqual(calls[0][1].acceptRoot, { replicaId: 1, consentDigest: digest });
   });
 
@@ -516,12 +562,14 @@ describe('plan approval binding', () => {
 
   test('binds host, root, policy and desired state', () => {
     const token = syncPlanToken(baseToken);
-    assert.match(token, /^tug-plan-v2:/);
+    assert.match(token, /^tug-plan-v3:/);
     assert.notEqual(syncPlanToken({ ...baseToken, hostIdentity: 'u@other:22' }), token);
     assert.notEqual(syncPlanToken({ ...baseToken, workspaceId: 'other' }), token);
     assert.notEqual(syncPlanToken({ ...baseToken, root: '/srv/other' }), token);
     assert.notEqual(syncPlanToken({ ...baseToken, desiredManifestDigest: 'sha256:other' }), token);
     assert.notEqual(syncPlanToken({ ...baseToken, excludes: ['.git'] }), token);
+    assert.notEqual(syncPlanToken({ ...baseToken, only: ['/src'] }), token);
+    assert.equal(syncPlanToken({ ...baseToken, only: ['/b', '/a', '/a'] }), syncPlanToken({ ...baseToken, only: ['/a', '/b'] }));
     // Policy order and duplicates do not change the desired state.
     assert.equal(syncPlanToken({ ...baseToken, excludes: ['target/', '.git', '.git'] }), token);
   });
@@ -530,6 +578,46 @@ describe('plan approval binding', () => {
     const token = syncPlanToken({ ...baseToken, foreignDigest: 'sha256:foreign' });
     assert.notEqual(syncPlanToken(baseToken), token);
     assert.notEqual(syncPlanToken({ ...baseToken, foreignDigest: 'sha256:other' }), token);
+  });
+
+  test('a v2 token is stale for a v3 controller before any provisioning', async () => {
+    const source = path.join(base, 'v2-token-source');
+    fs.mkdirSync(source);
+    const calls = [];
+    const client = {
+      info: { capabilities: { 'workspace.probe': 1, 'workspace.preview': 1, 'workspace.policy': 1, 'workspace.replicas': 1, 'workspace.invariant': 1 }, agent: { installationId: 'test-agent' } },
+      request: async (method, params) => {
+        calls.push([method, params]);
+        if (method === 'policy.compile') return { ast: { version: 1, patterns: [] }, matcherDigest: `sha256:${'0'.repeat(64)}` };
+        if (method === 'sync.previewBegin') return { txnId: 'preview-v2', generation: 0, state: 'ABSENT', replicaId: 0, manifestDigest: '' };
+        if (method === 'sync.previewPlan') return { planDigest: 'sha256:plan', changes: 0, needed: 0, foreign: 0, foreignDigest: `sha256:${'1'.repeat(64)}` };
+        if (method === 'sync.previewPage') return { items: [], total: 0, offset: 0 };
+        if (method === 'sync.previewEnd') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      },
+      close: () => {},
+    };
+    const plan = await syncWorkspace(client, {
+      workspaceId: 'v2-token',
+      source,
+      root: '/replica',
+      excludes: [],
+      only: [],
+      mode: 'plan',
+    });
+    assert.match(plan.planToken, /^tug-plan-v3:/);
+    calls.length = 0;
+    await assert.rejects(syncWorkspace(client, {
+      workspaceId: 'v2-token',
+      source,
+      root: '/replica',
+      excludes: [],
+      only: [],
+      mode: 'apply',
+      planToken: plan.planToken.replace('tug-plan-v3:', 'tug-plan-v2:'),
+    }), (error) => error.code === 'PLAN_STALE');
+    assert.equal(calls.some(([method, params]) => method === 'workspace.open' && params?.readOnly !== true), false);
+    assert.equal(calls.some(([method]) => method === 'replica.claim'), false);
   });
 
   test('the canonical ownership digest matches the protocol fixture', () => {
@@ -870,7 +958,7 @@ describe('ensureReplica', () => {
         throw new Error(`unexpected ${method}`);
       },
     };
-    const policy = { excludes: ['secret/'] };
+    const policy = { excludes: ['secret/'], only: [] };
     await ensureReplica(client, active, 'sha256:desired', policy);
     assert.deepEqual(calls[0][1].policy, policy);
     assert.equal(calls[0][1].verifyOnly, true);
@@ -1001,7 +1089,7 @@ describe('exec materialization policy', () => {
     await handle.result;
     const begin = calls.find(([method]) => method === 'sync.begin');
     assert.ok(begin, 'sync.begin must run for a supplied policy');
-    assert.deepEqual(begin[1].policy, { excludes: ['.env'] });
+    assert.deepEqual(begin[1].policy, { excludes: ['.env'], only: [] });
     assert.equal(begin[1].desiredManifestDigest, digest);
   });
 

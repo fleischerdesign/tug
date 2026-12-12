@@ -10,6 +10,7 @@ import { AgentError } from '../protocol/errors.js';
 import { configPaths, loadSessionConfig } from '../config.js';
 import type { HostConfig, SearchClause, WorkspaceConfig } from '../config.js';
 import {
+  attachedRootPath,
   attachedTarget,
   attachWorkspace,
   connectAttached,
@@ -24,6 +25,7 @@ import { applyEdit, decodeText, encodeText } from '../remote-text.js';
 import { renderOutput } from '../protocol/output.js';
 import type { PluginContext, StoredJob, ToolContext, ToolResult } from './types.js';
 import { NATIVE_TOOL_CONTRACT, nativeContractProblems, type RoutingStatus } from './native-contract.js';
+import { surfaceInstruction } from './surface.js';
 import { METADATA_EXCEPTIONS, checkMixedCommand, globStaticPrefix, rewriteGlobPattern, routePatch, routePath } from './route.js';
 
 const FILE_CONTENT_LIMIT = 64 * 1024;
@@ -46,6 +48,7 @@ export interface AttachedBackgroundInput {
   readonly context?: ToolContext;
   readonly argv: readonly string[];
   readonly cwd?: string;
+  readonly root?: string;
   readonly env: Readonly<Record<string, string>>;
   readonly timeoutMs?: number;
 }
@@ -126,18 +129,31 @@ async function attachedSession(ctx: PluginContext, context?: ToolContext): Promi
   return { config, host, target: attachedTarget(host, config.attached.attachment), directory };
 }
 
-function tagOf(session: AttachedSession, target: 'attached' | 'local'): string {
-  return `[${session.host.alias}:${target}] `;
+function tagOf(session: AttachedSession, target: 'attached' | 'local', root?: string): string {
+  const suffix = target === 'attached' && root !== undefined ? `@${root}` : '';
+  return `[${session.host.alias}:${target}${suffix}] `;
 }
 
-function tagged(result: ToolResult, session: AttachedSession, target: 'attached' | 'local', extra: Record<string, unknown> = {}): ToolResult {
-  const tag = tagOf(session, target);
+function tagged(
+  result: ToolResult,
+  session: AttachedSession,
+  target: 'attached' | 'local',
+  extra: Record<string, unknown> = {},
+  root?: string,
+): ToolResult {
+  const tag = tagOf(session, target, root);
   const content = typeof result.content === 'string' ? `${tag}${result.content}` : result.content;
   return {
     ...result,
     content,
-    metadata: { host: session.host.alias, target, ...(result.metadata ?? {}), ...extra },
+    metadata: { host: session.host.alias, target, ...(root === undefined ? {} : { root }), ...(result.metadata ?? {}), ...extra },
   };
+}
+
+/** The permission key: primary `tug:<alias>/<attachment>/<rel>`, secondary `...@root/...`. */
+function permissionKey(session: AttachedSession, relative: string, root?: string): string {
+  const suffix = root === undefined ? '' : `@${root}`;
+  return `tug:${session.host.alias}/${session.target.attachment}${suffix}/${relative}`;
 }
 
 /**
@@ -170,8 +186,8 @@ function projectRelativePath(root: string, value: string): string {
 }
 
 /** Native glob reports files, not the search path argument. */
-function nativeFileEntries(session: AttachedSession, values: readonly string[]): Array<{ path: string; type: 'file' }> {
-  return values.map((value) => ({ path: projectRelativePath(session.target.root, value), type: 'file' as const }));
+function nativeFileEntries(root: string, values: readonly string[]): Array<{ path: string; type: 'file' }> {
+  return values.map((value) => ({ path: projectRelativePath(root, value), type: 'file' as const }));
 }
 
 /** Native read's directory branch reports entry names, not paths. */
@@ -380,6 +396,7 @@ async function runSearchStream(
     readonly signal?: AbortSignal;
     readonly cap: number;
     readonly kind: 'grep' | 'path';
+    readonly root?: string;
     readonly timeoutMs?: number;
   },
 ): Promise<SearchStreamResult> {
@@ -419,6 +436,7 @@ async function runSearchStream(
   try {
     handle = await startAttachedExec(client, target, {
       argv: options.argv,
+      ...(options.root === undefined ? {} : { root: options.root }),
       ...(options.env === undefined ? {} : { env: options.env }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       onStdout: (chunk) => reader?.push(chunk),
@@ -509,8 +527,8 @@ export async function installAttachedTools(
   const instructions = new Set<string>();
   const knownDigests = new Map<string, { digest: string; mode?: string }>();
   const missing = new Set<string>();
-  const digestKey = (session: AttachedSession, relative: string, context?: ToolContext): string =>
-    `${context?.sessionID ?? ''}\0${session.target.workspaceId}\0${relative}`;
+  const digestKey = (session: AttachedSession, relative: string, root: string | undefined, context?: ToolContext): string =>
+    `${context?.sessionID ?? ''}\0${session.target.workspaceId}\0${root ?? ''}\0${relative}`;
 
   const clientFor = async (session: AttachedSession, context: ToolContext | undefined): Promise<AgentClient> => {
     const key = `${session.host.alias}\0${session.target.attachment}\0${context?.sessionID ?? ''}`;
@@ -534,7 +552,17 @@ export async function installAttachedTools(
     const sessionID = context?.sessionID;
     if (!sessionID || instructions.has(sessionID)) return;
     instructions.add(sessionID);
-    const value = `This project is attached: its files live on ${session.host.alias} at ${session.target.root}. Relative paths and paths under ${session.directory} mean that remote tree for read, write, edit, glob, grep and shell, even if a local file exists. Exceptions stay local: .opencode/, opencode.json(c), AGENTS.md and CLAUDE.md in the project root. Any other absolute path is local to the controller host. shell runs remotely in the project; set workdir outside the project to run locally. One command runs on one host: never mix local and project paths in one command; move files with tug_upload/tug_download. Remote shell has only the declared environment. The remote shell has no PATH unless the project declares env.PATH. No LSP; session undo does not restore remote files. Every result starts with its host.`;
+    const value = surfaceInstruction('attached', {
+      host: session.host.alias,
+      root: session.target.root,
+      directory: session.directory,
+      attachment: session.target.attachment,
+      shellArgv: session.config.shellArgv ?? [session.config.shell, '-c'],
+      roots: Object.entries(session.target.roots)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([name, root]) => ({ name, root })),
+    });
+    if (value === null) return;
     try {
       const instructionsApi = (ctx.session as any)?.instructions?.entry;
       if (instructionsApi?.put) await instructionsApi.put({ sessionID, key: 'tug-attached', value });
@@ -547,6 +575,7 @@ export async function installAttachedTools(
     path: value,
     directory: session.directory,
     root: session.target.root,
+    roots: session.target.roots,
     metadata: METADATA_EXCEPTIONS,
     realpath: (candidate) => {
       try { return fs.realpathSync(candidate); } catch { return null; }
@@ -575,25 +604,40 @@ export async function installAttachedTools(
       await ensureInstruction(session, context);
       const route = routeFor(session, typeof input?.path === 'string' ? input.path : '.');
       if (route.target === 'local') return tagged(await native.execute({ ...input, path: route.path }, context), session, 'local', { path: route.path });
-      await runtime.assertPermission(ctx, context, 'tug.read', [`tug:${session.host.alias}/${session.target.attachment}/${route.relative}`], {
-        host: session.host.alias,
-        attachment: session.target.attachment,
-        path: route.relative,
-      });
+      const askRead = (root: string | undefined, relative: string) =>
+        runtime.assertPermission(ctx, context, 'tug.read', [permissionKey(session, relative, root)], {
+          host: session.host.alias,
+          attachment: session.target.attachment,
+          path: relative,
+          ...(root === undefined ? {} : { root }),
+        });
+      await askRead(route.root, route.relative);
       const client = await clientFor(session, context);
       try {
-        const file = await readAttached(client, session.target, route.relative, context?.signal);
+        const file = await readAttached(client, session.target, route.relative, {
+          ...(route.root === undefined ? {} : { root: route.root }),
+          ...(context?.signal === undefined ? {} : { signal: context.signal }),
+          onResolved: askRead,
+        });
+        const finalRoot = file.rootName ?? route.root;
+        const finalRelative = file.path;
         let text;
         try {
           text = decodeText(file.bytes);
         } catch (error) {
-          if (error instanceof AgentError && error.code === 'NOT_TEXT') throw notText(route.relative);
+          if (error instanceof AgentError && error.code === 'NOT_TEXT') throw notText(finalRelative);
           throw error;
         }
         const offset = typeof input?.offset === 'number' ? input.offset : 1;
         const limit = typeof input?.limit === 'number' ? input.limit : 2000;
-        knownDigests.set(digestKey(session, route.relative, context), { digest: file.digest, ...(file.mode === undefined ? {} : { mode: file.mode }) });
-        return tagged(renderRead(route.relative, text.text, offset, limit), session, 'attached', { digest: file.digest, mode: file.mode, mtimeMs: file.mtimeMs });
+        knownDigests.set(digestKey(session, finalRelative, finalRoot, context), { digest: file.digest, ...(file.mode === undefined ? {} : { mode: file.mode }) });
+        return tagged(
+          renderRead(finalRelative, text.text, offset, limit),
+          session,
+          'attached',
+          { digest: file.digest, mode: file.mode, mtimeMs: file.mtimeMs },
+          finalRoot,
+        );
       } catch (error) {
         if (error instanceof AgentError && error.code === 'PATH_UNSAFE' && error.details.reason === 'not-regular') {
           const list = session.config.search?.list;
@@ -631,21 +675,32 @@ export async function installAttachedTools(
       if (route.target === 'local') return tagged(await native.execute({ ...input, path: route.path }, context), session, 'local', { path: route.path });
       const content = typeof input?.content === 'string' ? input.content : '';
       const bytes = encodeText(content);
-      await runtime.assertPermission(ctx, context, 'tug.write', [`tug:${session.host.alias}/${session.target.attachment}/${route.relative}`], {
-        host: session.host.alias,
-        attachment: session.target.attachment,
-        path: route.relative,
-      });
+      const askWrite = (root: string | undefined, relative: string) =>
+        runtime.assertPermission(ctx, context, 'tug.write', [permissionKey(session, relative, root)], {
+          host: session.host.alias,
+          attachment: session.target.attachment,
+          path: relative,
+          ...(root === undefined ? {} : { root }),
+        });
+      await askWrite(route.root, route.relative);
       const client = await clientFor(session, context);
       let expected: string | undefined;
       let mode: string | undefined;
-      const key = digestKey(session, route.relative, context);
+      let finalRoot = route.root;
+      let finalRelative = route.relative;
+      const key = digestKey(session, route.relative, route.root, context);
       const cached = knownDigests.get(key);
       try {
-        const existing = await readAttached(client, session.target, route.relative, context?.signal);
+        const existing = await readAttached(client, session.target, route.relative, {
+          ...(route.root === undefined ? {} : { root: route.root }),
+          ...(context?.signal === undefined ? {} : { signal: context.signal }),
+          onResolved: askWrite,
+        });
+        finalRoot = existing.rootName ?? route.root;
+        finalRelative = existing.path;
         if (cached !== undefined && cached.digest !== existing.digest) {
           throw new AgentError('CONTENT_CHANGED', 'the attached file changed since it was read', false, {
-            path: route.relative, expected: cached.digest, actual: existing.digest,
+            path: finalRelative, expected: cached.digest, actual: existing.digest,
           });
         }
         expected = existing.digest;
@@ -659,20 +714,25 @@ export async function installAttachedTools(
           });
         }
       }
-      await writeAttached(client, session.target, route.relative, bytes, {
+      const written = await writeAttached(client, session.target, finalRelative, bytes, {
         overwrite: expected !== undefined,
         ...(expected === undefined ? {} : { expectedDigest: expected }),
         ...(mode === undefined ? {} : { mode }),
         createParents: true,
-        signal: context?.signal,
+        ...(finalRoot === undefined ? {} : { root: finalRoot }),
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+        onResolved: askWrite,
       });
-      knownDigests.set(key, { digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, ...(mode === undefined ? {} : { mode }) });
-      const message = `${expected !== undefined ? 'Wrote' : 'Created'} file successfully: ${route.relative}`;
+      const writtenRoot = written.rootName ?? finalRoot;
+      const writtenRelative = written.path;
+      knownDigests.set(digestKey(session, writtenRelative, writtenRoot, context), { digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, ...(mode === undefined ? {} : { mode }) });
+      const message = `${expected !== undefined ? 'Wrote' : 'Created'} file successfully: ${writtenRelative}`;
       return tagged(
         withNativeOutput(native, { content: message }, message),
         session,
         'attached',
-        { path: route.relative },
+        { path: writtenRelative },
+        writtenRoot,
       );
     }),
     install('edit', async (native, input, context) => {
@@ -686,38 +746,52 @@ export async function installAttachedTools(
       }
       const oldString = typeof input?.oldString === 'string' ? input.oldString : '';
       const newString = typeof input?.newString === 'string' ? input.newString : '';
-      await runtime.assertPermission(ctx, context, 'tug.write', [`tug:${session.host.alias}/${session.target.attachment}/${route.relative}`], {
-        host: session.host.alias,
-        attachment: session.target.attachment,
-        path: route.relative,
-      });
+      const askWrite = (root: string | undefined, relative: string) =>
+        runtime.assertPermission(ctx, context, 'tug.write', [permissionKey(session, relative, root)], {
+          host: session.host.alias,
+          attachment: session.target.attachment,
+          path: relative,
+          ...(root === undefined ? {} : { root }),
+        });
+      await askWrite(route.root, route.relative);
       const client = await clientFor(session, context);
-      const key = digestKey(session, route.relative, context);
+      const key = digestKey(session, route.relative, route.root, context);
       const cached = knownDigests.get(key);
-      const existing = await readAttached(client, session.target, route.relative, context?.signal);
+      const existing = await readAttached(client, session.target, route.relative, {
+        ...(route.root === undefined ? {} : { root: route.root }),
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+        onResolved: askWrite,
+      });
+      const finalRoot = existing.rootName ?? route.root;
+      const finalRelative = existing.path;
       if (cached !== undefined && cached.digest !== existing.digest) {
         throw new AgentError('CONTENT_CHANGED', 'the attached file changed since it was read', false, {
-          path: route.relative, expected: cached.digest, actual: existing.digest,
+          path: finalRelative, expected: cached.digest, actual: existing.digest,
         });
       }
       const decoded = decodeText(existing.bytes);
       const applied = applyEdit({ ...decoded, size: existing.bytes.length, digest: existing.digest }, oldString, newString);
       const bytes = encodeText(applied.text);
-      await writeAttached(client, session.target, route.relative, bytes, {
+      const written = await writeAttached(client, session.target, finalRelative, bytes, {
         overwrite: true,
         expectedDigest: existing.digest,
         ...(existing.mode === undefined ? {} : { mode: existing.mode }),
         createParents: false,
-        signal: context?.signal,
+        ...(finalRoot === undefined ? {} : { root: finalRoot }),
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
+        onResolved: askWrite,
       });
-      knownDigests.set(key, { digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, ...(existing.mode === undefined ? {} : { mode: existing.mode }) });
-      const metadata = editMetadata(route.relative, oldString, newString);
-      const message = `Edited ${route.relative} (1 replacement)`;
+      const writtenRoot = written.rootName ?? finalRoot;
+      const writtenRelative = written.path;
+      knownDigests.set(digestKey(session, writtenRelative, writtenRoot, context), { digest: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, ...(existing.mode === undefined ? {} : { mode: existing.mode }) });
+      const metadata = editMetadata(writtenRelative, oldString, newString);
+      const message = `Edited ${writtenRelative} (1 replacement)`;
       return tagged(
         withNativeOutput(native, { content: message, metadata: metadata as Record<string, unknown> }, message),
         session,
         'attached',
-        { path: route.relative },
+        { path: writtenRelative },
+        writtenRoot,
       );
     }),
     install('glob', async (native, input, context) => {
@@ -751,6 +825,7 @@ export async function installAttachedTools(
       const client = await clientFor(session, context);
       const search = await runSearchStream(client, session.target, {
         argv,
+        ...(route.root === undefined ? {} : { root: route.root }),
         env: session.config.env,
         ...(context?.signal === undefined ? {} : { signal: context.signal }),
         cap: limit,
@@ -759,7 +834,7 @@ export async function installAttachedTools(
       });
       const all = search.records;
       const files = all.slice(0, limit);
-      const entries = nativeFileEntries(session, files);
+      const entries = nativeFileEntries(attachedRootPath(session.target, route.root), files);
       const truncated = search.truncated || all.length > files.length;
       if (!truncated) searchExit(search.exitCode ?? null, search.stderrText, clause, 'attached');
       return tagged(
@@ -770,6 +845,8 @@ export async function installAttachedTools(
         ),
         session,
         'attached',
+        {},
+        route.root,
       );
     }),
     install('grep', async (native, input, context) => {
@@ -794,6 +871,7 @@ export async function installAttachedTools(
       const client = await clientFor(session, context);
       const search = await runSearchStream(client, session.target, {
         argv,
+        ...(route.root === undefined ? {} : { root: route.root }),
         env: session.config.env,
         ...(context?.signal === undefined ? {} : { signal: context.signal }),
         cap: SEARCH_CAP,
@@ -802,7 +880,7 @@ export async function installAttachedTools(
       });
       const parsed = search.matches.filter((entry) => Number.isInteger(entry.line) && entry.line > 0);
       const matches = parsed.slice(0, SEARCH_CAP).map((entry): NativeGrepMatch => ({
-        entry: { path: projectRelativePath(session.target.root, entry.path), type: 'file' },
+        entry: { path: projectRelativePath(attachedRootPath(session.target, route.root), entry.path), type: 'file' },
         line: entry.line,
         offset: 0,
         text: entry.text.length > GREP_LINE_MAX ? `${entry.text.slice(0, GREP_LINE_MAX)}…` : entry.text,
@@ -818,6 +896,8 @@ export async function installAttachedTools(
         ),
         session,
         'attached',
+        {},
+        route.root,
       );
     }),
     install('shell', async (native, input, context) => {
@@ -839,11 +919,15 @@ export async function installAttachedTools(
         throw new AgentError('ROUTE_MIXED', `tug route: the command names local path ${mixed} but runs on ${session.host.alias}`, false, { path: mixed, host: session.host.alias });
       }
       const cwd = route.relative === '.' ? undefined : route.relative;
+      const rootPath = attachedRootPath(session.target, route.root);
+      const argv = [...(session.config.shellArgv ?? [session.config.shell, '-c']), command];
       const metadata = {
         workspace: session.config.name,
         host: session.host.alias,
         attachment: session.target.attachment,
-        argv: [session.config.shell, '-c', command],
+        ...(route.root === undefined ? {} : { root: route.root }),
+        rootPath,
+        argv,
         cwd: cwd ?? '.',
       };
       await runtime.assertPermission(ctx, context, 'tug.run', [JSON.stringify(metadata)], metadata, [JSON.stringify(metadata)]);
@@ -856,14 +940,36 @@ export async function installAttachedTools(
         if (runtime.startBackground === undefined) {
           throw new AgentError('SUPERVISOR_UNAVAILABLE', 'the attached background job path is not configured; retry after the plugin reloads', true);
         }
-        const record = await runtime.startBackground({
+        const start = (root: string | undefined, workdir: string | undefined) => runtime.startBackground!({
           session,
           context,
-          argv: [session.config.shell, '-c', command],
-          ...(cwd === undefined ? {} : { cwd }),
+          argv,
+          ...(workdir === undefined ? {} : { cwd: workdir }),
+          ...(root === undefined ? {} : { root }),
           env: session.config.env,
           ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout } : {}),
         });
+        let record;
+        try {
+          record = await start(route.root, cwd);
+        } catch (error) {
+          if (!(error instanceof AgentError) || error.code !== 'PATH_UNSAFE' || typeof error.details.resolved !== 'string') {
+            throw error;
+          }
+          // One follow-up for a workdir that resolves into another registered root. The second
+          // start has no catch of its own; a second PATH_UNSAFE goes to the job/status.
+          const retryRoot = typeof error.details.resolvedRoot === 'string' ? error.details.resolvedRoot : undefined;
+          const retryCwd = error.details.resolved;
+          const retryMetadata = {
+            ...metadata,
+            ...(retryRoot === undefined ? { root: undefined } : { root: retryRoot }),
+            rootPath: attachedRootPath(session.target, retryRoot),
+            cwd: retryCwd,
+          };
+          await runtime.assertPermission(ctx, context, 'tug.run', [JSON.stringify(retryMetadata)], retryMetadata as Record<string, unknown>, [JSON.stringify(retryMetadata)]);
+          await runtime.assertPermission(ctx, context, 'shell', [command], retryMetadata as Record<string, unknown>, [command]);
+          record = await start(retryRoot, retryCwd);
+        }
         const notice = `Background job ${record.jobId} started; fetch its output with tug_job_status jobId=${record.jobId}`;
         return tagged(
           withNativeOutput(
@@ -876,13 +982,37 @@ export async function installAttachedTools(
         );
       }
       const client = await clientFor(session, context);
-      const result = await execAttached(client, session.target, {
-        argv: [session.config.shell, '-c', command],
-        ...(cwd === undefined ? {} : { cwd }),
+      const run = (root: string | undefined, workdir: string | undefined) => execAttached(client, session.target, {
+        argv,
+        ...(workdir === undefined ? {} : { cwd: workdir }),
+        ...(root === undefined ? {} : { root }),
         env: session.config.env,
         ...(typeof input?.timeout === 'number' ? { timeoutMs: input.timeout } : {}),
         signal: context?.signal,
       });
+      let result;
+      let resultRoot = route.root;
+      try {
+        result = await run(route.root, cwd);
+      } catch (error) {
+        if (!(error instanceof AgentError) || error.code !== 'PATH_UNSAFE' || typeof error.details.resolved !== 'string') {
+          throw error;
+        }
+        // One follow-up for a workdir that resolves into another registered root. The second
+        // attempt has no catch of its own; a second PATH_UNSAFE goes to the model.
+        const retryRoot = typeof error.details.resolvedRoot === 'string' ? error.details.resolvedRoot : undefined;
+        const retryCwd = error.details.resolved;
+        const retryMetadata = {
+          ...metadata,
+          ...(retryRoot === undefined ? { root: undefined } : { root: retryRoot }),
+          rootPath: attachedRootPath(session.target, retryRoot),
+          cwd: retryCwd,
+        };
+        await runtime.assertPermission(ctx, context, 'tug.run', [JSON.stringify(retryMetadata)], retryMetadata as Record<string, unknown>, [JSON.stringify(retryMetadata)]);
+        await runtime.assertPermission(ctx, context, 'shell', [command], retryMetadata as Record<string, unknown>, [command]);
+        resultRoot = retryRoot;
+        result = await run(retryRoot, retryCwd);
+      }
       const stdout = renderOutput(result.stdout);
       const stderr = renderOutput(result.stderr);
       const body = stdout + stderr;
@@ -892,7 +1022,13 @@ export async function installAttachedTools(
           jobId: result.jobId,
         });
       }
-      return tagged(withNativeOutput(native, { content: body, metadata: { exitCode: result.exitCode, jobId: result.jobId } }, { output: body, exitCode: result.exitCode, wallTimeSeconds: 0 }), session, 'attached');
+      return tagged(
+        withNativeOutput(native, { content: body, metadata: { exitCode: result.exitCode, jobId: result.jobId } }, { output: body, exitCode: result.exitCode, wallTimeSeconds: 0 }),
+        session,
+        'attached',
+        {},
+        resultRoot,
+      );
     }),
     install('patch', async (native, input, context) => {
       const session = await attachedSession(ctx, context);

@@ -1,7 +1,7 @@
-/** Controller-side operations for one attached source. Protocol 1.3 only, no fallback. */
+/** Controller-side operations for one attached source. Protocol 1.4 only, no fallback. */
 
 import crypto from 'node:crypto';
-import type { AgentClient } from './protocol/client.js';
+import { WORKSPACE_ATTACH_VERSION, type AgentClient } from './protocol/client.js';
 import { AgentError } from './protocol/errors.js';
 import { connectHost, startExecCommand, type ConnectOptions } from './protocol/operations.js';
 import type { HostConfig, WorkspaceConfig } from './config.js';
@@ -26,6 +26,8 @@ export interface AttachedTarget {
   readonly host: HostConfig;
   readonly attachment: string;
   readonly root: string;
+  /** Named secondary roots of this attachment, by root name. */
+  readonly roots: Readonly<Record<string, string>>;
   readonly workspaceId: string;
 }
 
@@ -38,20 +40,40 @@ export function attachedTarget(host: HostConfig, attachment: string): AttachedTa
     host,
     attachment,
     root: configured.root,
+    roots: { ...(configured.roots ?? {}) },
     workspaceId: attachedWorkspaceId(host.alias, attachment),
   };
+}
+
+/** The absolute remote path of one root; absent means the configured primary root. */
+export function attachedRootPath(target: AttachedTarget, root?: string): string {
+  if (root === undefined) return target.root;
+  const value = target.roots[root];
+  if (value === undefined) {
+    throw new AgentError('INVALID_REQUEST', `attachment ${target.attachment} has no root ${JSON.stringify(root)}`);
+  }
+  return value;
 }
 
 export async function connectAttached(target: AttachedTarget, options: ConnectOptions = {}): Promise<AgentClient> {
   return connectHost(target.host, options);
 }
 
+export interface AttachedRootInfo {
+  readonly rootName: string;
+  readonly root: string;
+  readonly rootIdentity?: unknown;
+  readonly identity?: string;
+}
+
 export interface AttachResult {
   readonly workspaceId: string;
   readonly root: string;
-  readonly kind: 'attached';
+  readonly kind: 'attached' | 'attached-root';
   readonly state: 'ATTACHED';
+  readonly rootName?: string;
   readonly rootIdentity?: unknown;
+  readonly roots?: readonly AttachedRootInfo[];
   readonly space?: { readonly freeBytes: number; readonly totalBytes: number };
 }
 
@@ -59,16 +81,53 @@ export interface AttachResult {
 export async function attachWorkspace(
   client: AgentClient,
   target: AttachedTarget,
-  options: { register?: boolean; acceptDigest?: string } = {},
+  options: { register?: boolean; acceptDigest?: string; rootName?: string } = {},
 ): Promise<AttachResult> {
-  if (client.info.capabilities['workspace.attach@1'] !== 1) {
-    throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@1; upgrade tug-agent on ${target.host.alias}`);
+  const advertised = client.info.capabilities['workspace.attach'];
+  if (advertised !== WORKSPACE_ATTACH_VERSION && advertised !== 1) {
+    throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; upgrade tug-agent on ${target.host.alias}`);
+  }
+  if (advertised === 1 && Object.keys(target.roots).length > 0) {
+    throw new AgentError(
+      'UNSUPPORTED_CAPABILITY',
+      `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; secondary roots need an upgraded tug-agent on ${target.host.alias}`,
+    );
+  }
+  const root = options.rootName === undefined ? target.root : attachedRootPath(target, options.rootName);
+  return (await client.request('workspace.attach', {
+    workspaceId: target.workspaceId,
+    root,
+    ...(advertised === WORKSPACE_ATTACH_VERSION ? { roots: { ...target.roots } } : {}),
+    ...(options.rootName === undefined ? {} : { rootName: options.rootName }),
+    ...(options.register === undefined ? {} : { register: options.register }),
+    ...(options.acceptDigest === undefined ? {} : { acceptDigest: options.acceptDigest }),
+  })) as AttachResult;
+}
+
+/**
+ * Register or re-accept one named secondary root. `root` is the new absolute path; the attachment's
+ * primary registration is checked by the agent and never rewritten here.
+ */
+export async function attachRoot(
+  client: AgentClient,
+  target: AttachedTarget,
+  rootName: string,
+  root: string,
+  acceptDigest?: string,
+): Promise<AttachResult> {
+  if (client.info.capabilities['workspace.attach'] !== WORKSPACE_ATTACH_VERSION) {
+    throw new AgentError(
+      'UNSUPPORTED_CAPABILITY',
+      `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; secondary roots need an upgraded tug-agent on ${target.host.alias}`,
+    );
   }
   return (await client.request('workspace.attach', {
     workspaceId: target.workspaceId,
-    root: target.root,
-    ...(options.register === undefined ? {} : { register: options.register }),
-    ...(options.acceptDigest === undefined ? {} : { acceptDigest: options.acceptDigest }),
+    root,
+    rootName,
+    register: true,
+    roots: { ...target.roots },
+    ...(acceptDigest === undefined ? {} : { acceptDigest }),
   })) as AttachResult;
 }
 
@@ -78,6 +137,7 @@ export interface AttachedFile {
   readonly mode?: string;
   readonly mtimeMs?: number;
   readonly path: string;
+  readonly rootName?: string;
 }
 
 /** Read one file, following the agent's `resolved` path exactly once. */
@@ -85,14 +145,20 @@ export async function readAttached(
   client: AgentClient,
   target: AttachedTarget,
   relative: string,
-  signal?: AbortSignal,
+  options: {
+    readonly root?: string;
+    readonly signal?: AbortSignal;
+    /** Ask for the secondary root's permission before the one follow-up attempt. */
+    readonly onResolved?: (root: string | undefined, relative: string) => Promise<void>;
+  } = {},
 ): Promise<AttachedFile> {
-  const attempt = async (path: string): Promise<AttachedFile> => {
+  const attempt = async (path: string, root: string | undefined): Promise<AttachedFile> => {
     const reply = (await client.request('transfer.get', {
       workspaceId: target.workspaceId,
       path,
-    })) as { streamId: number; size: number; digest: string; path: string; mode?: string; mtimeMs?: number };
-    const bytes = await client.collect(reply.streamId, { timeoutMs: 120_000, signal });
+      ...(root === undefined ? {} : { root }),
+    })) as { streamId: number; size: number; digest: string; path: string; rootName?: string; mode?: string; mtimeMs?: number };
+    const bytes = await client.collect(reply.streamId, { timeoutMs: 120_000, signal: options.signal });
     if (bytes.length !== reply.size) {
       throw new AgentError('BLOB_CORRUPT', `${path} arrived with ${bytes.length} of ${reply.size} bytes`, true);
     }
@@ -104,15 +170,18 @@ export async function readAttached(
       bytes,
       digest,
       path: reply.path,
+      ...(reply.rootName === undefined ? {} : { rootName: reply.rootName }),
       ...(reply.mode === undefined ? {} : { mode: reply.mode }),
       ...(reply.mtimeMs === undefined ? {} : { mtimeMs: reply.mtimeMs }),
     };
   };
   try {
-    return await attempt(relative);
+    return await attempt(relative, options.root);
   } catch (error) {
     if (error instanceof AgentError && error.code === 'PATH_UNSAFE' && typeof error.details.resolved === 'string') {
-      return attempt(error.details.resolved);
+      const root = typeof error.details.resolvedRoot === 'string' ? error.details.resolvedRoot : undefined;
+      await options.onResolved?.(root, error.details.resolved);
+      return attempt(error.details.resolved, root);
     }
     throw error;
   }
@@ -123,13 +192,17 @@ export interface AttachedPutOptions {
   readonly mode?: string;
   readonly createParents?: boolean;
   readonly overwrite: boolean;
+  readonly root?: string;
   readonly signal?: AbortSignal;
+  /** Ask for the secondary root's permission before the one follow-up attempt. */
+  readonly onResolved?: (root: string | undefined, relative: string) => Promise<void>;
 }
 
 export interface AttachedWriteResult {
   readonly digest: string;
   readonly size: number;
   readonly path: string;
+  readonly rootName?: string;
   readonly mode?: string;
   readonly previousDigest?: string;
 }
@@ -146,10 +219,11 @@ export async function writeAttached(
     throw new AgentError('INVALID_REQUEST', 'an attached overwrite requires the digest read before the edit');
   }
   const digest = `sha256:${crypto.createHash('sha256').update(bytes).digest('hex')}`;
-  const attempt = async (pathValue: string): Promise<AttachedWriteResult> => {
+  const attempt = async (pathValue: string, root: string | undefined): Promise<AttachedWriteResult> => {
     const reply = (await client.request('transfer.put', {
       workspaceId: target.workspaceId,
       path: pathValue,
+      ...(root === undefined ? {} : { root }),
       size: bytes.length,
       digest,
       overwrite: options.overwrite,
@@ -160,10 +234,12 @@ export async function writeAttached(
     return (await client.upload(reply.streamId, bytes)) as AttachedWriteResult;
   };
   try {
-    return await attempt(relative);
+    return await attempt(relative, options.root);
   } catch (error) {
     if (error instanceof AgentError && error.code === 'PATH_UNSAFE' && typeof error.details.resolved === 'string') {
-      return attempt(error.details.resolved);
+      const root = typeof error.details.resolvedRoot === 'string' ? error.details.resolvedRoot : undefined;
+      await options.onResolved?.(root, error.details.resolved);
+      return attempt(error.details.resolved, root);
     }
     throw error;
   }
@@ -178,6 +254,7 @@ export interface AttachedStatus {
   readonly manifestDigest?: string;
   readonly identity?: string;
   readonly rootIdentity?: unknown;
+  readonly roots?: readonly AttachedRootInfo[];
   readonly recovery?: boolean;
 }
 
@@ -194,6 +271,7 @@ export interface AttachedProbe {
   readonly manifestDigest: string;
   readonly rootIdentity?: unknown;
   readonly identity?: string;
+  readonly roots?: readonly AttachedRootInfo[];
   readonly recovery: boolean;
   readonly space?: { readonly freeBytes: number; readonly totalBytes: number };
 }
@@ -253,10 +331,11 @@ export async function probeAttached(client: AgentClient, target: AttachedTarget)
   };
 }
 
-export async function attachRemove(client: AgentClient, target: AttachedTarget): Promise<unknown> {
+export async function attachRemove(client: AgentClient, target: AttachedTarget, rootName?: string): Promise<unknown> {
   return client.request('workspace.remove', {
     workspaceId: target.workspaceId,
     root: target.root,
+    ...(rootName === undefined ? {} : { rootName }),
     dryRun: false,
   });
 }
@@ -264,6 +343,8 @@ export async function attachRemove(client: AgentClient, target: AttachedTarget):
 export interface AttachedExecOptions {
   readonly argv: readonly string[];
   readonly cwd?: string;
+  /** Secondary root name; absent means the primary root. */
+  readonly root?: string;
   readonly env?: Readonly<Record<string, string>>;
   /** The agent's own timeout. Absent means no controller deadline. */
   readonly timeoutMs?: number;
@@ -306,7 +387,11 @@ export async function startAttachedExec(
     ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
     ...(options.env === undefined ? {} : { env: { ...options.env } }),
     ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
-    attached: { root: target.root },
+    attached: {
+      root: target.root,
+      ...(options.root === undefined ? {} : { rootName: options.root }),
+      roots: { ...target.roots },
+    },
     ...(options.onStart === undefined ? {} : { onStart: options.onStart }),
     ...(options.onStdout === undefined ? {} : { stdoutSink: options.onStdout }),
     ...(options.onStderr === undefined ? {} : { stderrSink: options.onStderr }),

@@ -4,10 +4,10 @@ import { describe, test } from 'node:test';
 import { AgentClient } from '../../dist/protocol/client.js';
 import { CONTROL, DATA, FrameDecoder, decodeData, encodeControl, encodeData } from '../../dist/protocol/frame.js';
 
-function fakeTransport(maxData, minor = 3, capabilities = {
-  'workspace.replicas@1': 1,
-  'workspace.policy@1': 1,
-  'workspace.invariant@1': 1,
+function fakeTransport(maxData, minor = 4, capabilities = {
+  'workspace.replicas': 1,
+  'workspace.policy': 2,
+  'workspace.invariant': 1,
 }) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -65,8 +65,8 @@ function fakeTransport(maxData, minor = 3, capabilities = {
 }
 
 describe('protocol minor', () => {
-  test('refuses an agent whose minor is not exactly 3', async () => {
-    for (const minor of [0, 1, 2, 4]) {
+  test('refuses an agent whose minor is not exactly 4', async () => {
+    for (const minor of [0, 1, 2, 3, 5]) {
       const transport = fakeTransport(4096, minor);
       await assert.rejects(
         AgentClient.connect(transport),
@@ -76,11 +76,11 @@ describe('protocol minor', () => {
     }
   });
 
-  test('refuses a 1.3 agent without the one-contract capabilities, with no reconnect', async () => {
+  test('refuses a 1.4 agent without the one-contract capabilities, with no reconnect', async () => {
     let spawns = 0;
-    const transport = fakeTransport(4096, 3, {
-      'workspace.replicas@1': 1,
-      'workspace.policy@1': 1,
+    const transport = fakeTransport(4096, 4, {
+      'workspace.replicas': 1,
+      'workspace.policy': 2,
     });
     await assert.rejects(
       AgentClient.connect({
@@ -90,6 +90,24 @@ describe('protocol minor', () => {
       (error) => error.code === 'UNSUPPORTED_CAPABILITY',
     );
     assert.equal(spawns, 1, 'one connection, no fallback');
+  });
+
+  test('requires the exact capability version, not any version of the name', async () => {
+    for (const capabilities of [
+      { 'workspace.replicas': 1, 'workspace.policy': 1, 'workspace.invariant': 1 },
+      { 'workspace.replicas': 1, 'workspace.policy': 2, 'workspace.invariant': 2 },
+      // The versioned key is not a second spelling: only the unversioned name counts.
+      { 'workspace.replicas': 1, 'workspace.policy@2': 2, 'workspace.invariant': 1 },
+      { 'workspace.replicas': 1, 'workspace.policy': 2, 'workspace.invariant': 1, 'workspace.policy@2': 2 },
+    ]) {
+      const transport = fakeTransport(4096, 4, capabilities);
+      await assert.rejects(
+        AgentClient.connect(transport),
+        (error) => error.code === 'UNSUPPORTED_CAPABILITY',
+        JSON.stringify(capabilities),
+      );
+      transport.kill();
+    }
   });
 });
 

@@ -2,18 +2,18 @@
 
 The ledger for [`edge-cases.md`](edge-cases.md). Rust tests run with `cargo test`; the controller
 tests run with `npm test` and need `TUG_AGENT_BIN` pointing at the built agent. The clean-break
-migration suite skips when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; it proves the refusals,
-not compatibility.
+migration suite skips when `TUG_AGENT_PREV_BIN` names a v0.12.x agent; the 1.4 pair test uses the
+same variable with a v0.19.x agent. Both prove refusals, not compatibility.
 
 ## Covered
 
 | Area | IDs | Test |
 |---|---|---|
 | Framing, limits | PROTO-01, PROTO-06 | `agent/src/frame.rs` tests |
-| Handshake, version, pre-init | PROTO-03, PROTO-04 | `agent/src/session.rs` tests |
+| Handshake, version, capabilities and pre-init | PROTO-03, PROTO-04, PROTO-05, PROTO-09 | `agent/src/session.rs` tests, `test/unit/client.test.js`, `protocol/fixtures/handshake.json` |
 | JSON-RPC envelopes | — | `agent/src/rpc.rs` tests |
 | Manifest digest, path validation | SYNC-05 | `agent/src/model.rs` tests |
-| Exclude matcher (excludes only) | SYNC-04 | `agent/src/model.rs` tests |
+| Exclude matcher (v1 excludes; v2 adds `only`) | SYNC-04 | `agent/src/model.rs` tests |
 | Plan, commit, idempotence | SYNC-01, SYNC-02 | `agent/src/sync.rs` tests |
 | Two controllers, lease release on death | WS-03 | `test/integration/failure.test.js` |
 | Recovery after a dead controller | FAIL-01 | `test/integration/failure.test.js` |
@@ -48,13 +48,13 @@ not compatibility.
 | Baseline recovery, store completion, adopt and old state-data load | CTL-22 | `test/integration/legacy-state.test.js`, `agent/src/stat.rs`, `agent/src/sync.rs` |
 | Fresh-connection store ops and real unpin on cancel/shutdown/deadline | CTL-23 | `test/integration/pin-lifecycle.test.js`, `agent/src/session.rs` |
 | Scratch state migration and CLI scratch fetch | CTL-24 | `test/integration/legacy-state.test.js`, `agent/src/session.rs`, `test/unit/cli.test.js` |
-| Supervisor protocol-3 lock/discovery coexistence with protocol 4 | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
+| Supervisor protocol-4 lock/discovery coexistence with protocol 5; 3 and 6 unrecognised | CTL-25 | `test/unit/health.test.js`, `test/unit/supervisor.test.js`, `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
 | Cancel during start attempt | CTL-26 | `test/unit/supervisor.test.js` |
 | Materialization policy | CTL-27 | `test/unit/operations.test.js`, `test/unit/background.test.js` |
 | Release retry, stable CLI owner, claim-probe race | CTL-28 | `test/unit/operations.test.js`, `test/integration/pool.test.js` |
 | Never snapshot materialization and ghost deletion | CTL-29 | `test/integration/pin-lifecycle.test.js` |
 | Stale-baseline content hashing | CTL-30 | `test/integration/legacy-state.test.js`, `agent/src/stat.rs` |
-| Protocol-3 drain handover while protocol 4 runs new work | CTL-31 | `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
+| Protocol-4 drain handover while protocol 5 runs new work | CTL-31 | `test/unit/supervised.test.js`, `test/unit/iroh-transport.test.js` |
 | iroh host configuration, endpoint identity and helper argv | CTL-50 | `test/unit/iroh-transport.test.js` |
 | iroh durable records, StartRequest shape and stub E2E | CTL-51 | `test/unit/iroh-transport.test.js` |
 | Running job actual replica and output schemas | CTL-32 | `test/integration/pool.test.js`, `test/unit/plugin.test.js` |
@@ -63,7 +63,7 @@ not compatibility.
 | Metadata-only adoption and generation/manifest pair | CTL-35 | `test/integration/pin-lifecycle.test.js`, `agent/src/sync.rs` |
 | Never materialization exclude filtering | CTL-36 | `test/integration/pin-lifecycle.test.js` |
 | Deepest-first delete ordering | CTL-37 | `test/integration/legacy-state.test.js`, `agent/src/sync.rs` |
-| Drain retry after a failed write | CTL-38 | `test/unit/supervised.test.js` |
+| Protocol-4 drain retry after a failed write | CTL-38 | `test/unit/supervised.test.js` |
 | Same-replica/foreground never materialization policy and empty-digest skip | CTL-39 | `test/integration/pin-lifecycle.test.js`, `test/unit/operations.test.js` |
 | Derived heal keeps untracked files for corrupt stat, wipes authoritative corruption; an unrecorded root is retained | CTL-40 | `agent/src/pool.rs`, `test/integration/pool.test.js`, `test/integration/recovery-safety.test.js` |
 | Opportunistic claim-time idle eviction and release refresh | POOL-12 | `agent/src/pool.rs`, `test/integration/pool.test.js` |
@@ -87,11 +87,18 @@ not compatibility.
 | verifyOnly drift with a missing blob is STORE_CORRUPT; with the blob it repairs | CTL-44 | `test/integration/legacy-state.test.js` |
 | Begin modes noop/known/entries | CTL-09 | `test/unit/operations.test.js`, `test/integration/pool.test.js` |
 | Scratch claim-less execution | CTL-10 | `test/integration/pool.test.js` |
-| Clean-break refusal of removed agent fields | CTL-11 | `test/integration/migration.test.js`, `test/integration/clean-break.test.js` |
+| Clean-break refusal of removed agent fields and a 0.19 agent | CTL-11 | `test/integration/migration.test.js`, `test/integration/clean-break.test.js`, `test/integration/protocol-1.4.test.js` |
 | v0.12 agent refused after one connection; v0.12 journal `STATE_TOO_OLD` untouched; 0.12 state data adopted; derived journal not wiped | CTL-45 | `test/integration/migration.test.js` with `TUG_AGENT_PREV_BIN` |
+| v0.19 agent refused once; 0.19 controller handshake refused by the 1.4 agent | CTL-57 | `test/integration/protocol-1.4.test.js` with `TUG_AGENT_PREV_BIN` |
+| One tool-surface table: unique rows, drift-checked refusals, status list, descriptions and attached instruction | CTL-58 | `test/unit/surface.test.js`, `test/unit/plugin.test.js` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/integration/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
+| Attached shell argv prefix, config mapping and the one background cross-root retry | SHELL-01…SHELL-03 | `test/unit/config.test.js`, `test/unit/attached-tools-output.test.js` |
+| Agent fallback PATH and request-environment precedence | EXEC-16 | `agent/src/exec.rs` |
+| Doctor state-root facts, fsType/network mapping and the fixed network warning | DOCT-01…DOCT-03 | `agent/src/fsinfo.rs`, `test/unit/operations.test.js`, `test/unit/cli.test.js` |
+| `host=auto` reachability/warm/space selection, parallel probes and `tug_hosts` live facts | SEL-10…SEL-13 | `test/unit/hosts-resolve.test.js`, `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
 | Project self-init, equivalent remote spellings and `from` recovery | PROJ-05…PROJ-14 | `test/unit/config.test.js`, `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
+| Repository subtree sources: identity, upward search, bindings, worktrees, validation, sync root and descriptor/status output | PROJ-15…PROJ-20 | `test/unit/config.test.js`, `test/unit/plugin.test.js`, `test/unit/cli.test.js`, `test/integration/subtree.test.js` |
 | `tug.own` split; strict deny blocks the ownership grant | — | `test/unit/plugin.test.js` |
 | OpenChamber `ownWork` lineage and ancestor job access | — | `test/unit/session-access.test.js`, `test/unit/jobs.test.js` |
 | Path validation | — | `test/unit/paths.test.js` |
@@ -194,6 +201,7 @@ not compatibility.
 | Removal guard treats a shared transfer/artifact holder as busy | WS-30 | `session::tests::workspace_remove_refuses_an_open_managed_upload` |
 | Plan metrics, exposed paths and byte-order top prefixes | SYNC-30 | `agent/src/sync.rs` `plan_metrics_*` tests |
 | Controller source report: special bits, special files, non-UTF-8 names, U+FFFD | SYNC-31 | `test/unit/workspace.test.js` |
+| Include policy: outside paths untouched, narrowing, widening grant, matcher v2, plan token v3 | ONLY-01, ONLY-02 | `agent/src/model.rs` tests, `test/integration/only-policy.test.js`, `test/integration/matcher.test.js`, `test/unit/operations.test.js`, `test/unit/config.test.js`, `test/unit/attached-config.test.js` |
 | Explicit replica eviction and CLI plan/apply | CTL-48, POOL-17 | `agent/src/admin.rs` `evict_*` tests, `test/unit/cli.test.js` |
 | Advisory commit growth and replica capacity | CTL-49 | `session::tests::a_commit_records_advisory_growth_and_capacity`, `pool::tests::growth_does_not_recreate_a_removed_workspace` |
 | Controller scan cache format, identity and file store | SCAN-02, SCAN-07, SCAN-08 | `test/unit/scan-cache.test.js` |
@@ -230,6 +238,8 @@ not compatibility.
 | Streaming grep/glob/listing cap, cancel, partial timeout | EXEC-06, FAIL-03 | `test/unit/attached-search.test.js` |
 | Slow flood, 400 s no-timeout command and 600k search | EXEC-06, FAIL-03 | `test/slow/*.test.js` with `TUG_SLOW=1` |
 | Attached background job through the supervisor, reload survival and bounded log reads | JOB-08, JOB-09, JOB-10 | `test/unit/attached-supervisor.test.js`, `test/unit/attached-plugin-supervisor.test.js`, `test/unit/attached-job-registry.test.js`, `test/unit/job-status.test.js`, `test/unit/supervisor.test.js` |
+| Secondary attached roots: separate registrations, per-root identity, set mismatch, overlap, remove order | ATT-01 | `agent/src/session.rs` tests, `test/integration/attached-roots.test.js` |
+| Cross-root symlink resolution, `resolvedRoot`, secondary permission key and one retry | ATT-02 | `agent/src/session.rs` tests, `test/integration/attached-roots.test.js`, `test/unit/attached-tools-output.test.js`, `test/unit/surface.test.js` |
 
 ## Additional references
 
@@ -273,8 +283,8 @@ promise in prose.
 
 ## Attached source (0.18.0)
 
-- `agent/src/fsat.rs`: regular leaf, leaf/parent symlink with resolved, absolute-inside, escape,
-dangling, 41-hop loop, FIFO, missing leaf/parent, create-parents.
+- `agent/src/fsat.rs`: regular leaf, leaf/parent symlink with resolved, absolute-inside, alias
+  spelling of a root, escape, dangling, 41-hop loop, FIFO, missing leaf/parent, create-parents.
 - `agent/src/session.rs`: registration, status/list/remove keeping the root, missing registration,
   attached put with parents and mode, attached exec with `fchdir` cwd.
 - `test/unit/attached-route.test.js`: relative/D/R routing, metadata exceptions, normalization,

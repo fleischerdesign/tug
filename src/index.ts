@@ -55,8 +55,8 @@ export type {
   Occurrences,
   TextFile,
 } from './remote-text.js';
-export { hostViews, selectHost } from './hosts.js';
-export type { HostQuery, HostView } from './hosts.js';
+export { HostUnreachableError, candidateHosts, hostViews, probeHost, resolveHost, selectHost, withProbes } from './hosts.js';
+export type { HostProbe, HostQuery, HostView, ProbeHostOptions, ProbedHostView, ResolveHostOptions } from './hosts.js';
 export { backgroundPinTtlMs, prepareBackgroundRun, runWorkspace, syncForRun } from './run.js';
 export type { PreparedBackgroundRun, RunOperations, RunOptions, RunResult, RunSyncMode, RunSyncSummary, SyncRunResult } from './run.js';
 export { PhaseTimings, RUN_PHASES, emitTimings, formatScanStats, formatTimings } from './timing.js';

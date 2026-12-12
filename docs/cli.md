@@ -4,10 +4,12 @@
 tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]
 tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...
            [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]
-tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--force]
+tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--only /prefix,/prefix] [--force]
+tug init [--host <existing alias>] --subtree <repo-path> [--id <32hex>] [--excludes pat,pat] [--only /prefix,/prefix]
+tug init --id <32hex> [--host <existing alias>]
 tug default [<project-dir>] [--clear] [--json]
-tug doctor [--host <alias>] [--agent-path PATH]
-tug hosts [--tag a,b] [--json]
+tug doctor [--host <alias>] [--agent-path PATH] [--json]
+tug hosts [--tag a,b] [--probe] [--json]
 tug status --host <alias> [--processes] [--json]
 tug recover --host <alias> [--abort] [--accept-root sha256:...] [--json]
 tug sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...] [--plan-token TOKEN]
@@ -40,26 +42,48 @@ denies all. Tags remain suitability, not authorization. Selecting an alias that 
 keeps its SSH target and its policy; `--force` replaces the target but preserves the policy.
 
 The self-init form needs no target: `tug init --host <existing-alias>` selects an alias that is
-already in the registry, and `--requires`/`--excludes`/`--from` may be used without `--host`. It
-writes only the project file, never `hosts.json`, and never adopts a replica. `--from` copies a
-previous remote URL or 32-hex project id; the source remains in place. A fresh project needs
-`--excludes` (use `--excludes ""` for an empty list); Tug never invents a default. An equivalent
-remote spelling of the current `origin` is found automatically and its settings copied. The written
-file is always `scope: "checkout"` and carries no per-host roots. A name-scoped `from` source is
-refused unless `--force` is given. `tug init` creates the split project beside a stray legacy
-`tug.json`/`fleet.json`; loading configuration refuses that file until the project exists. An
-OpenChamber internal chat directory is refused; use scratch or open a project. The tool form (`tug_init`) has the same selection but no `--ssh`, `--node`, `--root`,
-`--name`, `--scope`, `--force` or directory argument.
+already in the registry, and `--requires`/`--excludes`/`--only`/`--from`/`--subtree`/`--id` may be
+used without `--host`. It writes only the project file, never `hosts.json`, and never adopts a
+replica. `--from` copies a previous remote URL or 32-hex project id; the source remains in place. A
+fresh project needs `--excludes` (use `--excludes ""` for an empty list); Tug never invents a
+default. `--only` narrows the managed tree to anchored literal prefixes (use `--only ""` for the
+unrestricted tree). An equivalent remote spelling of the current `origin` is found automatically and
+its settings copied. The written file is always `scope: "checkout"` and carries no per-host roots. A
+name-scoped `from` source is refused unless `--force` is given. `tug init` creates the split project
+beside a stray legacy `tug.json`/`fleet.json`; loading configuration refuses that file until the
+project exists. An OpenChamber internal chat directory is refused; use scratch or open a project.
+The tool form (`tug_init`) has the same selection but no `--ssh`, `--node`, `--root`,
+`--name`, `--scope`, `--force`, `--id` or directory argument.
+
+`tug init --subtree <path>` roots the project at `<toplevel>/<path>`: the path is resolved against
+the git toplevel, not the current directory, and the written project carries
+`source:{kind:"subtree",path}`. The identity is `H(remote without .git || NUL || subpath)` (or
+`H(realpath)` without a remote), and lookup walks from the session directory up to the git toplevel
+so the nearest project file wins. A subtree path that resolves outside the repository is refused.
+Without git, `--subtree` is refused. `--subtree` cannot be
+combined with `--attach`, `--from` or `--ssh`/`--node`; the CLI reports `usage`.
+
+`tug init --id <32hex>` binds an explicit project identity for this directory:
+`<configDir>/bindings/<sha256(realpath)>` contains `{"version":1,"projectId":"<32hex>"}`. Lookup
+consults that binding before the computed id and finds it in the bound directory and below. It is a
+human-only operation and cannot be combined with `--attach`, `--from` or host registration. A
+different existing binding or a project already using the computed id is a clear `config-invalid`
+conflict; nothing is silently overwritten. `--id` may be combined with `--subtree` to bind the
+subtree root. `tug_init` never sets an explicit id.
+
+A subtree and `only` are not interchangeable: a subtree re-roots the tree (so `../shared` is not
+reachable), while `only` keeps the layout and hides prefixes inside the managed root.
 `--scope name` creates one shared replica identity; the default for a project initialized over an
 existing host registry is `checkout`, and a fresh project with no existing host registry uses its
 `name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity
 `defaultWorkspaceName + 10-hex digest of projectId+root`, so state created by the old derived view
 is found again. A former derived project no longer excludes `.git/` or `.direnv/` implicitly after
-`tug init`; list the excludes the remote tree needs. A second `tug init` that would change an
+`tug init`; list the excludes and include prefixes the remote tree needs. A second `tug init` that would change an
 existing project's recorded `name` or `scope` is refused with `config-invalid` unless `--force` is
 passed; adding or selecting hosts stays allowed. `--workspace-file` was removed in 0.19 and fails
 with `config-legacy`. `--tag` adds host capabilities such as `linux,gpu`; `tug hosts` lists them
-and `tug run` can select a host by tags.
+and `tug run` can select a host by tags. For a subtree project `tug hosts --json` includes
+`subtree` and the effective `root`; the human output adds `subtree<TAB><path><TAB><root>`.
 
 `tug default <project-dir>` sets the project that Tug uses when OpenChamber opens a chat without
 a project. The value lives in `defaults.json`; it is not written into the repository and is not a
@@ -70,18 +94,27 @@ the global registry when no default is set.
 
 ```sh
 tug attach add <host> <attachment> <absolute-remote-root> [--digest <consent>]
+tug attach add-root <host> <attachment> <root-name> <absolute-remote-root>
+tug attach accept-root <host> <attachment> <root-name> --digest <consent>
+tug attach remove-root <host> <attachment> <root-name>
 tug attach list
 tug attach accept <host> <attachment> --digest <consent>
 tug attach remove <host> <attachment>
 tug init --attach <host>:<attachment>
 ```
 
-`tug attach add` writes the named tree to the host registry and registers it on the agent.
-`accept` re-accepts an `Unverifiable`/`Replaced` root identity with the consent digest the agent
-returned. `remove` deletes the agent's `attached.json` state directory and the registry name; it
-never touches the remote root. `tug init --attach` binds the current empty project directory to
-the tree and writes a project with `source:{kind:"attached"}`. These commands are human-only; no
-model-facing tool key exists for them.
+`tug attach add` writes the primary tree to the host registry and registers it on the agent.
+`add-root` confirms only one named secondary root and requires the primary identity to compare
+`Same`/`Renumbered`; it takes the attachment's `attach.lock` exclusively and reports
+`WORKSPACE_BUSY` while an exec or transfer runs. `accept-root` re-accepts an
+`Unverifiable`/`Replaced` secondary identity with the consent digest for that root. `remove-root`
+deletes only the secondary state entry. `remove` deletes every secondary entry first, then the
+attachment; neither form touches a remote root. `remove` and `add-root` also refuse overlap with
+any managed, scratch or attached registration as `WORKSPACE_ROOT_CONFLICT`. `list` prints the
+primary and each secondary as `<alias>:<attachment> <root>` and
+`<alias>:<attachment>@<root-name> <root>`. `tug init --attach` binds the current empty project
+directory to the tree and writes a project with `source:{kind:"attached"}`. These commands are
+human-only; no model-facing tool key exists for them.
 
 ## Run
 
@@ -91,7 +124,9 @@ exits 6 without running a command when the replica would change; `--sync never` 
 escape hatch when the caller knows the replica is current.
 A never run claims an existing replica only (`createDerived:false`), using owner affinity then most
 recent use, so it cannot land in a fresh empty derived tree; replica 0 still serves an adopted or
-never-synced workspace. A background `sync:"never"` job does no source scan/upload: it pins the
+never-synced workspace. Without a declared `env.PATH`, a managed exec uses the agent fallback
+`/usr/local/bin:/usr/bin:/bin`; a request/project `PATH` replaces it completely. `LANG=C.UTF-8`
+and `TZ=UTC` are fallback defaults and are overridden the same way. A background `sync:"never"` job does no source scan/upload: it pins the
 current committed snapshot and the supervisor materializes it under the current policy on whichever
 replica it claims, deleting managed files that are not in the pinned set. Entries excluded by the
 current policy are removed from that materialized manifest and are never written or deleted, so a
@@ -147,8 +182,16 @@ cache for every command that scans the local tree: `tug run`, `tug sync` (`--pla
 `tug workspaces own` and the matching tools; `verify` adds the per-file audit; any other value
 behaves like `on`. `--sync never` and `tug exec` do not scan and therefore ignore it.
 
-`tug run --host auto --tag linux -- cargo test` selects the first configured host carrying every
-requested tag. The selection is an agent decision; there is no UI sync switch.
+`tug run --host auto --tag linux -- cargo test` keeps every configured host carrying the requested
+tags and every other filter, then probes those candidates in parallel with a 5 s budget. It prefers
+a reachable host with a replica at the desired manifest digest, then the largest
+`replica.rootFreeBytes` at the workspace root (doctor state-root facts as fallback), then registry
+order. An unreachable candidate is skipped; when every candidate is
+unreachable the error names each alias and reason. For a run that scans, the one normal scan is
+prepared first and reused, so selection adds no second scan; `sync=never`/`sync=plan` select by
+reachability and space. Explicit `--host <alias>` is unchanged and performs no probe. Other
+commands keep explicit hosts; `--host auto` there is a usage error. The tool `tug_run` follows the
+same rule when its `host` is absent or `auto`.
 
 `--scratch` selects a private remote-only space for the current directory and shared config; the
 OpenCode plugin keys scratch by session instead. It has no source and no sync; `run`, `exec`,
@@ -169,14 +212,14 @@ needs a token, `tug sync` rejects `--sync`/positionals, duplicate flags are refu
 cannot be combined with `--plan`/`--apply`. `tug sync --plan`, `tug status`, recovery
 inspection and `tug fetch` are read-only: they never
 create a replica root, state entry or transaction journal. A plan works before the first apply. It
-prints a `plan-token`. The token is `tug-plan-v2:` over
-`{workspaceId, hostIdentity, root, sorted unique excludes, matcherDigest, foreignDigest,
-desiredManifestDigest}`. `matcherDigest` is the agent's compiled AST digest and is empty only on the
+prints a `plan-token`. The token is `tug-plan-v3:` over
+`{workspaceId, hostIdentity, root, sorted unique excludes, sorted unique only, matcherDigest,
+foreignDigest, desiredManifestDigest}`. `matcherDigest` is the agent's compiled AST digest and is empty only on the
 deprecated 0.12 path. `foreignDigest` is the plan's ownership set, empty when the agent has no
 invariant. It binds the desired state, the host/root and the approved ownership set; it
 intentionally does not bind an agent installation or a generation. `tug sync --apply
---plan-token TOKEN` refuses a different desired state with `PLAN_STALE` and checks the approval
-before provisioning; an invariant apply re-previews the ownership set and refuses a different one
+--plan-token TOKEN` refuses a different desired state with `PLAN_STALE`, including any
+`tug-plan-v2:` token, and checks the approval before provisioning; an invariant apply re-previews the ownership set and refuses a different one
 after the real plan. The OpenCode tools expose the same token. `adopt` remains a separate
 `tug sync --apply` operator action; `--plan --adopt` previews M0 minus M_new read-only, while
 normal runs never adopt an existing unmanaged directory and the model-facing tool cannot request it.
@@ -267,11 +310,15 @@ my-project@workstation: deleted 12 blob(s), 34816000 byte(s), 3 manifest(s)
 
 `tug status --json` includes `poolSupported`, `maxReplicas`, `idleMs`, `replicas` and `store` for
 a pool agent; the human line prints a `pool:` detail row. An old agent reports no pool rather than
-failing status.
+failing status. It also reports the effective workspace root as `root` and, for a subtree project,
+the repository-relative path as `subtree`; the human output prints
+`subtree: <path> (root <absolute root>)`.
 
 In an attached project `tug status` does not probe a managed root. It reports `kind: "attached"`,
 `state: "ATTACHED"`, the remote root, `rootIdentity`, the identity comparison and the free/total
-space. `--json` carries the same object. `--processes` is not applicable and reports
+space. `--json` carries the same object. A non-default attached shell prefix is shown as
+`shellArgv` in the same status view; the attached native shell runs `[...shellArgv, command]`
+(default `["bash","-c"]`). `--processes` is not applicable and reports
 `processes: unavailable (attached projects have no replica pool)` while status still exits 0.
 
 `tug status --processes` reads the host's `/proc` through one fixed unmanaged `exec.start` and joins
@@ -369,6 +416,22 @@ excludes, verifies and repairs the committed manifest filtered by them, and neve
 excluded path. A changed exclusion takes effect on the next exec. A managed exec without the
 project sync policy is refused with `INVALID_REQUEST` before any claim.
 
+## Long jobs
+
+Use `tug_run`/`shell` with `background: true` when the command should stay attached to Tug: Tug
+keeps the job record, streams bounded output, and reports the terminal state through
+`tug_job_status`. The detached supervisor survives a plugin or extension reload; it does not
+survive an OpenChamber/app restart, and an attached or managed background job ends with its
+supervisor. A long build is a good fit when the output matters to the session and the job can be
+inspected with `tug_job_status`.
+
+Use a **detached** job, outside Tug, when the work must outlive OpenChamber or when it needs no Tug
+tracking: for example `systemd-run --user --unit=tug-build …` or
+`setsid nohup ./build.sh >build.log 2>&1 &`. Start such a job from `shell`/`tug_run` if the launch
+itself is short, then read the log with the native `read`, `tug_read` or `tug_download`. Tug
+deliberately does not track a detached process: it has no job id, no cancellation and no terminal
+state from Tug. This is a deliberate boundary, not a missing guarantee.
+
 ## Fetch
 
 ```
@@ -379,6 +442,31 @@ fetched ./out/app (4.1 MB) sha256:…
 The digest is verified against the agent's report before the file is written. The destination
 parent directory must already exist; this lets the permission bind the directory that is actually
 used.
+
+## Doctor
+
+```sh
+tug doctor --host workstation
+tug doctor --host workstation --json
+```
+
+`tug doctor` prints the protocol, agent version, os/arch, the identity and workspace state paths,
+their `fsType`, `network` and `writable` flags, free/total bytes and every warning. A network state
+root (`nfs`, `nfs4`, `cifs`, `smb`, `9p`, `fuse.sshfs`, `afpfs`) produces a
+`STATE_FS_NETWORK` warning; the command then exits 8. Without a warning it exits 0. `--json` prints
+`{node, hosts:[{alias, …full doctor result}]}`. The standalone `tug-agent doctor` prints the same
+result object from the same agent function. These fields are additive under protocol 1.4; a client
+that does not know them ignores them.
+
+## Hosts
+
+`tug hosts` without flags is still the registry-only view and performs no network operation.
+`--probe` adds one read-only doctor probe per listed host, in parallel and bounded by the same 5 s
+per-host budget. The text output adds reachability, agent version/os/arch, state-root filesystem
+and free/total bytes; `--json` carries `reachable`, `reason`, `agent`, `state`, `space` and
+`selected`. A failed probe leaves the row in place. `selected` uses the `host=auto` rule without a
+desired digest. `--tag` still filters and reports the selected alias; without `--probe` selection
+remains registry order.
 
 ## Status
 

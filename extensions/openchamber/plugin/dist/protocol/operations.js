@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { AgentClient } from './client.js';
+import { AgentClient, WORKSPACE_ATTACH_VERSION } from './client.js';
 import { acquireClaim } from './claim.js';
 import { AgentError } from './errors.js';
 import { compileMatcherAst, parseMatcherAst } from './matcher.js';
@@ -20,11 +20,11 @@ export const DOWNLOAD_IDLE_TIMEOUT_MS = 120_000;
 /** A download has this absolute total budget. */
 export const DOWNLOAD_TOTAL_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled', 'unknown']);
-/** Protocol 1.3: one connection, one managed-sync contract, no probe or fallback. */
+/** Protocol 1.4: one connection, one managed-sync contract, no probe or fallback. */
 const REQUIRED_CAPABILITIES = [
     'workspace.sync@1',
     'workspace.replicas@1',
-    'workspace.policy@1',
+    'workspace.policy@2',
     'workspace.invariant@1',
     'exec@1',
     'artifact@1',
@@ -37,7 +37,11 @@ export async function connectHost(host, options = {}) {
         ...(options.sshPath === undefined ? {} : { sshPath: options.sshPath }),
         ...(options.helperPath === undefined ? {} : { helperPath: options.helperPath }),
         ...(options.keyPath === undefined ? {} : { keyPath: options.keyPath }),
-    }), { capabilities: [...REQUIRED_CAPABILITIES] });
+        ...(options.connectTimeoutSeconds === undefined ? {} : { connectTimeoutSeconds: options.connectTimeoutSeconds }),
+    }), {
+        capabilities: [...REQUIRED_CAPABILITIES],
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    });
 }
 /** The SSH adapter kept as a public alias; the seam itself is `connectHost`. */
 export const connectSsh = connectHost;
@@ -45,22 +49,78 @@ export const connectSsh = connectHost;
 export function connectProcess(command, args = ['stdio']) {
     return AgentClient.connect(spawnTransport(command, args), { capabilities: [...REQUIRED_CAPABILITIES] });
 }
-function requireCapability(client, name) {
-    if (client.info.capabilities[name] !== 1) {
-        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}; update tug-agent`);
+function requireCapability(client, name, version = 1) {
+    if (client.info.capabilities[name] !== version) {
+        throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide ${name}@${version}; update tug-agent`);
     }
 }
-/** Compile excludes through the agent and return the digest it verifies on every transaction. */
-export async function compileMatcherDigest(client, excludes) {
-    return (await compileAgentMatcher(client, excludes)).matcherDigest;
+/** Compile excludes and only through the agent and return the digest it verifies. */
+export async function compileMatcherDigest(client, excludes, only = []) {
+    return (await compileAgentMatcher(client, excludes, only)).matcherDigest;
 }
-/** The agent is the only exclude compiler; the controller scans with the AST it returned. */
-export async function compileAgentMatcher(client, excludes) {
-    const compiled = (await client.request('policy.compile', { excludes }));
+/** The agent is the only compiler; the controller scans with the AST it returned. */
+export async function compileAgentMatcher(client, excludes, only = []) {
+    const compiled = (await client.request('policy.compile', { excludes, only }));
     if (typeof compiled.matcherDigest !== 'string' || compiled.matcherDigest.length === 0) {
         throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
     }
     return { ast: parseMatcherAst(compiled.ast), matcherDigest: compiled.matcherDigest };
+}
+function doctorFacts(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+        return undefined;
+    const entry = value;
+    const number = (field) => typeof field === 'number' && Number.isFinite(field) && field >= 0 ? field : 0;
+    return {
+        path: typeof entry.path === 'string' ? entry.path : '',
+        fsType: typeof entry.fsType === 'string' && entry.fsType.length > 0 ? entry.fsType : 'unknown',
+        network: entry.network === true,
+        writable: entry.writable === true,
+        freeBytes: number(entry.freeBytes),
+        totalBytes: number(entry.totalBytes),
+    };
+}
+/** Read the diagnostic facts. Additive fields are optional so a 1.4 peer without them still answers. */
+export async function doctor(client, timeoutMs = 15_000) {
+    const raw = (await client.request('doctor', {}, timeoutMs));
+    const protocol = raw.protocol && typeof raw.protocol === 'object' ? raw.protocol : {};
+    const agent = raw.agent && typeof raw.agent === 'object' ? raw.agent : {};
+    const capabilities = raw.capabilities && typeof raw.capabilities === 'object' && !Array.isArray(raw.capabilities)
+        ? Object.fromEntries(Object.entries(raw.capabilities).filter((entry) => typeof entry[1] === 'number'))
+        : {};
+    const warnings = Array.isArray(raw.warnings)
+        ? raw.warnings.flatMap((entry) => {
+            if (entry === null || typeof entry !== 'object' || Array.isArray(entry))
+                return [];
+            const warning = entry;
+            return [{
+                    code: typeof warning.code === 'string' ? warning.code : 'UNKNOWN',
+                    path: typeof warning.path === 'string' ? warning.path : '',
+                    fsType: typeof warning.fsType === 'string' ? warning.fsType : 'unknown',
+                    message: typeof warning.message === 'string' ? warning.message : '',
+                }];
+        })
+        : [];
+    const state = doctorFacts(raw.state);
+    const workspaceState = doctorFacts(raw.workspaceState);
+    return {
+        protocol: {
+            major: typeof protocol.major === 'number' ? protocol.major : 0,
+            minor: typeof protocol.minor === 'number' ? protocol.minor : 0,
+        },
+        agent: {
+            version: typeof agent.version === 'string' ? agent.version : 'unknown',
+            ...(typeof agent.installationId === 'string' ? { installationId: agent.installationId } : {}),
+        },
+        os: typeof raw.os === 'string' ? raw.os : 'unknown',
+        arch: typeof raw.arch === 'string' ? raw.arch : 'unknown',
+        stateDir: typeof raw.stateDir === 'string' ? raw.stateDir : '',
+        workspaceStateDir: typeof raw.workspaceStateDir === 'string' ? raw.workspaceStateDir : '',
+        ...(state === undefined ? {} : { state }),
+        ...(workspaceState === undefined ? {} : { workspaceState }),
+        warnings,
+        capabilities,
+    };
 }
 function operationId() {
     return crypto.randomBytes(6).toString('hex');
@@ -294,6 +354,10 @@ function sameExcludes(left, right) {
     }
     return true;
 }
+/** Order-insensitive `only` comparison; duplicates never make two sets different. */
+function sameOnly(left, right) {
+    return sameExcludes(left, right);
+}
 /**
  * Bind an apply to the desired state, not to a base replica. The desired manifest digest covers
  * source content and policy, so the same approval is valid on any replica that can reach it.
@@ -304,11 +368,12 @@ export function syncPlanToken(input) {
         hostIdentity: input.hostIdentity ?? '',
         root: input.root,
         excludes: [...new Set(input.excludes)].sort(),
+        only: [...new Set(input.only ?? [])].sort(),
         matcherDigest: input.matcherDigest ?? '',
         foreignDigest: input.foreignDigest ?? '',
         desiredManifestDigest: input.desiredManifestDigest,
     });
-    return `tug-plan-v2:${crypto.createHash('sha256').update(value).digest('hex')}`;
+    return `tug-plan-v3:${crypto.createHash('sha256').update(value).digest('hex')}`;
 }
 async function fetchPlanPages(client, txnId, kind, signal, claimParams = {}) {
     const items = [];
@@ -431,11 +496,13 @@ export async function syncWorkspace(client, options) {
         throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync requires a managed workspace');
     }
     throwIfAborted(options.signal);
+    const only = [...(options.only ?? [])];
     // One walk per run: a caller that prepared a scan for this exact source and policy hands it in,
     // so the sync does not compile and hash the whole tree a second time.
     const prepared = options.scan !== undefined
         && options.scan.source === options.source
         && sameExcludes(options.scan.excludes, options.excludes)
+        && sameOnly(options.scan.only, only)
         ? options.scan
         : undefined;
     await report(options.onProgress, { phase: 'scanning' });
@@ -447,7 +514,7 @@ export async function syncWorkspace(client, options) {
         scanned = prepared.scanned;
     }
     else {
-        const agentMatcher = await compileAgentMatcher(client, options.excludes);
+        const agentMatcher = await compileAgentMatcher(client, options.excludes, only);
         matcherDigest = agentMatcher.matcherDigest;
         const scanOptions = {
             ...(options.scanCache === undefined ? {} : { cache: options.scanCache }),
@@ -464,13 +531,14 @@ export async function syncWorkspace(client, options) {
             blobs.set(entry.digest, { file: path.join(options.source, entry.path), size: entry.size });
         }
     }
-    const policy = { excludes: options.excludes };
+    const policy = { excludes: options.excludes, only };
     const desiredManifestDigest = scanned.digest;
     const tokenInput = (foreignDigest) => ({
         workspaceId: options.workspaceId,
         ...(options.hostIdentity === undefined ? {} : { hostIdentity: options.hostIdentity }),
         root: options.root,
         excludes: options.excludes,
+        only,
         matcherDigest,
         ...(foreignDigest === undefined ? {} : { foreignDigest }),
         desiredManifestDigest,
@@ -585,6 +653,7 @@ export async function syncWorkspace(client, options) {
             ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
             matcherDigest,
             excludes: options.excludes,
+            only,
             signal: options.signal,
         });
         ownClaim = true;
@@ -629,7 +698,7 @@ export async function syncWorkspace(client, options) {
                 workspaceId: options.workspaceId,
                 claimId: activeClaim.id,
                 baseGeneration: activeClaim.generation,
-                policy: { excludes: options.excludes },
+                policy: { excludes: options.excludes, only },
                 matcherDigest,
                 desiredManifestDigest,
             });
@@ -788,7 +857,7 @@ export async function ensureReplica(client, claim, desiredManifestDigest, policy
             claimId: claim.id,
             baseGeneration: claim.generation,
             desiredManifestDigest,
-            policy,
+            policy: { excludes: policy.excludes, only: policy.only ?? [] },
             verifyOnly: true,
             matcherDigest: claim.matcherDigest,
         }));
@@ -963,12 +1032,18 @@ export async function startExecCommand(client, options) {
     let materialized;
     try {
         if (attached) {
-            if (client.info.capabilities['workspace.attach@1'] !== 1) {
-                throw new AgentError('UNSUPPORTED_CAPABILITY', 'agent does not provide workspace.attach@1; upgrade tug-agent');
+            const advertised = client.info.capabilities['workspace.attach'];
+            const roots = options.attached.roots ?? {};
+            if (advertised !== WORKSPACE_ATTACH_VERSION && advertised !== 1) {
+                throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; upgrade tug-agent`);
+            }
+            if (advertised === 1 && (Object.keys(roots).length > 0 || options.attached.rootName !== undefined)) {
+                throw new AgentError('UNSUPPORTED_CAPABILITY', `agent does not provide workspace.attach@${WORKSPACE_ATTACH_VERSION}; secondary roots need an upgraded tug-agent`);
             }
             await client.request('workspace.attach', {
                 workspaceId: options.workspaceId,
                 root: options.attached.root,
+                ...(advertised === WORKSPACE_ATTACH_VERSION ? { roots: { ...roots } } : {}),
                 register: false,
             });
         }
@@ -984,7 +1059,8 @@ export async function startExecCommand(client, options) {
                 await openWorkspace(client, options.workspaceId, options.root, false, options.signal);
                 // Every claim carries one compiled matcher and excludes only.
                 const excludes = options.syncPolicy.excludes;
-                const matcherDigest = await compileMatcherDigest(client, excludes);
+                const only = [...(options.syncPolicy.only ?? [])];
+                const matcherDigest = await compileMatcherDigest(client, excludes, only);
                 claim = await acquireClaim(client, {
                     workspaceId: options.workspaceId,
                     root: options.root,
@@ -995,6 +1071,7 @@ export async function startExecCommand(client, options) {
                     ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
                     matcherDigest,
                     excludes,
+                    only,
                     // Without a prepared manifest a new derived replica would be an empty tree, never the
                     // caller's workspace. Only a prepared expected manifest may create one.
                     createDerived: options.createDerived ?? options.expectedManifestDigest !== undefined,
@@ -1032,6 +1109,9 @@ export async function startExecCommand(client, options) {
             env: options.env ?? {},
             timeoutMs: options.timeoutMs,
         };
+        if (attached && options.attached.rootName !== undefined) {
+            startParams.root = options.attached.rootName;
+        }
         if (activeClaim !== undefined) {
             startParams.claimId = activeClaim.id;
             const expectedManifest = materialized?.manifestDigest ?? options.expectedManifestDigest ?? activeClaim.manifestDigest;

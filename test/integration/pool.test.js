@@ -387,7 +387,7 @@ describe('replica pool controller', { skip: !available && `agent binary not buil
     const root = rootFor('scratch');
     const client = await connectProcess(binary);
     try {
-      assert.equal(client.info.capabilities['workspace.replicas@1'] ?? client.info.capabilities['workspace.replicas'], 1);
+      assert.equal(client.info.capabilities['workspace.replicas'], 1);
       const result = await runWorkspace(client, workspaceConfig(workspaceId, base), hostFor(root), {
         argv: ['sh', '-c', 'printf scratch-ok'],
         sync: 'auto',

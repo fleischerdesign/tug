@@ -9,6 +9,7 @@
 import crypto from 'node:crypto';
 import { AgentError } from './errors.js';
 export const MATCHER_VERSION = 1;
+export const MATCHER_VERSION_ONLY = 2;
 function pathParts(path) {
     return path.split('/').filter((segment) => segment.length > 0);
 }
@@ -83,6 +84,25 @@ export function matchesWithAncestors(patterns, path, isDir) {
     }
     return false;
 }
+/**
+ * The one classification: no exclude matches and, with a non-empty include set, the path is a
+ * prefix or an ancestor of a prefix. Exclude always wins.
+ */
+export function isManaged(patterns, only, path, isDir) {
+    if (matchesWithAncestors(patterns, path, isDir))
+        return false;
+    if (only.length === 0)
+        return true;
+    const clean = path.replace(/^\/+|\/+$/g, '');
+    if (clean === '')
+        return true;
+    return only.some((entry) => {
+        const prefix = entry.replace(/^\/+|\/+$/g, '');
+        return clean === prefix
+            || clean.startsWith(`${prefix}/`)
+            || prefix.startsWith(`${clean}/`);
+    });
+}
 function invalidAst() {
     return new AgentError('INVALID_REQUEST', 'agent returned an invalid matcher AST');
 }
@@ -104,32 +124,53 @@ function isPattern(value) {
         && Array.isArray(record.segments)
         && record.segments.every(isSegment);
 }
-/** Validate the agent's envelope before trusting it. */
+/** Validate the agent's envelope before trusting it. Both v1 and v2 are accepted. */
 export function parseMatcherAst(value) {
     if (typeof value !== 'object' || value === null)
         throw invalidAst();
     const record = value;
-    if (record.version !== MATCHER_VERSION
+    if ((record.version !== MATCHER_VERSION && record.version !== MATCHER_VERSION_ONLY)
         || !Array.isArray(record.patterns)
         || !record.patterns.every(isPattern)) {
         throw invalidAst();
     }
-    return { version: record.version, patterns: record.patterns };
+    const only = record.only === undefined
+        ? []
+        : Array.isArray(record.only) && record.only.every((entry) => typeof entry === 'string')
+            ? record.only
+            : null;
+    if (only === null)
+        throw invalidAst();
+    if (record.version === MATCHER_VERSION && record.only !== undefined)
+        throw invalidAst();
+    if (record.version === MATCHER_VERSION_ONLY && only.length === 0)
+        throw invalidAst();
+    return {
+        version: record.version,
+        patterns: record.patterns,
+        ...(record.version === MATCHER_VERSION_ONLY ? { only } : {}),
+    };
 }
-/** Build the controller-side matcher from the agent's AST. */
+/**
+ * Build the controller-side matcher from the agent's AST. `matches` answers the scanner's
+ * question: the path is not managed, so it must stay out of the manifest and its subtree is never
+ * entered.
+ */
 export function compileMatcherAst(ast) {
     const parsed = parseMatcherAst(ast);
     return {
         matches(relPath, isDir) {
-            return matchesWithAncestors(parsed.patterns, relPath, isDir);
+            return !isManaged(parsed.patterns, parsed.only ?? [], relPath, isDir);
         },
     };
 }
 /**
  * Canonical JSON of the matcher envelope, mirroring the Serde field order documented in
- * `protocol/SPEC.md`. Used by tests to prove that the agent and controller hash the same bytes.
+ * `protocol/SPEC.md`. A v1 envelope has no `only` field; a v2 envelope appends it after
+ * `patterns`. Used by tests to prove that the agent and controller hash the same bytes.
  */
 export function matcherEnvelopeJson(ast) {
+    const only = ast.version === MATCHER_VERSION_ONLY ? (ast.only ?? []) : undefined;
     return JSON.stringify({
         version: ast.version,
         patterns: ast.patterns.map((pattern) => ({
@@ -140,6 +181,7 @@ export function matcherEnvelopeJson(ast) {
                 ? { kind: 'any-depth' }
                 : { kind: 'glob', glob: segment.glob }),
         })),
+        ...(only === undefined ? {} : { only }),
     });
 }
 export function matcherDigestOf(ast) {

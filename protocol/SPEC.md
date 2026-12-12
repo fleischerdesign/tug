@@ -86,7 +86,7 @@ Identifiers are strings.
 | `session.initialize` | C→A | handshake |
 | `session.shutdown` | C→A | graceful close |
 | `workspace.open` | C→A | register or read a replica root (`readOnly` never provisions) |
-| `workspace.attach` | C→A | register or open an attached source root (optional `workspace.attach@1`) |
+| `workspace.attach` | C→A | register or open an attached source root and its named secondary roots (optional `workspace.attach@2`) |
 | `workspace.status` | C→A | generation, lock, recovery state |
 | `workspace.lease` | C→A | acquire the admin/recovery lock for one orphan journal |
 | `workspace.release` | C→A | release a claim or recovery lock |
@@ -133,21 +133,21 @@ The first control message MUST be `session.initialize`:
 
 ```json
 {"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
-  "protocol":{"major":1,"minor":3},
-  "client":{"name":"tug","version":"0.19.0","instance":"8d1f…"},
-  "capabilities":["workspace.sync@1","workspace.replicas@1","workspace.policy@1",
-                  "exec@1","artifact@1"]
+  "protocol":{"major":1,"minor":4},
+  "client":{"name":"tug","version":"0.20.0","instance":"8d1f…"},
+  "capabilities":["workspace.sync@1","workspace.replicas@1","workspace.policy@2",
+                  "workspace.invariant@1","exec@1","artifact@1","transfer@1"]
 }}
 ```
 
 The result:
 
 ```json
-{"protocol":{"major":1,"minor":3},
- "agent":{"version":"0.19.0","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
+{"protocol":{"major":1,"minor":4},
+ "agent":{"version":"0.20.0","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
  "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
-                 "workspace.replicas":1,"workspace.policy":1,"workspace.invariant@1":1,
-                 "workspace.attach@1":1,"exec":1,"artifact":1,"transfer":1},
+                 "workspace.replicas":1,"workspace.policy":2,"workspace.invariant":1,
+                 "workspace.attach":2,"exec":1,"artifact":1,"transfer":1},
  "limits":{"maxFrame":16777216,"maxChunk":1048576,"maxControl":1048576,"maxStreams":32,
            "maxManifestEntries":500000,"defaultLeaseMs":300000,
            "defaultMaxReplicas":4,"maxReplicasCap":16,"defaultReplicaIdleHours":168}}
@@ -155,23 +155,65 @@ The result:
 
 Rules:
 
-- Protocol 1.3 is a clean break. A major mismatch, or any controller minor other than 3, is
+- Protocol 1.4 is a clean break. A major mismatch, or any controller minor other than 4, is
   `UNSUPPORTED_PROTOCOL`; the agent closes after the error response, before any workspace
-  operation. A 1.2 or older controller is refused: there is no fallback, no reconnect, no legacy
-  matcher and no `claim`/`invariant`/`lease` contract switch. A 1.4 or newer controller is refused
-  the same way; minor 3 is pinned exactly on both sides so neither side guesses.
-- The controller requires `workspace.replicas@1`, `workspace.policy@1` and
-  `workspace.invariant@1` at handshake. A 1.3 agent provides all three; a pre-1.3 agent refuses the
-  required list, and the controller reports `UNSUPPORTED_PROTOCOL` after exactly one connection.
-- `workspace.attach@1` is optional and additive. It is never in a required list. A controller
-  checks it before an attached operation; a missing capability is `UNSUPPORTED_CAPABILITY` with
-  "upgrade tug-agent", never a fallback to `workspace.open` or a local copy.
+  operation. A 1.3 or older controller is refused: there is no fallback, no reconnect, no legacy
+  matcher and no `claim`/`invariant`/`lease` contract switch. A 1.5 or newer controller is refused
+  the same way; minor 4 is pinned exactly on both sides so neither side guesses.
+- One capability spelling. The controller's `capabilities` array lists `name@N`
+  (`workspace.policy@2`). The agent's `capabilities` map is keyed by the unversioned name and
+  carries the integer version (`{"workspace.policy":2}`). A versioned map key is not a second
+  spelling, and an array entry without `@N` is not a capability. The agent compares each
+  `name@N` with the version it advertises; a missing capability, a different version or a
+  malformed entry is `UNSUPPORTED_CAPABILITY` and closes the session.
+- A capability version is a contract version, not the protocol minor. The controller requires
+  the exact advertised version; it never treats `name@1` as satisfied by an agent that advertises
+  version 2 of the same name.
+- The controller requires `workspace.replicas@1`, `workspace.policy@2` and
+  `workspace.invariant@1` at handshake. A 1.4 agent provides all three; a 1.3 agent is refused by
+  the protocol pin before its capability map is read.
+- `workspace.attach@2` is optional and additive. It is never in a required list. A controller
+  checks the advertised version before an attached operation. An agent that advertises only
+  `workspace.attach@1` serves the primary root only; a controller with configured secondary roots
+  refuses with `UNSUPPORTED_CAPABILITY` rather than silently dropping them. A missing capability is
+  `UNSUPPORTED_CAPABILITY` with "upgrade tug-agent", never a fallback to `workspace.open` or a local
+  copy.
 - Controller and agent are upgraded together. A rolling upgrade is not supported; a mismatch fails
   clearly instead of staging a journal under two contracts.
 - `installationId` is stable per agent installation (a file in the state directory). It identifies
   the node, not the connection.
 - The agent MUST refuse every other method before a successful handshake with `NOT_INITIALIZED`.
 - The agent reports its own limits; the effective limit is the minimum of both sides.
+
+### 5.1 Doctor facts
+
+`doctor` is diagnostic and additive under protocol 1.4. In addition to `protocol`, `agent`, `os`,
+`arch`, `stateDir`, `workspaceStateDir` and `capabilities`, the result MAY carry:
+
+```json
+{
+  "state": { "path": "/home/user/.local/state/tug-agent", "fsType": "ext4",
+             "network": false, "writable": true, "freeBytes": 123, "totalBytes": 456 },
+  "workspaceState": { "path": "/home/user/.local/state/tug-agent/workspaces",
+                      "fsType": "ext4", "network": false, "writable": true,
+                      "freeBytes": 123, "totalBytes": 456 },
+  "warnings": [{ "code": "STATE_FS_NETWORK", "path": "/home/user/.local/state/tug-agent",
+                 "fsType": "nfs",
+                 "message": "state root is on a network filesystem; flock, (dev,ino) identity and the stat cache are not reliable here" }]
+}
+```
+
+`state` describes `identity::state_root()` and `workspaceState` describes
+`workspace::state_root()`; they MAY be the same path. `fsType` is derived from `statfs.f_type` on
+Linux and `statfs.f_fstypename` on macOS, and is `unknown` when the platform cannot name it. It MUST
+NOT be guessed. `network` is true exactly for `nfs`, `nfs4`, `cifs`, `smb`, `9p`, `fuse.sshfs` and
+`afpfs`; an unknown type is not network. A failed `statfs` or `statvfs` reports `writable:false` and
+zero bytes rather than failing the request. A missing field is treated as unavailable by the
+controller.
+
+Protocol 1.4 defines one warning code, `STATE_FS_NETWORK`. The agent emits one warning per unique
+network state-root path, so two equal roots produce one warning. The warning is advisory: it never
+blocks a handshake, open, sync or execution. Clients that do not know a field or code ignore it.
 
 ## 6. Workspaces
 
@@ -230,46 +272,89 @@ Rules:
   **base**; `ABSENT → READY` is the approved transition, not a stale base. An unmanaged adopt cannot
   be approved by a manifest token.
 
-### 6.1.1 Attached source registration (`workspace.attach@1`)
+### 6.1.1 Attached source registration (`workspace.attach@2`)
 
-`workspace.attach {workspaceId, root, register?, acceptDigest?}` →
-`{workspaceId, root, kind:"attached", state:"ATTACHED", rootIdentity, space:{freeBytes,totalBytes}}`.
+`workspace.attach {workspaceId, root, roots?, rootName?, register?, acceptDigest?}` →
+`{workspaceId, root, kind:"attached", state:"ATTACHED", rootIdentity?, roots?, space?}`.
 
-An attached workspace is a third root kind beside managed and scratch. It never owns the root:
-Tug creates, renames and deletes only its own `<stateRoot>/<workspaceId>/` directory, which holds
-`attached.json` (0600), `attach.lock`, `write.lock` and `pending/<owner>-<stream>.json`. `attached.json`
-is `{version:1,kind:"attached",root,rootIdentity:{dev,ino,birthNs?},attachedAt,installationId?}`;
-there is no origin, manifest, replica or journal.
+An attached workspace is a third root kind beside managed and scratch. It never owns the roots:
+Tug creates, renames and deletes only its own state directories. The primary marker is
+`<stateRoot>/<workspaceId>/attached.json` (0600); each named secondary root is a separate registry
+entry `<stateRoot>/<workspaceId>@<name>/attached.json`. Both use
+`{version:1,kind,root,rootIdentity:{dev,ino,birthNs?},attachedAt,installationId?}` with
+`kind:"attached"` and `kind:"attached-root"` respectively. Required fields are `version`, `kind`,
+`root` and `attachedAt`; new entries also require `rootIdentity`. The parser has no
+`deny_unknown_fields`; an unknown `kind` is corrupt. The primary marker is unchanged by secondary
+roots; there is no array of roots inside it.
 
-- `register:false` is the model-reachable path. `attached.json` must exist and name `root`; the
-  agent opens the root directory and compares `statx(fd,"",AT_EMPTY_PATH)` with the recorded
-  identity. Missing state is `WORKSPACE_UNKNOWN` ("not attached; run `tug attach add`"). A
-  different path is `ROOT_MISMATCH`.
-- `register:true` is CLI-only. It runs under `.registry.lock`, applies the same root guard as
-  scratch (never `/`, a system directory or home; canonical absolute; not created), and checks
-  every `state.json`, `scratch.json` and `attached.json` for overlap. The root must already exist
-  as a real directory; a missing root is `ROOT_MISMATCH {reason:"missing",reaccept:false}` and is
-  never created. An absent marker is written. The same root identity is idempotent; `Renumbered`
-  rewrites `dev`. An `Unverifiable` or `Replaced` identity returns `ROOT_MISMATCH {reaccept:true,
-  consentDigest}`; re-accepting with the same `acceptDigest` rewrites the identity. An id already
-  used by managed or scratch state is `WORKSPACE_ROOT_CONFLICT {kind}`.
-- Every attached `transfer.get`, `transfer.put` and `exec.start` opens the root and checks the
-  descriptor identity. A root mount swapped mid-operation is `ROOT_MISMATCH`. This descriptor
-  walk is attached-specific: managed and scratch roots keep their existing `safe_join` /
-  `safe_directory` walk in 0.18.0.
+Workspace ids contain no `@`; an attachment and a root name are separated at the single `@` in
+`<workspaceId>@<name>`. Root names use `^[a-z0-9][a-z0-9._-]*$` and cannot contain `@`.
+
+- `register:false` is the model-reachable open path. The primary `attached.json` must exist and
+  name `root`; every registered secondary root must still parse. `roots` is the configured
+  name→absolute-path set. When present it must equal the registered set exactly; a missing,
+  extra or different entry is `ROOT_MISMATCH {reason:"roots",registered,requested}`. There is no
+  merge. The primary root and every secondary root that an operation touches are opened with
+  `Root::open_checked` against their own identity.
+- `register:true` without `rootName` is CLI-only primary registration. It runs under
+  `.registry.lock`, applies the root guard as scratch (never `/`, a system directory or home;
+  canonical absolute; not created), and checks every `state.json`, `scratch.json` and
+  `attached.json` for overlap. The root must already exist as a real directory; a missing root is
+  `ROOT_MISMATCH {reason:"missing",reaccept:false}` and is never created. An absent marker is
+  written. The same identity is idempotent; `Renumbered` rewrites `dev`. An `Unverifiable` or
+  `Replaced` identity returns `ROOT_MISMATCH {reaccept:true,consentDigest}`; the same digest
+  re-accepts and rewrites the identity. An id already used by managed, scratch or attached state is
+  `WORKSPACE_ROOT_CONFLICT {kind}`.
+- `register:true` with `rootName` is the human `tug attach add-root`/`accept-root` path. It first
+  opens the primary root and requires `Same`/`Renumbered`; it then reserves and registers only that
+  secondary entry. The attachment's `attach.lock` is taken exclusively non-blocking, so a live
+  exec or transfer is `WORKSPACE_BUSY`. The same path/identity rules apply per root, with the
+  consent digest computed over the secondary state path, root path and identities. A path or
+  identity mismatch on one root is `ROOT_MISMATCH` for that root; the primary root is untouched.
+- `workspace.remove {workspaceId, rootName?, dryRun?, expectUnknown?}`: with `rootName` it removes
+  only that secondary state directory after taking the attachment's `attach.lock` exclusively.
+  Without it, it removes every secondary state directory first, then the attachment state. Neither
+  form touches a root path.
+- Every attached `transfer.get`, `transfer.put`, `exec.start` opens the target root and checks its
+  descriptor identity. The optional `root` parameter names a secondary root; absent means the
+  primary. The shared `attach.lock` on the attachment state is held for every exec/transfer on
+  every root; `write.lock` is per attachment. A secondary `ROOT_MISMATCH` never blocks an
+  operation on the primary.
 - `workspace.open` with an attached id is `WORKSPACE_ATTACHED`; so are `workspace.lease`,
   `replica.*`, `store.*`, `sync.*` and `artifact.open`. `workspace.list` entries gain
-  `kind:"managed"|"scratch"|"attached"`. `workspace.status` reports `state:"ATTACHED"` and the
-  identity comparison. `workspace.remove` takes `attach.lock` exclusively and non-blocking
-  (`WORKSPACE_BUSY` while an exec or transfer holds it shared), stages only the state directory
-  and never touches the root. The scratch TTL sweep skips any directory containing
-  `attached.json`.
+  `kind:"managed"|"scratch"|"attached"|"attached-root"`; a secondary row carries
+  `parentWorkspaceId` and `rootName`. `workspace.status` reports `state:"ATTACHED"` and the primary
+  identity; a non-empty roots array reports each secondary root's `rootName`, `root`,
+  `rootIdentity` and identity label. `workspace.remove` takes `attach.lock` exclusively and
+  non-blocking (`WORKSPACE_BUSY` while an exec or transfer holds it shared). The scratch TTL sweep
+  skips any directory containing `attached.json`.
 - `register:false` and `register:true` replay `pending/` only while they can take `attach.lock`
-  exclusively; a live exec or transfer holds it shared and the replay is skipped. Journal names
-  include the session owner, so two connections on one workspace never overwrite each other.
-  A temp file is checked first by name and recorded inode/dev and unlinked when it matches; a
-  missing temp or a completed rename then drops the entry. Pending entries contain
-  `{parent,name,temp,ino,dev}`; `parent`/`name` name the target.
+  exclusively; a live exec or transfer holds it shared and the replay is skipped. A pending entry
+  carries the secondary root name (absent for primary). Journal names include the session owner, so
+  two connections on one workspace never overwrite each other.
+
+Path resolution and permission keys:
+
+- Every root is walked with `openat(..., O_NOFOLLOW)` per component. A symlink that stays inside
+  the current root reports `PATH_UNSAFE {reason:"symlink", target, resolved}` as before. A symlink
+  that leaves the current root is accepted only when its absolute target lands in another
+  **registered root of the same attachment**; roots are compared by their resolved spelling, so
+  an alias such as macOS `/var` versus `/private/var` does not change the result. The report adds
+  `resolvedRoot:<name>` and `resolved` relative to that root. A chain may cross several registered roots. A hop to an unregistered
+  path, a dangling link or a loop has no `resolved`. `resolvedRoot` is absent when the final root
+  is the primary root or the same secondary root; absence always means the primary root, so a
+  primary-only `PATH_UNSAFE` payload is byte-identical to 0.19.
+- The controller follows `resolved` exactly once. A cross-root resolution asks the permission
+  question again for the secondary key before the retry; a second `PATH_UNSAFE` goes to the model.
+  The retry addresses the root explicitly with `root:<name>` and runs with `O_NOFOLLOW` there.
+- Permission keys: primary `tug:<alias>/<attachment>/<rel>`; secondary
+  `tug:<alias>/<attachment>@<root>/<rel>`. `rel` is root-relative, `/`-separated, without `.` or
+  `..`, byte-exact and not Unicode-normalized; the root itself is `.`. `alias` matches
+  `[A-Za-z0-9._-]+`; `attachment` and `root` match `^[a-z0-9][a-z0-9._-]*$`. No escaping is needed
+  because `/` and `@` are forbidden in names. Existing primary approvals stay byte-identical.
+- Native `read`, `write`, `edit`, `glob`, `grep` route paths under a secondary root to that root;
+  `shell` routes `workdir` the same way while the command string stays opaque. Every result names
+  the host and the root. `cwd` remains in the primary root.
 
 ### 6.2 Generation
 
@@ -311,20 +396,21 @@ journal and exclusive claim:
   files only; excluded canonical paths are not copied.
 
 `replica.claim {workspaceId, operationId, owner?, prefer?, desiredManifestDigest?, maxReplicas?,
-idleMs?, verify?, createDerived?, matcherDigest, excludes}` → `{claimId, replicaId, root,
+idleMs?, verify?, createDerived?, matcherDigest, excludes, only?}` → `{claimId, replicaId, root,
 generation, manifestDigest, created, verified, matcherDigest}`. `createDerived` defaults to `true`.
 
-Protocol 1.3 has one claim contract. `matcherDigest` and the raw `excludes` behind it are required;
-the agent compiles them, refuses a different digest as `POLICY_MISMATCH`, and stores the policy with
-the claim. The stored policy is what an `exec.start` sweep uses, because a digest alone cannot
-reconstruct the excluded subtrees. `sync.begin` must repeat the same `matcherDigest` and excludes
-and refuses `preserve` or `deleteManaged` (`INVALID_REQUEST`). There is no `contract` parameter and
-no `callback`/fallback claim. The removed fields `leaseId`, `preserve`, `deleteManaged`,
-`policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST` on `replica.claim`,
-`sync.begin`, `exec.start` and `sync.previewBegin`; only `sync.recover`/`sync.abort` still accept
-`leaseId` as the recovery-lock handle. The typed `policy` object has exactly one key, `excludes`;
-any other key, including an unknown name, is `INVALID_REQUEST` on those four methods, never
-silently ignored.
+Protocol 1.4 has one claim contract. `matcherDigest` and the raw `excludes` and optional `only`
+behind it are required; missing `only` means the empty include set. The agent compiles them,
+refuses a different digest as `POLICY_MISMATCH`, and stores the policy with the claim. The stored
+policy is what an `exec.start` sweep uses, because a digest alone cannot reconstruct the excluded
+subtrees or the include prefixes. `sync.begin` must repeat the same `matcherDigest`, excludes and
+`only`, and refuses `preserve` or `deleteManaged` (`INVALID_REQUEST`). There is no `contract`
+parameter and no `callback`/fallback claim. The removed fields `leaseId`, `preserve`,
+`deleteManaged`, `policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST` on
+`replica.claim`, `sync.begin`, `exec.start` and `sync.previewBegin`; only
+`sync.recover`/`sync.abort` still accept `leaseId` as the recovery-lock handle. The typed `policy`
+object has exactly two keys, `excludes` and optional `only`; any other key, including an unknown
+name, is `INVALID_REQUEST` on those four methods, never silently ignored.
 
 Every claim classifies and sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only
 while no invariant has yet been established under that claim. Once a commit, no-op or exec-start
@@ -519,7 +605,7 @@ replicaId:0, generation, expiresAt}`. It is the admin/recovery lock used by `syn
 - `recovery` must be `true` and `txnId` must name the journal; otherwise `INVALID_REQUEST`.
 - It claims replica 0 on `lease.lock` only as the admin/recovery lock, returns `WORKSPACE_BUSY`
   while another process holds it, and is refused with `INVALID_REQUEST` when there is no journal.
-- `workspace.release` releases it. A 1.3 controller never uses it for a sync: `sync.begin` and
+- `workspace.release` releases it. A 1.4 controller never uses it for a sync: `sync.begin` and
   `exec.start` require a `replica.claim` claim id and refuse `leaseId`.
 
 ### 6.4 Workspace administration
@@ -688,16 +774,20 @@ desired-only and there is no exact disk entry, the scan emits an `overwrite` wit
 so an adopted replica needs a grant; a foreign `foo` with the source adding `Foo` on a folding
 filesystem is that overwrite, never a silent alias.
 
-Policy per transaction (protocol 1.3, excludes only):
+Policy per transaction (protocol 1.4):
 
 ```json
-{"excludes":["target/","node_modules/"]}
+{"excludes":["target/","node_modules/"],"only":["/src","/docs"]}
 ```
 
 - `excludes` are applied to the incoming manifest before planning, `needed`, changes, residual
   repair and publication. An excluded desired entry is never written; a local file at that path is
   left untouched and is never repaired or captured at a point of use. The sweep never enters an
   excluded directory.
+- `only` is the include set, classified by the same managed predicate as §7.3.1. A path outside
+  every prefix is treated exactly like an excluded path: it is never written, deleted, repaired,
+  entered or captured, and it is not reported as foreign. An empty or missing `only` serializes
+  away and leaves the pre-1.4 policy bytes unchanged.
 - `preserve` and `deleteManaged` were removed with the clean break. A request that carries them, or
   the removed `leaseId`/`contract` on a method that used to take it, is `INVALID_REQUEST`; a
   pre-0.13 state file that still contains them is ignored when it loads.
@@ -710,7 +800,7 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
 ```json
 {"origin":"created|adopted",
  "ownership":{"matcherDigest":"sha256:…","foreignDigest":"sha256:…","grantedAt":1764000000000},
- "policy":{"excludes":["target/"],"matcherDigest":"sha256:…"},
+ "policy":{"excludes":["target/"],"only":["/src","/docs"],"matcherDigest":"sha256:…"},
  "rootIdentity":{"dev":2049,"ino":123456,"birthNs":1764000000000000000}}
 ```
 
@@ -720,8 +810,9 @@ Each replica's `state.json` carries additive fields, all defaulted for a legacy 
 - `ownership` is a durable consent, valid only while its `matcherDigest` matches the current
   compiled matcher and `rootIdentity` compares `Same` or `Renumbered`. It is written in the same
   `state.json` write as the generation. Missing or stale state is `null`.
-- `policy` is the excludes policy that produced the current manifest; it detects an exclusion that
-  was removed and now exposes an existing path to an overwrite.
+- `policy` is the excludes/include policy that produced the current manifest; it detects an
+  exclusion or include prefix that was removed and now exposes an existing path to an overwrite.
+  An empty `only` is omitted from the file, so a pre-1.4 policy state stays byte-identical.
 - State compatibility is data-only: a state file without `origin`, `ownership`, `policy` or
   `rootIdentity` loads as `adopted` with no grant and no policy. The next commit records the root
   identity. No journal migration is performed.
@@ -817,16 +908,33 @@ that should stay. An exact filesystem applies no fold.
 
 #### 7.3.1 Compiled matcher
 
-The agent is the single compiler of exclude patterns. A controller that advertises
-`workspace.policy@1` MUST compile through `policy.compile`, evaluate the returned AST, and send the
-digest with every transaction. The controller's portable evaluator is a direct port of
-`matches_with_ancestors`/`match_segments`/`glob_match`; it never parses patterns and never uses a
-regular expression.
+The agent is the single compiler of exclude patterns and include prefixes. A controller that
+advertises `workspace.policy@2` MUST compile through `policy.compile`, evaluate the returned AST,
+and send the digest with every transaction. The controller's portable evaluator is a direct port of
+`is_managed`/`matches_with_ancestors`/`match_segments`/`glob_match`; it never parses patterns and
+never uses a regular expression. Its scanner predicate is `matches = !is_managed`: a path outside
+the managed set is not entered, not added to the manifest and not deleted.
 
-`policy.compile {excludes: string[]}` → `{ast, matcherDigest}`. It is agent-level: it needs no
-workspace and no handshake beyond the session.
+`policy.compile {excludes: string[], only?: string[]}` → `{ast, matcherDigest}`. `only` is omitted
+or empty for an unrestricted tree. It is agent-level: it needs no workspace and no handshake beyond
+the session.
 
-The AST is a versioned envelope. `MATCHER_VERSION` is 1.
+**Managed classification.** A path is managed when no exclude matches and, with a non-empty
+`only`, the path is one of the prefixes, a descendant of one, or an ancestor of one. The root is
+the ancestor of every prefix, so it is managed. The exclude matcher always wins: a path inside an
+include prefix that also matches an exclude is not managed. An exclude and an include therefore
+need no precedence rule beyond "exclude wins", and a path outside every prefix behaves exactly
+like an excluded path: it is never written, deleted, repaired or entered.
+
+**Include prefix syntax.** Each entry is a byte-exact UTF-8 path prefix that starts with `/`. A
+trailing `/` is stripped. The prefix is literal: `*`, `?`, `[`, `]` and `\` are refused, and so are
+NUL, an empty segment (`//`), `.`, `..`, and `/` alone (the whole tree is expressed by an empty
+`only`, not by `/`). Duplicates are removed and entries are sorted by UTF-8 byte order before the
+AST and digest are formed. At most 4096 prefixes are accepted; each is limited to 64 segments and
+4096 UTF-8 bytes, matching the pattern bounds.
+
+The AST is a versioned envelope. `MATCHER_VERSION` is 1. An empty `only` emits v1 exactly as 0.19
+did; a non-empty `only` emits v2 and appends the field after `patterns`:
 
 ```json
 {"version":1,
@@ -835,35 +943,51 @@ The AST is a versioned envelope. `MATCHER_VERSION` is 1.
     "segments":[{"kind":"glob","glob":"build"},{"kind":"any-depth"}]}]}
 ```
 
+```json
+{"version":2,
+ "patterns":[
+   {"anchored":false,"dirOnly":false,"hasSlash":true,
+    "segments":[{"kind":"glob","glob":"build"},{"kind":"any-depth"}]}],
+ "only":["/docs/public","/services/api"]}
+```
+
+Both parsers accept `{1,2}`. A v1 envelope that carries `only` at all is invalid, and a v2 envelope
+without a non-empty `only` is invalid. An empty `only` MUST stay v1 byte-for-byte, including its
+canonical JSON, digest, journal policy and state policy; this is what keeps an excludes-only
+workspace unchanged.
+
 `matcherDigest` is `sha256:` followed by SHA-256 over the canonical JSON of that envelope, encoded
-by Serde with fields in declaration order: `version`, `patterns`; then `anchored`, `dirOnly`,
-`hasSlash`, `segments`; a segment is `{"kind":"any-depth"}` or
+by Serde with fields in declaration order: `version`, `patterns`, and (v2 only) `only`; then
+`anchored`, `dirOnly`, `hasSlash`, `segments`; a segment is `{"kind":"any-depth"}` or
 `{"kind":"glob","glob":"…"}`. Key order on the JSON-RPC wire is not semantic; only the declared
 order is hashed. The order and the segment form are part of version 1: changing either starts a new
-matcher version.
+matcher version. The digest covers both excludes and `only`, so any policy change retires a grant
+and breaks a plan approval.
 
 Bounds, enforced with `INVALID_REQUEST`: at most 4096 patterns, 64 segments per pattern, and 4096
 UTF-8 bytes per pattern. An empty pattern, a NUL, or a `..` segment is invalid.
 
-`policy.classify {excludes, matcherDigest, entries:[{path,isDir}]}` → `{excluded: boolean[]}`. The
-agent recompiles `excludes`, compares `matcherDigest`, and classifies each path with the same
-evaluator. It is the differential oracle for tests and `doctor`. A valid but different digest is
-`POLICY_MISMATCH`; at most 10 000 entries and 4096 UTF-8 bytes per path, otherwise
-`INVALID_REQUEST`. An empty path classifies as not excluded.
+`policy.classify {excludes, only?, matcherDigest, entries:[{path,isDir}]}` → `{excluded:
+boolean[]}`. The agent recompiles `excludes` and `only`, compares `matcherDigest`, and classifies
+each path with the same managed predicate. It is the differential oracle for tests and `doctor`. A
+valid but different digest is `POLICY_MISMATCH`; at most 10 000 entries and 4096 UTF-8 bytes per
+path, otherwise `INVALID_REQUEST`. An empty path classifies as not excluded.
 
 A transaction whose `sync.begin`/`sync.previewBegin` carries `matcherDigest` has committed to that
-AST. The agent recompiles the raw `policy.excludes` before creating a journal and refuses a
-different digest as `POLICY_MISMATCH`. Entries streamed through `sync.entries` (or
-`sync.previewEntries`) and store-seeded `known` entries are held to the same matcher: an excluded
-entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side matcher path.
+AST. The agent recompiles the raw `policy.excludes` and `policy.only` before creating a journal and
+refuses a different digest as `POLICY_MISMATCH`. Entries streamed through `sync.entries` (or
+`sync.previewEntries`) and store-seeded `known` entries are held to the same managed predicate: an
+entry outside it is `INVALID_REQUEST`, never a silent filter. There is no controller-side matcher
+path.
 
 ### 7.4 Transaction
 
 1. `sync.begin {workspaceId?, claimId, baseGeneration, policy, matcherDigest,
    desiredManifestDigest?, baseManifestDigest?, verifyOnly?}` → `{txnId, mode}`. `claimId` is
    required and `leaseId` is `INVALID_REQUEST`; a recovery lock cannot begin a transaction. The
-   agent recompiles `policy.excludes`, requires `matcherDigest` to equal both the compiled digest
-   and the claim's matcher, and refuses a mismatch as `POLICY_MISMATCH` before writing a journal.
+   agent recompiles `policy.excludes` and `policy.only`, requires `matcherDigest` to equal both the
+   compiled digest and the claim's matcher, and refuses a mismatch as `POLICY_MISMATCH` before
+   writing a journal.
    `baseGeneration` must equal the replica's current generation, else `GENERATION_MISMATCH`. The
    journal records schema 3, the root identity, the owning claim and replica, the matcher and the policy; every
    transaction operation refuses another claim. `workspaceId` may be omitted when `claimId`
@@ -872,11 +996,12 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    Modes:
    - `noop`: the desired digest equals the replica manifest, the policy digest equals the last
      applied policy, every referenced store blob exists, the current manifest contains no entry
-     excluded by this policy, the ownership set is empty, and verification is clean. A missing
-     store blob or an excluded entry skips this shortcut so the transaction can upload/repair the
-     store or filter the managed set. The policy digest hashes the compiled excludes matcher
-     identity, never the raw pattern strings. No journal and no transaction are created; `txnId`
-     is absent. The result carries `generation` and `manifestDigest`.
+     outside this policy's managed set, the ownership set is empty, and verification is clean. A
+     missing store blob or an unmanaged entry skips this shortcut so the transaction can
+     upload/repair the store or filter the managed set. The policy digest hashes the compiled
+     matcher identity, which covers excludes and `only`, never the raw pattern or prefix strings.
+     No journal and no transaction are created; `txnId` is absent. The result carries `generation`
+     and `manifestDigest`.
    - `verifyOnly:true` is for a no-source materialization caller. When the desired digest equals
      the replica manifest and the manifest is clean under the policy, it may take `noop` even if
      the store is incomplete: the tree already is the desired content. A legacy state without a
@@ -891,7 +1016,7 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    - `entries`: the agent does not have the desired manifest; the controller streams entries as
      below.
 
-   There is no old-controller shape in protocol 1.3: a missing `claimId` or `matcherDigest` is
+   There is no old-controller shape in protocol 1.4: a missing `claimId` or `matcherDigest` is
    `INVALID_REQUEST`.
 2. `sync.entries {txnId, entries, more, claimId?}` — zero or more pages of at most 5000 entries.
    `claimId` is checked when present; `leaseId` is `INVALID_REQUEST`. Streamed and store-seeded
@@ -927,8 +1052,10 @@ entry is `INVALID_REQUEST`, never a silent filter. There is no controller-side m
    `topPrefixes` has at most 10 entries grouped by the first path segment (a top-level file is its
    own prefix) over the desired manifest, sorted by `bytes` descending then `prefix` byte order;
    the set is fixed and has no parameters. `exposed` counts desired entries whose path the
-   committed `state.policy.excludes` excluded and the transaction policy does not, evaluated with
-   the same compiled matcher; disk presence is irrelevant. It is `null` when the replica has no
+   committed `state.policy` did not manage and the transaction policy does, evaluated with the same
+   compiled predicate; disk presence is irrelevant. Narrowing `only` therefore drops paths from the
+   manifest without exposing them; widening it exposes the existing disk paths and routes them
+   through the same ownership grant as a lifted exclusion. It is `null` when the replica has no
    committed policy. The exposed list itself is kept out of the journal and paged through
    `kind:"exposed"` as `{path,type}` sorted by path bytes; `sync.previewPage` keeps its
    `{items,total,offset}` shape. `metrics` and the exposed list are not in `planDigest`, the plan
@@ -975,7 +1102,8 @@ running job; transactions on other replicas proceed in parallel.
 
 `sync.previewBegin {workspaceId, root, replicaId?, policy, matcherDigest?, adopt?}` →
 `{txnId, generation, state, root, manifestDigest, replicaId}` loads the selected replica's current
-manifest without opening or creating it. `replicaId` defaults to 0. `adopt:true` scans an unmanaged
+manifest without opening or creating it. `policy` is `{excludes, only?}` and is classified with the
+same managed predicate as a transaction. `replicaId` defaults to 0. `adopt:true` scans an unmanaged
 root read-only and returns its full M0 manifest with `state:"UNMANAGED"`, so the plan shows
 M0 minus M_new; the apply still requires `adopt=true` and a plan token for an unmanaged root stays
 refused. `sync.previewEntries`, `sync.previewPlan` and `sync.previewPage` all compute against that
@@ -983,7 +1111,11 @@ replica. `sync.previewPlan` returns the same `foreign`, `ownershipRequired`, `fo
 `metrics` fields, and `sync.previewPage` pages `kind:"foreign"` and `kind:"exposed"`. A preview that
 carries the compiled
 matcher digest reports the ownership set and checks name pairs; a preview without one keeps the
-additive fields empty. `sync.previewEnd` discards the preview. No journal, blob, root, state
+additive fields empty. A plan token binds the approved desired state: it is `tug-plan-v3:` followed
+by SHA-256 over canonical JSON `{workspaceId, hostIdentity, root, excludes: sorted-unique, only:
+sorted-unique, matcherDigest, foreignDigest, desiredManifestDigest}`. A token with any other version
+prefix, including `tug-plan-v2:`, is `PLAN_STALE`; tokens are not persisted across connections.
+`sync.previewEnd` discards the preview. No journal, blob, root, state
 directory or generation is written, and the name probe never writes in a preview: it uses a cached
 result when this process has one, otherwise it treats names as exact. A preview collision is
 therefore a hint; the probe under the claim is authoritative and refuses before `applying`.
@@ -1242,8 +1374,11 @@ pay twice.
 ## 8. Execution
 
 `exec.start {workspaceId, claimId, expectedManifestDigest?, expectedGeneration?, argv,
-cwd?, env?, timeoutMs?}` → `{jobId, state, stdoutStream, stderrStream, replicaId,
-repaired, sweepSkipped?}`.
+cwd?, root?, env?, timeoutMs?}` → `{jobId, state, stdoutStream, stderrStream, replicaId,
+repaired, sweepSkipped?}`. On an attached workspace `root` names a registered secondary root;
+the command starts with that root as its base and `cwd` is relative to the selected root. Without
+`root`, the cwd stays in the primary root; a native `shell` only moves it when `workdir` routes to
+a secondary root. The result adds `rootName` for a secondary root.
 
 - `repaired` is the number of distinct drifted managed paths restored by the verify/establish pass
   at this start; each path is counted once even when the engine transitioned it and the drift pass
@@ -1260,9 +1395,9 @@ repaired, sweepSkipped?}`.
   `expectedManifestDigest` when given (`MANIFEST_MISMATCH`), a generation matching
   `expectedGeneration` when given (`GENERATION_MISMATCH`), and a clean drift verification (unless a
   sync committed under that claim already). A missing claim on a managed workspace is refused.
-- `leaseId` is `INVALID_REQUEST`: a recovery lock cannot start a job. An exec under a claim applies
-  the claim's excludes to the committed manifest before verify/repair and capture, so an excluded
-  host edit is never repaired. Every start checks the replica root identity, including under a
+- `leaseId` is `INVALID_REQUEST`: a recovery lock cannot start a job. An exec under a claim
+  applies the claim's policy (`excludes` and `only`) to the committed manifest before verify/repair
+  and capture, so an excluded or non-included host edit is never repaired. Every start checks the replica root identity, including under a
   claim whose sync already established the invariant; a replaced root, a missing root and a file
   at the root path are `ROOT_MISMATCH` and leave the path untouched. A `verify:true` claim checks
   the same identity before repairing and reports `ROOT_MISMATCH`, never `INTERNAL`.
@@ -1292,7 +1427,7 @@ repaired, sweepSkipped?}`.
   `stream.credit {streamId, bytes}` increases the allowance. The agent sends data only within the
   allowance, buffering up to `maxSpoolBytes` (default 8 MiB per stream) on disk. When the spool is
   full and no credit arrives, the job **blocks** until the reader grants credit; there is no
-  truncation mode in protocol 1.3.
+  truncation mode in protocol 1.4.
 - End of stream is a CONTROL `stream.end {streamId, seq, bytes}` followed by DATA with the final
   sequence number.
 - `exec.status {jobId}` → `{state, exitCode?, signal?, startedAt, endedAt?, unknown?:true}`.
@@ -1314,7 +1449,7 @@ repaired, sweepSkipped?}`.
 Paths obey §7.5. A symlink is rejected unless `follow:true`, which the agent refuses for links
 outside the workspace. The controller verifies the digest itself.
 
-`transfer.put {workspaceId, path, size, digest, overwrite, expectedDigest?, mode?, createParents?}`
+`transfer.put {workspaceId, path, root?, size, digest, overwrite, expectedDigest?, mode?, createParents?}`
 → `{streamId}`; DATA frames; `stream.end` verifies size and digest, fsyncs the temporary file and
 publishes it atomically. On an attached workspace `replicaId` is `INVALID_REQUEST` for
 `transfer.get`; `transfer.put` adds `expectedDigest`, `mode` (octal string ≤ 0777) and
@@ -1324,10 +1459,12 @@ after the root path, target tuple and digest still match, and the prepared paren
 same dev/ino as the parent held at upload start. Metadata is preserved or refused:
 hardlink, foreign owner, special mode and non-preservable xattrs are `UNSUPPORTED_METADATA`.
 The result adds `mode` and `previousDigest` where applicable; `transfer.get` adds `mode` and
-`mtimeMs`. A no-clobber publish retries a failed temp unlink; if it still fails, the write is
+`mtimeMs`. On an attached workspace `root` names a registered secondary root and the result carries
+`rootName`; absent means the primary root. A `PATH_UNSAFE` with `resolvedRoot` is followed exactly
+once by the controller with the secondary permission key. A no-clobber publish retries a failed temp unlink; if it still fails, the write is
 still reported as published and the journal is kept so a later replay removes the temp.
 `overwrite:false` uses an atomic no-clobber link and returns `DEST_EXISTS` if the target appeared.
-`transfer.get {workspaceId, path, replicaId?}` hashes and streams one regular file; symlinks and
+`transfer.get {workspaceId, path, root?, replicaId?}` hashes and streams one regular file; symlinks and
 special files are refused. An unknown `replicaId` is `REPLICA_UNKNOWN`. All three methods require a
 live registration for the id whose recorded root matches the cached workspace root, checked before
 any path, lock or `.tug-upload-*` temporary is touched: a removed entry or a registration naming
@@ -1399,6 +1536,7 @@ without folding. All of these are non-retryable.
 | matcher patterns | 4096 | `INVALID_REQUEST` from `policy.compile` |
 | matcher segments/pattern | 64 | `INVALID_REQUEST` from `policy.compile` |
 | matcher pattern bytes | 4096 | `INVALID_REQUEST` from `policy.compile` |
+| include prefixes | 4096 entries; 64 segments and 4096 bytes each | `INVALID_REQUEST` from `policy.compile` |
 | classify entries | 10 000 | `INVALID_REQUEST` |
 | classify path bytes | 4096 | `INVALID_REQUEST` |
 | streams per session | 32 | reject |
@@ -1418,9 +1556,9 @@ Conformance is executable. The agent suite and the controller suite are run agai
 together they cover framing, handshake, workspaces, claims and the replica pool, store publish/GC,
 sync modes, recovery/liveness, ownership classification and grants, the filesystem probe, the sweep
 and type transitions, execution and artifacts against the real agent (see
-`docs/test-coverage.md`). Compatibility is the opposite gate: a 0.12 agent MUST be refused with
-`UNSUPPORTED_PROTOCOL` after one connection, and a 0.12 journal MUST be refused with
-`STATE_TOO_OLD` without being touched.
+`docs/test-coverage.md`). Compatibility is the opposite gate: a 0.12 or 0.19 agent MUST be refused
+with `UNSUPPORTED_PROTOCOL` after one connection, a 1.4 agent MUST refuse a 0.19 controller the same
+way, and a 0.12 journal MUST be refused with `STATE_TOO_OLD` without being touched.
 
 `protocol/fixtures/handshake.json` is a readable example of the frame sequence; it is not yet
 consumed by a data-driven runner. A language-agnostic fixture runner is future work, not a claim.

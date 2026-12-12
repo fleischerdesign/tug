@@ -621,12 +621,12 @@ describe('iroh endpoint-bound permission descriptors', () => {
       const transport = `"transport":{"kind":"iroh","nodeId":"${NODE}"}`;
 
       const sync = await capture('tug_sync', { host: 'peer', mode: 'apply' }, 'tug.sync');
-      const syncGolden = `{"workspaceId":"iroh-golden","host":"peer",${transport},"root":"${ROOT}","mode":"apply","excludes":[],"planToken":null,"grantOwnership":false}`;
+      const syncGolden = `{"workspaceId":"iroh-golden","host":"peer",${transport},"root":"${ROOT}","mode":"apply","excludes":[],"only":[],"planToken":null,"grantOwnership":false}`;
       assert.equal(sync.resources[0], syncGolden);
       assert.deepEqual(sync.save, [syncGolden]);
 
       const run = await capture('tug_run', { host: 'peer', argv: ['true'] }, 'tug.run');
-      const runGolden = `{"workspace":"iroh-golden","host":"peer","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"iroh-golden",${transport},"root":"${ROOT}","target":"workspace","sync":"auto","excludes":[]}`;
+      const runGolden = `{"workspace":"iroh-golden","host":"peer","cwd":".","envKeys":[],"envDigest":"${ENV_DIGEST}","argv":["true"],"workspaceId":"iroh-golden",${transport},"root":"${ROOT}","target":"workspace","sync":"auto","excludes":[],"only":[]}`;
       assert.equal(run.resources[0], runGolden);
       assert.deepEqual(run.save, [runGolden]);
 
@@ -863,7 +863,7 @@ describe('iroh end-to-end through the stub helper', { skip: !AGENT_READY && `age
   });
 });
 
-describe('supervisor protocol 4 and protocol-3 handover', () => {
+describe('supervisor protocol 5 and protocol-4 handover', () => {
   function harness(store, directory = '/tmp/project') {
     const notifications = [];
     const ctx = {
@@ -919,8 +919,8 @@ describe('supervisor protocol 4 and protocol-3 handover', () => {
     });
   }
 
-  test('only protocol 4 is admitted for new work; protocol 3 stays visible', () => {
-    for (const protocol of [3]) {
+  test('only protocol 5 is admitted for new work; protocol 4 stays visible', () => {
+    for (const protocol of [4]) {
       const live = {
         protocol,
         version: 'old',
@@ -958,10 +958,10 @@ describe('supervisor protocol 4 and protocol-3 handover', () => {
     assert.equal(supervisorHealthy(current), true);
   });
 
-  test('a live protocol-3 supervisor takes no v4 iroh work: drain, in-process, no request file', async () => {
+  test('a live protocol-4 supervisor takes no v5 iroh work: drain, in-process, no request file', async () => {
     const store = new JobStore(temp('tug-iroh-handover-'));
     store.ensure();
-    discovery(store, { protocol: 3, instance: 'v2' });
+    discovery(store, { protocol: 4, instance: 'v2' });
     const { ctx } = harness(store);
     const supervised = new SupervisedJobRegistry(ctx, { store, pollMs: 20, startupWaitMs: 0 });
     const marker = path.join(temp('tug-iroh-handover-marker-'), 'ssh-marker');
@@ -1000,10 +1000,10 @@ describe('supervisor protocol 4 and protocol-3 handover', () => {
     }
   });
 
-  test('a protocol-3 SSH job is not grace-interrupted during the v4 handover', async () => {
+  test('a protocol-4 SSH job is not grace-interrupted during the v5 handover', async () => {
     const store = new JobStore(temp('tug-iroh-v2-job-'));
     store.ensure();
-    discovery(store, { protocol: 3, instance: 'v2' });
+    discovery(store, { protocol: 4, instance: 'v2' });
     const jobId = 'job-eeeeeeeeeeeeeeeeeeeeeeee';
     store.writeJob(record({ jobId, state: 'running', supervisor: { pid: process.pid, instance: 'v2', startedAt: 1, version: '0.18.3' } }));
     const { ctx, notifications } = harness(store, '/tmp/iroh');
@@ -1016,11 +1016,11 @@ describe('supervisor protocol 4 and protocol-3 handover', () => {
     registry.cleanup();
   });
 
-  test('a live protocol-3 lock without discovery prevents a second supervisor', () => {
+  test('a live protocol-4 lock without discovery prevents a second supervisor', () => {
     const store = new JobStore(temp('tug-iroh-v2-lock-'));
     store.ensure();
     const v2Lock = {
-      protocol: 3,
+      protocol: 4,
       version: '0.18.3',
       instance: 'v2-lock',
       pid: process.pid,
@@ -1038,10 +1038,10 @@ describe('supervisor protocol 4 and protocol-3 handover', () => {
       startedAt: 2,
       bootTime: currentBootTime(),
     }, Date.now()), false);
-    assert.equal(store.readLock().protocol, 3);
+    assert.equal(store.readLock().protocol, 4);
   });
 
-  test('a stale protocol-4 lock is invisible to 0.14 and cleared by the current build', () => {
+  test('a stale protocol-5 lock is invisible to 0.14 and cleared by the current build', () => {
     const store = new JobStore(temp('tug-iroh-rollback-'));
     store.ensure();
     const stale = {
@@ -1053,7 +1053,7 @@ describe('supervisor protocol 4 and protocol-3 handover', () => {
       bootTime: currentBootTime(),
     };
     assert.equal(store.createLock(stale), true);
-    // The current build reads the lock (known set {3,4}) and sees that it is dead.
+    // The current build reads the lock (known set {4,5}) and sees that it is dead.
     assert.deepEqual(store.readLock(), stale);
     assert.equal(oldIsSupervisorLock(stale), false);
     assert.equal(lockActive(stale), false);

@@ -1,6 +1,6 @@
 //! Workspace registry, state files and the node-owned lease.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::fsat::canonicalize_lenient;
 use crate::model::{Entry, Manifest};
 
 pub const STATE_DIR_MODE: u32 = 0o700;
@@ -94,6 +95,9 @@ pub struct OwnershipGrant {
 #[serde(rename_all = "camelCase")]
 pub struct AppliedPolicy {
     pub excludes: Vec<String>,
+    /// The include prefixes that produced the current manifest. Empty means no restriction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
     pub matcher_digest: String,
 }
 
@@ -224,6 +228,14 @@ pub fn is_attached(state: &Path) -> bool {
 }
 
 pub fn read_attached(state: &Path) -> Result<Option<AttachedState>, String> {
+    read_attached_kind(state, "attached")
+}
+
+pub fn read_attached_root(state: &Path) -> Result<Option<AttachedState>, String> {
+    read_attached_kind(state, "attached-root")
+}
+
+fn read_attached_kind(state: &Path, kind: &str) -> Result<Option<AttachedState>, String> {
     let file = attached_file(state);
     let text = match fs::read_to_string(&file) {
         Ok(text) => text,
@@ -232,10 +244,187 @@ pub fn read_attached(state: &Path) -> Result<Option<AttachedState>, String> {
     };
     let value: AttachedState = serde_json::from_str(&text)
         .map_err(|error| format!("STORE_CORRUPT attached state is corrupt: {error}"))?;
-    if value.kind != "attached" {
-        return Err("STORE_CORRUPT attached.json has an unknown kind".into());
+    if value.kind != kind {
+        return Err(format!(
+            "STORE_CORRUPT {} has an unknown kind",
+            file.display()
+        ));
     }
     Ok(Some(value))
+}
+
+/// Parse either an attachment marker or a secondary-root marker. The registry overlap scan uses
+/// this; an unknown kind is corrupt, not skipped.
+pub fn read_attached_any(state: &Path) -> Result<Option<AttachedState>, String> {
+    let file = attached_file(state);
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(io_message(error)),
+    };
+    let value: AttachedState = serde_json::from_str(&text)
+        .map_err(|error| format!("STORE_CORRUPT attached state is corrupt: {error}"))?;
+    if value.kind != "attached" && value.kind != "attached-root" {
+        return Err(format!(
+            "STORE_CORRUPT {} has an unknown kind",
+            file.display()
+        ));
+    }
+    Ok(Some(value))
+}
+
+/// The state directory of one secondary root: `<stateRoot>/<attachment>@<root>`.
+pub fn attached_root_state(base_state: &Path, name: &str) -> PathBuf {
+    let base = base_state
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    base_state.with_file_name(format!("{base}@{name}"))
+}
+
+pub fn validate_root_name(name: &str) -> Result<(), String> {
+    let valid = !name.is_empty()
+        && !name.contains('@')
+        && name
+            .chars()
+            .next()
+            .map(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
+            .unwrap_or(false)
+        && name.chars().all(|character| {
+            character.is_ascii_lowercase()
+                || character.is_ascii_digit()
+                || "._-".contains(character)
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "INVALID_REQUEST invalid attached root name {name:?}"
+        ))
+    }
+}
+
+/// Every registered secondary root of one attachment, sorted by name. A corrupt child marker is
+/// returned as an error: the attachment cannot claim a complete root set without it.
+pub fn attached_roots(base_state: &Path) -> Result<Vec<(String, AttachedState)>, String> {
+    let base = base_state
+        .file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let Some(parent) = base_state.parent() else {
+        return Ok(Vec::new());
+    };
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io_message(error)),
+    };
+    let prefix = format!("{base}@");
+    let mut roots = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(io_message)?;
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        let Some(name) = id.strip_prefix(&prefix) else {
+            continue;
+        };
+        if name.is_empty() || name.contains('@') {
+            continue;
+        }
+        validate_root_name(name)?;
+        let Some(state) = read_attached_root(&entry.path())? else {
+            continue;
+        };
+        roots.push((name.to_string(), state));
+    }
+    roots.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
+    Ok(roots)
+}
+
+/// Lexical path form for the config/registry set comparison. It never follows a symlink or
+/// touches the root: a replaced secondary root must not make the primary attachment unusable.
+fn lexical_root(value: &str) -> Result<String, String> {
+    let expanded;
+    let value = if let Some(rest) = value.strip_prefix("~/") {
+        let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
+        expanded = format!("{home}/{rest}");
+        expanded.as_str()
+    } else {
+        value
+    };
+    let path = Path::new(value);
+    if !path.is_absolute() {
+        return Err(format!("attached root {value:?} must be absolute"));
+    }
+    let mut out = PathBuf::from("/");
+    for part in path.components() {
+        match part {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(value) => out.push(value),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Prefix(_) => {
+                return Err(format!("attached root {value:?} is not absolute"))
+            }
+        }
+    }
+    Ok(out.to_string_lossy().to_string())
+}
+
+fn requested_roots(
+    expected: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut requested = BTreeMap::new();
+    for (name, root) in expected.into_iter().flatten() {
+        validate_root_name(name)?;
+        requested.insert(name.clone(), lexical_root(root)?);
+    }
+    Ok(requested)
+}
+
+/// Refuse a controller root set that differs from the registered one. There is no merge: the
+/// config is the one source of truth and a stale controller must re-read it.
+fn verify_attached_roots(
+    base_state: &Path,
+    expected: Option<&BTreeMap<String, String>>,
+) -> Result<(), OpenError> {
+    let requested = requested_roots(expected).map_err(OpenError::from)?;
+    let registered: BTreeMap<String, String> = attached_roots(base_state)
+        .map_err(OpenError::from)?
+        .into_iter()
+        .map(|(name, state)| (name, lexical_root(&state.root).unwrap_or(state.root)))
+        .collect();
+    let same = requested.len() == registered.len()
+        && requested.iter().all(|(name, root)| {
+            registered
+                .get(name)
+                .map(|stored| same_root(stored, Path::new(root)))
+                .unwrap_or(false)
+        })
+        && registered.iter().all(|(name, root)| {
+            requested
+                .get(name)
+                .map(|wanted| same_root(root, Path::new(wanted)))
+                .unwrap_or(false)
+        });
+    if same {
+        Ok(())
+    } else {
+        Err(OpenError::with_data(
+            "ROOT_MISMATCH",
+            "the configured attached roots differ from the registered roots",
+            serde_json::json!({
+                "reason": "roots",
+                "reaccept": false,
+                "registered": registered,
+                "requested": requested,
+            }),
+        ))
+    }
 }
 
 pub fn write_attached(state: &Path, value: &AttachedState) -> Result<(), String> {
@@ -253,6 +442,9 @@ pub fn write_attached(state: &Path, value: &AttachedState) -> Result<(), String>
 pub struct PendingWrite {
     pub parent: String,
     pub name: String,
+    /// Secondary root name; absent means the primary root.
+    #[serde(default)]
+    pub root: Option<String>,
     #[serde(default)]
     pub temp: Option<String>,
     #[serde(default, rename = "ino")]
@@ -287,6 +479,34 @@ pub fn clear_pending(state: &Path, owner: &str, stream: u32) -> Result<(), Strin
         Err(error) => Err(io_message(error)),
     }
 }
+/// The secondary roots of one attachment with their identity label. A broken child is reported,
+/// never hidden and never allowed to break the primary root's status.
+pub fn attached_roots_json(base_state: &Path) -> Vec<serde_json::Value> {
+    attached_roots(base_state)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, state)| {
+            let current = crate::fsat::identity_at_path(Path::new(&state.root));
+            let identity = match (&state.root_identity, current) {
+                (_, None) => "missing",
+                (Some(recorded), Some(actual)) => match recorded.compare(&actual) {
+                    RootComparison::Same => "same",
+                    RootComparison::Renumbered => "renumbered",
+                    RootComparison::Unverifiable => "unverifiable",
+                    RootComparison::Replaced => "replaced",
+                },
+                (None, Some(_)) => "unverifiable",
+            };
+            serde_json::json!({
+                "rootName": name,
+                "root": state.root,
+                "rootIdentity": state.root_identity,
+                "identity": identity,
+            })
+        })
+        .collect()
+}
+
 pub fn attach_status(workspace: &Workspace) -> Option<serde_json::Value> {
     let attached = read_attached(&workspace.state).ok().flatten()?;
     let current = crate::fsat::identity_at_path(&workspace.root);
@@ -300,7 +520,7 @@ pub fn attach_status(workspace: &Workspace) -> Option<serde_json::Value> {
         },
         (None, Some(_)) => "unverifiable",
     };
-    Some(serde_json::json!({
+    let mut value = serde_json::json!({
         "workspaceId": workspace.id,
         "root": workspace.root,
         "kind": "attached",
@@ -310,7 +530,12 @@ pub fn attach_status(workspace: &Workspace) -> Option<serde_json::Value> {
         "rootIdentity": attached.root_identity,
         "identity": identity,
         "recovery": false,
-    }))
+    });
+    let roots = attached_roots_json(&workspace.state);
+    if !roots.is_empty() {
+        value["roots"] = serde_json::json!(roots);
+    }
+    Some(value)
 }
 
 pub fn scratch_lock_path(state: &Path) -> PathBuf {
@@ -781,36 +1006,6 @@ pub fn validate_workspace_id(id: &str) -> Result<(), String> {
 
 /// Resolve the nearest existing ancestor and append the missing components.
 /// The result is the real path the agent will operate on, not a path alias.
-fn canonicalize_lenient(path: &Path) -> Result<PathBuf, String> {
-    let mut missing = Vec::new();
-    let mut current = path.to_path_buf();
-    loop {
-        match fs::symlink_metadata(&current) {
-            Ok(_) => break,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let name = current
-                    .file_name()
-                    .ok_or_else(|| format!("cannot resolve {}", path.display()))?
-                    .to_os_string();
-                missing.push(name);
-                current = current
-                    .parent()
-                    .ok_or_else(|| format!("cannot resolve {}", path.display()))?
-                    .to_path_buf();
-            }
-            Err(error) => {
-                return Err(format!("cannot resolve {}: {error}", path.display()));
-            }
-        }
-    }
-    let mut resolved = fs::canonicalize(&current)
-        .map_err(|error| format!("cannot resolve {}: {error}", current.display()))?;
-    for component in missing.iter().rev() {
-        resolved.push(component);
-    }
-    Ok(resolved)
-}
-
 pub fn resolve_root(input: &str) -> Result<PathBuf, String> {
     let expanded = if let Some(rest) = input.strip_prefix("~/") {
         let home = std::env::var("HOME").map_err(|_| "HOME is not set".to_string())?;
@@ -1982,12 +2177,14 @@ pub fn attach_workspace(
     root_input: &str,
     register: bool,
     accept_digest: Option<&str>,
+    expected_roots: Option<&BTreeMap<String, String>>,
 ) -> Result<Workspace, OpenError> {
     validate_workspace_id(id)?;
     let workspace;
     {
         let _lock = registry_lock()?;
         let state = state_root().join(id);
+        verify_attached_roots(&state, expected_roots)?;
         if register {
             let root = resolve_root(root_input)?;
             assert_root_unowned(id, &root)?;
@@ -2183,6 +2380,269 @@ pub fn attach_workspace(
     Ok(workspace)
 }
 
+/// Register or re-accept one named secondary root of an existing attachment. The primary root
+/// must still compare `Same`/`Renumbered`; only this root is written. Every live exec or transfer
+/// on the attachment holds `attach.lock` shared, so a busy attachment is `WORKSPACE_BUSY`.
+pub fn attach_secondary_root(
+    id: &str,
+    name: &str,
+    root_input: &str,
+    accept_digest: Option<&str>,
+) -> Result<AttachedState, OpenError> {
+    validate_workspace_id(id)?;
+    validate_root_name(name)?;
+    let base_state = state_root().join(id);
+    let secondary_state = attached_root_state(&base_state, name);
+    let secondary_id = format!("{id}@{name}");
+    {
+        let _lock = registry_lock()?;
+        let Some(primary) = read_attached(&base_state)? else {
+            return Err(OpenError::with_data(
+                "WORKSPACE_UNKNOWN",
+                format!("attachment {id} is not registered; run `tug attach add` first"),
+                serde_json::json!({"workspaceId": id, "rootName": name}),
+            ));
+        };
+        // The new root is confirmed alone, but a replaced primary would make the attachment
+        // itself unsafe. Refuse without re-accepting or rewriting the primary.
+        if let Err(error) = crate::fsat::Root::open_checked(
+            Path::new(&primary.root),
+            &base_state,
+            primary.root_identity.as_ref(),
+        ) {
+            return Err(OpenError::with_data(
+                "ROOT_MISMATCH",
+                error.message,
+                error.data,
+            ));
+        }
+        let _attach_lock = match crate::fsat::acquire_attach_exclusive(&base_state) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return Err(OpenError::with_data(
+                    "WORKSPACE_BUSY",
+                    "an attached exec or transfer is running",
+                    serde_json::json!({"holders": [{
+                        "replicaId": 0,
+                        "lock": attach_lock_path(&base_state),
+                    }]}),
+                ))
+            }
+            Err(error) => {
+                return Err(OpenError::with_data(
+                    error.code,
+                    error.message,
+                    error.data.unwrap_or_else(|| serde_json::json!({})),
+                ))
+            }
+        };
+        let root = resolve_root(root_input)?;
+        assert_root_unowned(&secondary_id, &root)?;
+        let metadata = match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => metadata,
+            Ok(_) => {
+                return Err(OpenError::with_data(
+                    "ROOT_MISMATCH",
+                    format!("the attached root {} is not a directory", root.display()),
+                    serde_json::json!({"rootName": name, "root": root, "reason": "replaced", "reaccept": false}),
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(OpenError::with_data(
+                    "ROOT_MISMATCH",
+                    format!("the attached root {} does not exist", root.display()),
+                    serde_json::json!({"rootName": name, "root": root, "reason": "missing", "reaccept": false}),
+                ))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let current = RootIdentity {
+            dev: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.dev()
+            },
+            ino: {
+                use std::os::unix::fs::MetadataExt;
+                metadata.ino()
+            },
+            birth_ns: crate::stat::birth_ns(&metadata),
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis() as u64)
+            .unwrap_or(0);
+        let existing = read_attached_root(&secondary_state)?;
+        let state = match existing {
+            Some(mut state) => {
+                if !same_root(&state.root, &root) {
+                    return Err(OpenError::with_data(
+                        "ROOT_MISMATCH",
+                        format!(
+                            "attached root {id}@{name} is registered at {} not {}",
+                            state.root,
+                            root.display()
+                        ),
+                        serde_json::json!({
+                            "rootName": name,
+                            "root": root,
+                            "registered": state.root,
+                            "reason": "replaced",
+                            "reaccept": false,
+                        }),
+                    ));
+                }
+                if let Some(expected) = state.root_identity {
+                    match expected.compare(&current) {
+                        RootComparison::Same => {}
+                        RootComparison::Renumbered => state.root_identity = Some(current),
+                        RootComparison::Unverifiable | RootComparison::Replaced => {
+                            let reason = if matches!(
+                                expected.compare(&current),
+                                RootComparison::Unverifiable
+                            ) {
+                                "unverifiable"
+                            } else {
+                                "replaced"
+                            };
+                            let digest = root_consent_digest(
+                                &secondary_state,
+                                &root,
+                                Some(&expected),
+                                &current,
+                            );
+                            let accepted =
+                                accept_digest.map(|value| value == digest).unwrap_or(false);
+                            if !accepted {
+                                return Err(OpenError::with_data(
+                                    "ROOT_MISMATCH",
+                                    format!(
+                                        "attached root {id}@{name} is {reason}; re-accept with consent digest {digest}"
+                                    ),
+                                    serde_json::json!({
+                                        "rootName": name,
+                                        "root": root,
+                                        "reason": reason,
+                                        "reaccept": true,
+                                        "consentDigest": digest,
+                                        "expected": expected,
+                                        "actual": current,
+                                    }),
+                                ));
+                            }
+                            state.root_identity = Some(current);
+                        }
+                    }
+                } else {
+                    state.root_identity = Some(current);
+                }
+                state
+            }
+            None => AttachedState {
+                version: 1,
+                kind: "attached-root".into(),
+                root: root.to_string_lossy().to_string(),
+                root_identity: Some(current),
+                attached_at: now,
+                installation_id: crate::identity::installation_id().ok(),
+            },
+        };
+        write_attached(&secondary_state, &state)?;
+        Ok(state)
+    }
+}
+
+/// Remove one secondary root registration. The root itself is never touched. The attachment's
+/// exclusive `attach.lock` covers every root, so no live operation can be using it.
+pub fn remove_secondary_root(
+    id: &str,
+    name: &str,
+    dry_run: bool,
+) -> Result<serde_json::Value, OpenError> {
+    validate_workspace_id(id)?;
+    validate_root_name(name)?;
+    let base_state = state_root().join(id);
+    let secondary_state = attached_root_state(&base_state, name);
+    let _lock = registry_lock()?;
+    let Some(_primary) = read_attached(&base_state)? else {
+        return Err(OpenError::with_data(
+            "WORKSPACE_UNKNOWN",
+            format!("attachment {id} is not registered"),
+            serde_json::json!({"workspaceId": id, "rootName": name}),
+        ));
+    };
+    let lock = match crate::fsat::acquire_attach_exclusive(&base_state) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return Err(OpenError::with_data(
+                "WORKSPACE_BUSY",
+                "an attached exec or transfer is running",
+                serde_json::json!({"holders": [{
+                    "replicaId": 0,
+                    "lock": attach_lock_path(&base_state),
+                }]}),
+            ))
+        }
+        Err(error) => return Err(OpenError::from(error.message)),
+    };
+    let state = read_attached_root(&secondary_state)?;
+    let Some(state) = state else {
+        drop(lock);
+        return Ok(serde_json::json!({
+            "workspaceId": id,
+            "rootName": name,
+            "dryRun": dry_run,
+            "removed": false,
+            "reason": "unknown",
+        }));
+    };
+    if dry_run {
+        drop(lock);
+        return Ok(serde_json::json!({
+            "workspaceId": id,
+            "rootName": name,
+            "root": state.root,
+            "dryRun": true,
+            "removed": false,
+            "rootKept": true,
+            "stateDir": secondary_state,
+        }));
+    }
+    // Replay a crashed upload against this root before its registration disappears.
+    if let Ok(root) = crate::fsat::Root::open_checked(
+        Path::new(&state.root),
+        &base_state,
+        state.root_identity.as_ref(),
+    ) {
+        replay_pending_locked_root(&base_state, &root, Some(name))?;
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|value| value.as_millis() as u64)
+        .unwrap_or(0);
+    let tombstone = secondary_state.with_file_name(format!(".remove-{}@{name}@{stamp}", id));
+    fs::rename(&secondary_state, &tombstone).map_err(|error| {
+        OpenError::from(format!(
+            "INTERNAL could not stage attached root {id}@{name}: {error}"
+        ))
+    })?;
+    drop(lock);
+    fs::remove_dir_all(&tombstone).map_err(|error| {
+        OpenError::from(format!(
+            "INTERNAL staged attached root {id}@{name} remains at {}: {error}",
+            tombstone.display()
+        ))
+    })?;
+    Ok(serde_json::json!({
+        "workspaceId": id,
+        "rootName": name,
+        "root": state.root,
+        "dryRun": false,
+        "removed": true,
+        "rootKept": true,
+        "stateDir": secondary_state,
+    }))
+}
+
 fn attached_workspace(
     id: &str,
     root: PathBuf,
@@ -2220,20 +2680,51 @@ fn replay_pending_if_exclusive(state: &Path, root: &crate::fsat::Root) -> Result
             ))
         }
     };
-    let result = replay_pending(state, root);
+    let result = replay_pending(state, root, None);
+    if result.is_err() {
+        drop(lock);
+        return result;
+    }
+    // Every secondary root has its own registration and identity. A broken child is skipped:
+    // its pending temp stays for the repair that registers it again.
+    for (name, attached) in attached_roots(state).unwrap_or_default() {
+        if let Ok(root) = crate::fsat::Root::open_checked(
+            Path::new(&attached.root),
+            state,
+            attached.root_identity.as_ref(),
+        ) {
+            let result = replay_pending(state, &root, Some(&name));
+            if result.is_err() {
+                drop(lock);
+                return result;
+            }
+        }
+    }
     drop(lock);
     result
 }
 
 /// Replay while the caller already holds `attach.lock` exclusively.
 pub fn replay_pending_locked(state: &Path, root: &crate::fsat::Root) -> Result<(), String> {
-    replay_pending(state, root).map_err(|error| error.message)
+    replay_pending(state, root, None).map_err(|error| error.message)
+}
+
+pub fn replay_pending_locked_root(
+    state: &Path,
+    root: &crate::fsat::Root,
+    root_name: Option<&str>,
+) -> Result<(), String> {
+    replay_pending(state, root, root_name).map_err(|error| error.message)
 }
 
 /// Remove our own temp file when its name and recorded inode still match. The check runs before
 /// any target existence test, so a crash before an overwrite or between link and unlink cannot
 /// leave the temp behind.
-fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<(), OpenError> {
+fn replay_pending(
+    state: &Path,
+    root: &crate::fsat::Root,
+    root_name: Option<&str>,
+) -> Result<(), OpenError> {
     let directory = pending_dir(state);
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
@@ -2252,6 +2743,9 @@ fn replay_pending(state: &Path, root: &crate::fsat::Root) -> Result<(), OpenErro
             let _ = fs::remove_file(&path);
             continue;
         };
+        if pending.root.as_deref() != root_name {
+            continue;
+        }
         let Some(temp) = pending.temp.as_deref() else {
             let _ = fs::remove_file(&path);
             continue;

@@ -62,6 +62,8 @@ export interface RunOptions {
   readonly scanCache?: ScanCacheStore;
   /** Hash every file on a cache hit and emit the fresh digest; requires `scanCache`. */
   readonly scanVerify?: boolean;
+  /** A scan prepared for host selection; reused instead of scanning twice. */
+  readonly prepared?: PreparedScan;
 }
 
 export interface RunSyncSummary {
@@ -154,6 +156,11 @@ function excludesOf(config: WorkspaceConfig, extra: readonly string[] | undefine
   return [...new Set([...config.excludes, ...(extra ?? [])])];
 }
 
+/** The include set is project-owned; `only` is never widened by a per-call flag. */
+function onlyOf(config: WorkspaceConfig): string[] {
+  return [...(config.only ?? [])];
+}
+
 /**
  * Synchronize before a run. `auto` and `apply` apply changes; `plan` reports whether a run would
  * need a sync and leaves the replica untouched; `never` skips the scan entirely.
@@ -180,6 +187,7 @@ export async function syncForRun(
         root: host.root,
         hostIdentity: endpointIdentity(host.transport),
         excludes,
+        only: onlyOf(config),
         mode,
         ...(claim === undefined ? {} : { claim }),
         ...(options.owner === undefined ? {} : { owner: options.owner }),
@@ -251,7 +259,8 @@ async function prepareScan(
   matcher?: { ast: MatcherAst; matcherDigest: string },
 ): Promise<PreparedScan> {
   const excludes = excludesOf(config, options.excludes);
-  const available = matcher ?? await compileAgentMatcher(client, excludes);
+  const only = onlyOf(config);
+  const available = matcher ?? await compileAgentMatcher(client, excludes, only);
   const scanOptions: ScanOptions = {
     ...(options.scanCache === undefined ? {} : { cache: options.scanCache }),
     ...(options.scanVerify === true ? { verify: true } : {}),
@@ -265,10 +274,28 @@ async function prepareScan(
   return {
     source: config.dir,
     excludes,
+    only,
     matcherDigest: available.matcherDigest,
     ast: available.ast,
     scanned,
   };
+}
+
+/**
+ * Prepare the one local scan used by host selection and by the run that follows. The matcher AST
+ * is portable across protocol-1.4 agents; the returned scan is passed back through `RunOptions`.
+ */
+export async function prepareRunSelection(
+  client: AgentClient,
+  config: WorkspaceConfig,
+  options: RunOptions,
+): Promise<PreparedScan> {
+  const excludes = excludesOf(config, options.excludes);
+  const only = onlyOf(config);
+  const matcher = options.timings === undefined
+    ? await compileAgentMatcher(client, excludes, only)
+    : await options.timings.measure('matcherCompile', () => compileAgentMatcher(client, excludes, only));
+  return prepareScan(client, config, options, matcher);
 }
 
 function summarizeSnapshot(summary: {
@@ -344,6 +371,7 @@ async function pinCurrentSnapshot(
     // invariant sweep may remove untracked non-excluded files.
     syncPolicy: {
       excludes: excludesOf(config, options.excludes),
+      only: onlyOf(config),
     },
     scan: emptyScanStats(),
   };
@@ -371,11 +399,14 @@ export async function prepareBackgroundRun(
   }
 
   const excludes = excludesOf(config, options.excludes);
+  const only = onlyOf(config);
   const timings = options.timings;
   const measured = <T>(phase: 'matcherCompile' | 'claimAcquire' | 'release', work: () => Promise<T>): Promise<T> =>
     timings === undefined ? work() : timings.measure(phase, work);
-  const agentMatcher = await measured('matcherCompile', () => compileAgentMatcher(client, excludes));
-  const prepared = await prepareScan(client, config, options, agentMatcher);
+  const agentMatcher = options.prepared === undefined
+    ? await measured('matcherCompile', () => compileAgentMatcher(client, excludes, only))
+    : undefined;
+  const prepared = options.prepared ?? await prepareScan(client, config, options, agentMatcher);
   const matcherDigest = prepared.matcherDigest;
   const desiredManifestDigest = prepared.scanned.digest;
   await openWorkspace(client, config.name, host.root, false, options.signal);
@@ -390,6 +421,7 @@ export async function prepareBackgroundRun(
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
       matcherDigest,
       excludes,
+      only,
       signal: options.signal,
     }));
     const { sync, required } = await syncForRun(client, config, host, options, operations, claim, prepared);
@@ -406,7 +438,7 @@ export async function prepareBackgroundRun(
       sync,
       required,
       pin,
-      syncPolicy: { excludes },
+      syncPolicy: { excludes, only },
       scan: mergeScanStats(prepared.scanned.stats, sync?.scanStats),
     };
   } finally {
@@ -470,15 +502,16 @@ export async function runWorkspace(
   // computed from the same single scan the sync then reuses, so manifest matching and the commit
   // describe one snapshot of the tree.
   const excludes = excludesOf(config, options.excludes);
-  const agentMatcher = requested === 'never'
+  const only = onlyOf(config);
+  const agentMatcher = requested === 'never' || options.prepared !== undefined
     ? undefined
-    : await timings.measure('matcherCompile', () => compileAgentMatcher(client, excludes));
-  const prepared = agentMatcher === undefined
+    : await timings.measure('matcherCompile', () => compileAgentMatcher(client, excludes, only));
+  const prepared = requested === 'never'
     ? undefined
-    : await prepareScan(client, config, options, agentMatcher);
+    : options.prepared ?? (agentMatcher === undefined ? undefined : await prepareScan(client, config, options, agentMatcher));
   const desiredManifestDigest = prepared?.scanned.digest;
   const matcherDigest = prepared?.matcherDigest
-    ?? await timings.measure('matcherCompile', () => compileMatcherDigest(client, excludes));
+    ?? await timings.measure('matcherCompile', () => compileMatcherDigest(client, excludes, only));
   await openWorkspace(client, config.name, host.root, false, options.signal);
   let claim: ReplicaClaim | undefined;
   try {
@@ -492,6 +525,7 @@ export async function runWorkspace(
       ...(options.idleMs === undefined ? {} : { idleMs: options.idleMs }),
       matcherDigest,
       excludes,
+      only,
       signal: options.signal,
     }));
     let sync: RunSyncSummary | null = null;
@@ -512,7 +546,7 @@ export async function runWorkspace(
       ...(sync?.generation === null || sync?.generation === undefined ? {} : { expectedGeneration: sync.generation }),
       ...(sync?.manifestDigest === null || sync?.manifestDigest === undefined ? {} : { expectedManifestDigest: sync.manifestDigest }),
       ...(requested === 'never'
-        ? { syncPolicy: { excludes: excludesOf(config, options.excludes) } }
+        ? { syncPolicy: { excludes: excludesOf(config, options.excludes), only } }
         : {}),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.onExecProgress === undefined ? {} : { onProgress: options.onExecProgress }),

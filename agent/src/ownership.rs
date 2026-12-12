@@ -133,16 +133,20 @@ pub struct ScanInput<'a> {
     pub current_policy_digest: &'a str,
 }
 
+/// Compile the policy stored with the last commit. Both fields matter: dropping `only` would
+/// make a path outside the previous include set look managed and hide a widening overwrite.
+fn compile_previous(policy: &AppliedPolicy) -> Result<CompiledPolicy, String> {
+    Policy {
+        excludes: policy.excludes.clone(),
+        only: policy.only.clone(),
+    }
+    .compile()
+}
+
 /// Classify the disk against the previous and desired manifests.
 pub fn scan(input: &ScanInput<'_>) -> Result<OwnershipScan, ScanError> {
     let previous_compiled = match input.previous_policy {
-        Some(policy) => Some(
-            Policy {
-                excludes: policy.excludes.clone(),
-            }
-            .compile()
-            .map_err(ScanError::io)?,
-        ),
+        Some(policy) => Some(compile_previous(policy).map_err(ScanError::io)?),
         None => None,
     };
 
@@ -440,7 +444,7 @@ fn walk(
         };
         let kind = entry_type(&metadata);
         let is_dir = metadata.is_dir() && !metadata.file_type().is_symlink();
-        if input.policy.is_excluded(&relative, is_dir) {
+        if !input.policy.is_managed(&relative, is_dir) {
             // Never delete and never enter an excluded subtree. It keeps its parent.
             retained_below = true;
             continue;
@@ -812,7 +816,7 @@ fn removal_suspicion(
     policy: &CompiledPolicy,
 ) -> bool {
     match previous_policy {
-        Some(previous) => previous.is_excluded(path, is_dir) && !policy.is_excluded(path, is_dir),
+        Some(previous) => !previous.is_managed(path, is_dir) && policy.is_managed(path, is_dir),
         None => match previous_policy_digest {
             Some(digest) => digest != current_policy_digest,
             None => true,
@@ -924,6 +928,18 @@ mod tests {
             digest(&entries),
             fixture["digest"].as_str().expect("digest string")
         );
+    }
+
+    #[test]
+    fn a_previous_include_policy_keeps_its_only() {
+        let previous = AppliedPolicy {
+            excludes: Vec::new(),
+            only: vec!["/docs".into()],
+            matcher_digest: format!("sha256:{}", "0".repeat(64)),
+        };
+        let compiled = compile_previous(&previous).expect("previous policy compiles");
+        assert!(compiled.is_managed("docs/notes.md", false));
+        assert!(!compiled.is_managed("src/main.rs", false));
     }
 
     #[test]

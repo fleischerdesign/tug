@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
 import plugin, { runOutput, scanCacheOptionsFor, storedJobOutput } from '../../dist/plugin/index.js';
-import { configPaths } from '../../dist/config.js';
+import { surfaceStatus } from '../../dist/plugin/surface.js';
+import { configPaths, loadConfig } from '../../dist/config.js';
 import { writeHosts, writeProject } from '../helpers/config.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 import fs from 'node:fs';
@@ -143,11 +145,12 @@ describe('OpenCode plugin surface', () => {
         assert.equal(typeof entry.execute, 'function');
       }
       const statusTool = tool(tools, 'tug_status');
-      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'routing']) {
+      for (const key of ['poolSupported', 'maxReplicas', 'idleMs', 'replicas', 'store', 'routing', 'surface']) {
         assert.ok(statusTool.output.properties[key], `tug_status lacks ${key}`);
       }
+      assert.ok(statusTool.output.required.includes('surface'), 'tug_status surface is required');
       const initTool = tool(tools, 'tug_init');
-      assert.deepEqual(Object.keys(initTool.input.properties).sort(), ['excludes', 'from', 'hosts', 'requires']);
+      assert.deepEqual(Object.keys(initTool.input.properties).sort(), ['excludes', 'from', 'hosts', 'only', 'requires', 'subtree']);
       assert.deepEqual(initTool.input.required, []);
       for (const name of ['tug_download', 'tug_fetch']) {
         assert.ok(tool(tools, name).input.properties.replicaId, `${name} lacks replicaId`);
@@ -195,7 +198,7 @@ describe('OpenCode plugin surface', () => {
     process.env.TUG_CONFIG_DIR = attachedConfig;
     const emptyDigest = 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
     const client = {
-      info: { capabilities: { 'workspace.attach@1': 1 } },
+      info: { capabilities: { 'workspace.attach': 1 } },
       calls: [],
       request: async (method, params) => {
         client.calls.push(method);
@@ -253,6 +256,7 @@ describe('OpenCode plugin surface', () => {
       assert.deepEqual(result.output.space, { freeBytes: 10, totalBytes: 20 });
       assert.equal(result.output.processes.available, false);
       assert.match(result.output.processes.reason, /attached projects have no replica pool/);
+      assert.deepEqual(result.output.surface, surfaceStatus());
       assert.equal(permissions.length, 0, 'the attached status must not ask for tug.processes');
       assert.deepEqual(client.calls, ['workspace.attach', 'workspace.status']);
       assert.doesNotMatch(result.content, /WORKSPACE_ROOT_CONFLICT/);
@@ -292,7 +296,7 @@ describe('OpenCode plugin surface', () => {
       }));
       process.env.TUG_CONFIG_DIR = attachedConfig;
       const client = {
-        info: { capabilities: { 'workspace.attach@1': 1 } },
+        info: { capabilities: { 'workspace.attach': 1 } },
         request: async (method, params) => {
           if (method === 'workspace.attach') {
             throw new AgentError('ROOT_MISMATCH', `the root is ${reason}`, false, {
@@ -361,6 +365,38 @@ describe('OpenCode plugin surface', () => {
       const again = await tool(tools, 'tug_init').execute({ excludes: [] }, context);
       assert.equal(again.output.created, false);
       assert.equal(permissions.length, 1, 'an existing project asks for no permission');
+    } finally {
+      await cleanup();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  test('tug_init --subtree roots the descriptor and result at the repository subtree', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-init-subtree-'));
+    execFileSync('git', ['init', '-q', project]);
+    execFileSync('git', ['-C', project, 'remote', 'add', 'origin', 'https://example.invalid/team/plugin-subtree.git']);
+    const api = path.join(project, 'services', 'api');
+    fs.mkdirSync(api, { recursive: true });
+    const { tools, cleanup, permissions } = await register(project);
+    try {
+      const result = await tool(tools, 'tug_init').execute({ excludes: [], subtree: 'services/api' }, context);
+      assert.equal(result.output.created, true);
+      assert.equal(result.output.source, 'fresh');
+      assert.equal(result.output.projectSource, 'subtree');
+      assert.equal(result.output.subtree, 'services/api');
+      assert.equal(result.output.workspaceId, loadConfig(api).name);
+      assert.equal(permissions.length, 1);
+      const descriptor = JSON.parse(permissions[0].resources[0]);
+      assert.deepEqual(descriptor.projectSource, { kind: 'subtree', path: 'services/api' });
+      assert.equal(descriptor.subtree, 'services/api');
+      assert.equal(descriptor.workspaceRoot, fs.realpathSync(api));
+      assert.equal(descriptor.projectFile, result.output.projectFile);
+      const saved = JSON.parse(fs.readFileSync(result.output.projectFile, 'utf8'));
+      assert.deepEqual(saved.source, { kind: 'subtree', path: 'services/api' });
+
+      const again = await tool(tools, 'tug_init').execute({ excludes: [], subtree: 'services/api' }, context);
+      assert.equal(again.output.created, false);
+      assert.equal(permissions.length, 1, 'an existing subtree project asks for no permission');
     } finally {
       await cleanup();
       fs.rmSync(project, { recursive: true, force: true });
@@ -437,6 +473,76 @@ describe('OpenCode plugin surface', () => {
       );
     } finally {
       await cleanup();
+    }
+  });
+
+  test('tug_hosts probes each host and reports doctor facts without dropping a row', async () => {
+    const doctor = {
+      protocol: { major: 1, minor: 4 },
+      agent: { version: '0.20.0', installationId: 'a'.repeat(32) },
+      os: 'linux',
+      arch: 'x86_64',
+      stateDir: '/state',
+      workspaceStateDir: '/workspaces',
+      state: { path: '/state', fsType: 'ext4', network: false, writable: true, freeBytes: 100, totalBytes: 1000 },
+      workspaceState: { path: '/workspaces', fsType: 'ext4', network: false, writable: true, freeBytes: 123, totalBytes: 456 },
+      warnings: [],
+      capabilities: { 'workspace.sync': 1 },
+    };
+    const client = { request: async (method) => {
+      if (method === 'doctor') return doctor;
+      if (method === 'replica.list') {
+        return {
+          replicas: [{
+            replicaId: 0,
+            root: '/remote',
+            state: 'FREE',
+            generation: 1,
+            manifestDigest: 'sha256:x',
+            lastUsedAt: 1,
+            entries: 0,
+            capacity: { storeFreeBytes: 999, rootFreeBytes: 321 },
+          }],
+          store: { blobs: 0, bytes: 0, manifests: 0 },
+          maxReplicas: 4,
+          idleMs: 1000,
+        };
+      }
+      throw new Error(`unexpected ${method}`);
+    }, close: () => {} };
+    {
+      const { tools, cleanup } = await register(workspace, { connect: async () => client });
+      try {
+        const result = await tool(tools, 'tug_hosts').execute({}, context);
+        const row = result.output.hosts[0];
+        assert.equal(row.alias, 'node');
+        assert.equal(row.reachable, true);
+        assert.equal(row.reason, null);
+        assert.deepEqual(row.agent, { version: '0.20.0', os: 'linux', arch: 'x86_64' });
+        assert.deepEqual(row.state, { fsType: 'ext4', network: false });
+        assert.deepEqual(row.space, { freeBytes: 321, totalBytes: 0 });
+        assert.equal(result.output.selected, null);
+      } finally {
+        await cleanup();
+      }
+    }
+    {
+      const { tools, cleanup } = await register(workspace, {
+        connect: async () => { throw new Error('connection refused'); },
+      });
+      try {
+        const result = await tool(tools, 'tug_hosts').execute({ tags: ['linux'] }, context);
+        assert.equal(result.output.hosts.length, 1);
+        assert.equal(result.output.hosts[0].alias, 'node');
+        assert.equal(result.output.hosts[0].reachable, false);
+        assert.match(result.output.hosts[0].reason, /connection refused/);
+        assert.equal(result.output.hosts[0].agent, null);
+        assert.equal(result.output.hosts[0].state, null);
+        assert.equal(result.output.hosts[0].space, null);
+        assert.equal(result.output.selected, null);
+      } finally {
+        await cleanup();
+      }
     }
   });
 

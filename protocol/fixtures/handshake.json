@@ -13,19 +13,21 @@
             "params": {
               "protocol": {
                 "major": 1,
-                "minor": 3
+                "minor": 4
               },
               "client": {
                 "name": "tug",
-                "version": "0.19.0",
+                "version": "0.20.0",
                 "instance": "test"
               },
               "capabilities": [
                 "workspace.sync@1",
+                "workspace.replicas@1",
+                "workspace.policy@2",
+                "workspace.invariant@1",
                 "exec@1",
                 "artifact@1",
-                "workspace.replicas@1",
-                "workspace.policy@1"
+                "transfer@1"
               ]
             }
           }
@@ -37,7 +39,7 @@
             "result": {
               "protocol": {
                 "major": 1,
-                "minor": 3
+                "minor": 4
               },
               "agent": {
                 "os": "string",
@@ -47,10 +49,15 @@
               },
               "capabilities": {
                 "workspace.sync": 1,
+                "workspace.probe": 1,
+                "workspace.preview": 1,
+                "workspace.replicas": 1,
+                "workspace.policy": 2,
+                "workspace.invariant": 1,
+                "workspace.attach": 2,
                 "exec": 1,
                 "artifact": 1,
-                "workspace.replicas": 1,
-                "workspace.policy": 1
+                "transfer": 1
               },
               "limits": {
                 "maxControl": "number",
@@ -63,7 +70,7 @@
       ]
     },
     {
-      "name": "major-version-mismatch",
+      "name": "protocol-minor-mismatch",
       "frames": [
         {
           "send": {
@@ -72,12 +79,18 @@
             "method": "session.initialize",
             "params": {
               "protocol": {
-                "major": 2,
-                "minor": 0
+                "major": 1,
+                "minor": 3
               },
               "client": {
-                "name": "tug"
-              }
+                "name": "tug",
+                "version": "0.20.0"
+              },
+              "capabilities": [
+                "workspace.replicas@1",
+                "workspace.policy@1",
+                "workspace.invariant@1"
+              ]
             }
           }
         },
@@ -95,12 +108,80 @@
       ]
     },
     {
-      "name": "method-before-handshake",
+      "name": "major-version-mismatch",
       "frames": [
         {
           "send": {
             "jsonrpc": "2.0",
             "id": "3",
+            "method": "session.initialize",
+            "params": {
+              "protocol": {
+                "major": 2,
+                "minor": 0
+              },
+              "client": {
+                "name": "tug"
+              }
+            }
+          }
+        },
+        {
+          "expect": {
+            "jsonrpc": "2.0",
+            "id": "3",
+            "error": {
+              "code": "UNSUPPORTED_PROTOCOL",
+              "retryable": false
+            }
+          },
+          "thenClose": true
+        }
+      ]
+    },
+    {
+      "name": "capability-version-mismatch",
+      "frames": [
+        {
+          "send": {
+            "jsonrpc": "2.0",
+            "id": "4",
+            "method": "session.initialize",
+            "params": {
+              "protocol": {
+                "major": 1,
+                "minor": 4
+              },
+              "client": {
+                "name": "tug",
+                "version": "0.20.0"
+              },
+              "capabilities": [
+                "workspace.policy@1"
+              ]
+            }
+          }
+        },
+        {
+          "expect": {
+            "jsonrpc": "2.0",
+            "id": "4",
+            "error": {
+              "code": "UNSUPPORTED_CAPABILITY",
+              "retryable": false
+            }
+          },
+          "thenClose": true
+        }
+      ]
+    },
+    {
+      "name": "method-before-handshake",
+      "frames": [
+        {
+          "send": {
+            "jsonrpc": "2.0",
+            "id": "5",
             "method": "workspace.status",
             "params": {}
           }
@@ -108,7 +189,7 @@
         {
           "expect": {
             "jsonrpc": "2.0",
-            "id": "3",
+            "id": "5",
             "error": {
               "code": "NOT_INITIALIZED",
               "retryable": false

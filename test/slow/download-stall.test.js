@@ -71,7 +71,7 @@ async function fakeAgent() {
         switch (message.method) {
           case 'session.initialize':
             reply(message, {
-              protocol: { major: 1, minor: 3 },
+              protocol: { major: 1, minor: 4 },
               agent: {
                 version: 'slow-download-stall',
                 installationId: 'slow-download-stall',
@@ -79,9 +79,9 @@ async function fakeAgent() {
                 arch: process.arch,
               },
               capabilities: {
-                'workspace.replicas@1': 1,
-                'workspace.policy@1': 1,
-                'workspace.invariant@1': 1,
+                'workspace.replicas': 1,
+                'workspace.policy': 2,
+                'workspace.invariant': 1,
                 transfer: 1,
               },
               limits: { maxControl: 1024 * 1024, maxData: 1024 * 1024, maxStreams: 32 },

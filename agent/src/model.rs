@@ -131,20 +131,28 @@ pub fn digest_of(entries: &[Entry]) -> String {
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
-/// The managed-sync policy. Protocol 1.3 has one contract: excludes only. `preserve` and
-/// `deleteManaged` were removed with the clean break; an old state file may still carry them and
-/// Serde ignores unknown fields when the state is loaded.
+/// The managed-sync policy. Protocol 1.4 has one contract: excludes and the include `only`
+/// prefixes. `preserve` and `deleteManaged` were removed with the 1.3 clean break; an old state
+/// file may still carry them and Serde ignores unknown fields when the state is loaded.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     #[serde(default)]
     pub excludes: Vec<String>,
+    /// Literal, anchored path prefixes. Empty means no include restriction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
 }
 
 impl Policy {
     pub fn compile(&self) -> Result<CompiledPolicy, String> {
+        let only = normalize_only(&self.only)?;
         Ok(CompiledPolicy {
             excludes: compile_all(&self.excludes)?,
+            only: only
+                .iter()
+                .map(|prefix| prefix.trim_start_matches('/').to_string())
+                .collect(),
         })
     }
 }
@@ -152,12 +160,99 @@ impl Policy {
 #[derive(Debug, Clone)]
 pub struct CompiledPolicy {
     excludes: Vec<Pattern>,
+    /// Normalized prefixes without a leading slash, sorted by byte order and unique.
+    only: Vec<String>,
 }
 
 impl CompiledPolicy {
-    pub fn is_excluded(&self, path: &str, is_dir: bool) -> bool {
-        matches_with_ancestors(&self.excludes, path, is_dir)
+    /// The one classification: a path is managed when no exclude matches and, with a non-empty
+    /// include set, the path is a prefix or an ancestor of a prefix. Exclude always wins.
+    pub fn is_managed(&self, path: &str, is_dir: bool) -> bool {
+        if matches_with_ancestors(&self.excludes, path, is_dir) {
+            return false;
+        }
+        if self.only.is_empty() {
+            return true;
+        }
+        let clean = path.trim_matches('/');
+        if clean.is_empty() {
+            // The root is the ancestor of every prefix.
+            return true;
+        }
+        self.only.iter().any(|prefix| {
+            clean == prefix
+                || clean
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+                || prefix
+                    .strip_prefix(clean)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     }
+}
+
+/// Validate and normalize `only`: anchored literal prefixes, byte-exact, sorted and deduplicated.
+pub fn normalize_only(entries: &[String]) -> Result<Vec<String>, String> {
+    if entries.len() > MAX_MATCHER_PATTERNS {
+        return Err(format!(
+            "policy has {} only prefixes; the limit is {MAX_MATCHER_PATTERNS}",
+            entries.len()
+        ));
+    }
+    let mut normalized = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.len() > MAX_MATCHER_PATTERN_BYTES {
+            return Err(format!(
+                "only prefix is {} bytes; the limit is {MAX_MATCHER_PATTERN_BYTES}",
+                entry.len()
+            ));
+        }
+        if !entry.starts_with('/') {
+            return Err(format!("only prefix {entry:?} must start with /"));
+        }
+        if entry == "/" {
+            return Err("only prefix \"/\" is the whole tree, not a prefix".into());
+        }
+        if entry.contains('\0') {
+            return Err("only prefix must not contain NUL".into());
+        }
+        if entry
+            .chars()
+            .any(|character| matches!(character, '*' | '?' | '[' | ']' | '\\'))
+        {
+            return Err(format!(
+                "only prefix {entry:?} must be literal; glob characters are not allowed"
+            ));
+        }
+        let trimmed = entry.trim_end_matches('/');
+        if trimmed == "/" || trimmed.is_empty() {
+            return Err("only prefix \"/\" is the whole tree, not a prefix".into());
+        }
+        let body = &trimmed[1..];
+        if body.starts_with('/') {
+            return Err(format!(
+                "only prefix {entry:?} must not contain empty segments"
+            ));
+        }
+        let segments: Vec<&str> = body.split('/').collect();
+        if segments
+            .iter()
+            .any(|segment| segment.is_empty() || *segment == "." || *segment == "..")
+        {
+            return Err(format!(
+                "only prefix {entry:?} must not contain empty, . or .. segments"
+            ));
+        }
+        if segments.len() > MAX_MATCHER_SEGMENTS {
+            return Err(format!(
+                "only prefix {entry:?} has more than {MAX_MATCHER_SEGMENTS} segments"
+            ));
+        }
+        normalized.push(trimmed.to_string());
+    }
+    normalized.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    normalized.dedup();
+    Ok(normalized)
 }
 
 /// Public entry point for the controller's portable evaluator and the classify oracle.
@@ -204,21 +299,29 @@ pub struct Pattern {
 }
 
 /// Versioned envelope returned by `policy.compile` and hashed by `matcher_digest`.
+///
+/// Version 1 has no `only` field at all; an empty `only` therefore serializes byte-identically to
+/// the pre-1.4 envelope. A non-empty `only` is version 2 and carries the field after `patterns`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatcherAst {
     pub version: u64,
     pub patterns: Vec<Pattern>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
 }
 
+/// Version 1 is the excludes-only envelope; version 2 adds `only`. `MATCHER_VERSION` stays 1.
 pub const MATCHER_VERSION: u64 = 1;
+pub const MATCHER_VERSION_ONLY: u64 = 2;
 pub const MAX_MATCHER_PATTERNS: usize = 4096;
 pub const MAX_MATCHER_SEGMENTS: usize = 64;
 pub const MAX_MATCHER_PATTERN_BYTES: usize = 4096;
 pub const MAX_MATCHER_ENTRIES: usize = 10_000;
 pub const MAX_MATCHER_PATH_BYTES: usize = 4096;
 
-/// Compile patterns for the invariant path. The bounds are protocol limits, not matcher limits.
-pub fn compile_matcher(patterns: &[String]) -> Result<MatcherAst, String> {
+/// Compile patterns and `only` for the invariant path. The bounds are protocol limits, not
+/// matcher limits.
+pub fn compile_matcher(patterns: &[String], only: &[String]) -> Result<MatcherAst, String> {
     if patterns.len() > MAX_MATCHER_PATTERNS {
         return Err(format!(
             "policy has {} patterns; the limit is {MAX_MATCHER_PATTERNS}",
@@ -238,35 +341,51 @@ pub fn compile_matcher(patterns: &[String]) -> Result<MatcherAst, String> {
             ));
         }
     }
+    let only = normalize_only(only)?;
     Ok(MatcherAst {
-        version: MATCHER_VERSION,
+        version: if only.is_empty() {
+            MATCHER_VERSION
+        } else {
+            MATCHER_VERSION_ONLY
+        },
         patterns: compile_all(patterns)?,
+        only,
     })
 }
 
 /// SHA-256 over the canonical JSON of a matcher envelope (`serde_json::to_vec`).
 ///
-/// The envelope is `{"version":1,"patterns":[...]}`. Pattern fields serialize in declaration
-/// order (`anchored`, `dirOnly`, `hasSlash`, `segments`), and each segment serializes as
-/// `{"kind":"any-depth"}` or `{"kind":"glob","glob":"..."}`. Serde produces no whitespace.
+/// The v1 envelope is `{"version":1,"patterns":[...]}`; the v2 envelope appends `"only":[...]`
+/// after `patterns`. Pattern fields serialize in declaration order (`anchored`, `dirOnly`,
+/// `hasSlash`, `segments`), and each segment serializes as `{"kind":"any-depth"}` or
+/// `{"kind":"glob","glob":"..."}`. Serde produces no whitespace.
 pub fn matcher_digest(ast: &MatcherAst) -> String {
     let bytes = serde_json::to_vec(ast).expect("matcher AST serialization cannot fail");
     format!("sha256:{}", sha256_hex(&bytes))
 }
 
 /// Compile and hash in one step; used by the agent and by the controller-facing RPC.
-pub fn compile_matcher_digest(patterns: &[String]) -> Result<(MatcherAst, String), String> {
-    let ast = compile_matcher(patterns)?;
+pub fn compile_matcher_digest(
+    patterns: &[String],
+    only: &[String],
+) -> Result<(MatcherAst, String), String> {
+    let ast = compile_matcher(patterns, only)?;
     let digest = matcher_digest(&ast);
     Ok((ast, digest))
 }
 
 /// Hash patterns without the RPC bounds. Journal policies written by a legacy controller keep
 /// their previous behavior; only the new wire path enforces the protocol limits.
-pub fn matcher_digest_for(patterns: &[String]) -> Result<String, String> {
+pub fn matcher_digest_for(patterns: &[String], only: &[String]) -> Result<String, String> {
+    let only = normalize_only(only)?;
     let ast = MatcherAst {
-        version: MATCHER_VERSION,
+        version: if only.is_empty() {
+            MATCHER_VERSION
+        } else {
+            MATCHER_VERSION_ONLY
+        },
         patterns: compile_all(patterns)?,
+        only,
     };
     Ok(matcher_digest(&ast))
 }
@@ -451,23 +570,74 @@ mod tests {
                 "*.log".into(),
                 "build/**".into(),
             ],
+            ..Default::default()
         }
         .compile()
         .unwrap();
-        assert!(policy.is_excluded("target", true));
-        assert!(policy.is_excluded("a/target", true));
-        assert!(policy.is_excluded("a/target/file", false));
-        assert!(!policy.is_excluded("target.txt", false));
-        assert!(policy.is_excluded("dist/app", false));
-        assert!(!policy.is_excluded("pkg/dist", true));
-        assert!(policy.is_excluded("a/b.log", false));
-        assert!(policy.is_excluded("build/a/b", false));
-        assert!(policy.is_excluded("pkg/build/a", false));
+        assert!(!policy.is_managed("target", true));
+        assert!(!policy.is_managed("a/target", true));
+        assert!(!policy.is_managed("a/target/file", false));
+        assert!(policy.is_managed("target.txt", false));
+        assert!(!policy.is_managed("dist/app", false));
+        assert!(policy.is_managed("pkg/dist", true));
+        assert!(!policy.is_managed("a/b.log", false));
+        assert!(!policy.is_managed("build/a/b", false));
+        assert!(!policy.is_managed("pkg/build/a", false));
+    }
+
+    #[test]
+    fn only_prefixes_are_anchored_literals_and_excludes_win() {
+        let policy = Policy {
+            excludes: vec!["services/api/secret/".into()],
+            only: vec![
+                "/services/api/".into(),
+                "/docs/public".into(),
+                "/services/api".into(),
+            ],
+        }
+        .compile()
+        .unwrap();
+        // The prefixes themselves, their ancestors and their descendants are managed.
+        assert!(policy.is_managed("services", true));
+        assert!(policy.is_managed("services/api", true));
+        assert!(policy.is_managed("services/api/app.rs", false));
+        assert!(policy.is_managed("docs", true));
+        assert!(policy.is_managed("docs/public/index.html", false));
+        // A sibling of a prefix is not managed, and neither is an unrelated root path.
+        assert!(!policy.is_managed("docs/private", true));
+        assert!(!policy.is_managed("services/web", false));
+        assert!(!policy.is_managed("README.md", false));
+        // An exclude wins inside an included prefix.
+        assert!(!policy.is_managed("services/api/secret", true));
+        assert!(!policy.is_managed("services/api/secret/key", false));
+        // The root is the ancestor of every prefix.
+        assert!(policy.is_managed("", true));
+        assert!(!policy.is_managed(".", true));
+    }
+
+    #[test]
+    fn only_validation_rejects_every_invalid_form() {
+        for entry in [
+            "", "relative", "/", "//a", "/a//b", "/a/./b", "/a/../b", "/a*b", "/a?b", "/a[b]",
+            "/a\\b", "/a\0b",
+        ] {
+            assert!(
+                normalize_only(&[entry.to_string()]).is_err(),
+                "only prefix {entry:?} should be refused"
+            );
+        }
+        assert_eq!(
+            normalize_only(&["/b/".into(), "/a".into(), "/b".into(), "/a/".into(),]).unwrap(),
+            vec!["/a".to_string(), "/b".to_string()]
+        );
+        assert!(normalize_only(&["/é".into(), "/資料".into()]).is_ok());
+        assert!(normalize_only(&[format!("/{}", "a".repeat(MAX_MATCHER_PATTERN_BYTES))]).is_err());
     }
 
     #[test]
     fn matcher_ast_has_a_stable_canonical_encoding() {
-        let (ast, digest) = compile_matcher_digest(&["build/**".into(), "/dist".into()]).unwrap();
+        let (ast, digest) =
+            compile_matcher_digest(&["build/**".into(), "/dist".into()], &[]).unwrap();
         let json = serde_json::to_string(&ast).unwrap();
         assert_eq!(
             json,
@@ -478,17 +648,39 @@ mod tests {
     }
 
     #[test]
+    fn a_matcher_with_only_is_version_two_and_stable() {
+        let (ast, digest) = compile_matcher_digest(
+            &["build/**".into(), "/dist".into()],
+            &["/services/api/".into(), "/docs/public".into()],
+        )
+        .unwrap();
+        assert_eq!(ast.version, MATCHER_VERSION_ONLY);
+        let json = serde_json::to_string(&ast).unwrap();
+        assert_eq!(
+            json,
+            r#"{"version":2,"patterns":[{"anchored":false,"dirOnly":false,"hasSlash":true,"segments":[{"kind":"glob","glob":"build"},{"kind":"any-depth"}]},{"anchored":true,"dirOnly":false,"hasSlash":false,"segments":[{"kind":"glob","glob":"dist"}]}],"only":["/docs/public","/services/api"]}"#
+        );
+        assert_eq!(digest, format!("sha256:{}", sha256_hex(json.as_bytes())));
+        let (_, again) = compile_matcher_digest(
+            &["build/**".into(), "/dist".into()],
+            &["/services/api".into(), "/docs/public/".into()],
+        )
+        .unwrap();
+        assert_eq!(digest, again);
+    }
+
+    #[test]
     fn compile_matcher_enforces_protocol_bounds() {
-        assert!(compile_matcher(&vec!["a".to_string(); MAX_MATCHER_PATTERNS]).is_ok());
-        assert!(compile_matcher(&vec!["a".to_string(); MAX_MATCHER_PATTERNS + 1]).is_err());
-        assert!(compile_matcher(&["x".repeat(MAX_MATCHER_PATTERN_BYTES)]).is_ok());
-        assert!(compile_matcher(&["x".repeat(MAX_MATCHER_PATTERN_BYTES + 1)]).is_err());
+        assert!(compile_matcher(&vec!["a".to_string(); MAX_MATCHER_PATTERNS], &[]).is_ok());
+        assert!(compile_matcher(&vec!["a".to_string(); MAX_MATCHER_PATTERNS + 1], &[]).is_err());
+        assert!(compile_matcher(&["x".repeat(MAX_MATCHER_PATTERN_BYTES)], &[]).is_ok());
+        assert!(compile_matcher(&["x".repeat(MAX_MATCHER_PATTERN_BYTES + 1)], &[]).is_err());
         let long = vec!["a".to_string(); MAX_MATCHER_SEGMENTS].join("/");
-        assert!(compile_matcher(&[long]).is_ok());
+        assert!(compile_matcher(&[long], &[]).is_ok());
         let too_long = vec!["a".to_string(); MAX_MATCHER_SEGMENTS + 1].join("/");
-        assert!(compile_matcher(&[too_long]).is_err());
-        assert!(compile_matcher(&["".into()]).is_err());
-        assert!(compile_matcher(&["a/../b".into()]).is_err());
+        assert!(compile_matcher(&[too_long], &[]).is_err());
+        assert!(compile_matcher(&["".into()], &[]).is_err());
+        assert!(compile_matcher(&["a/../b".into()], &[]).is_err());
     }
 
     #[test]
@@ -510,16 +702,34 @@ mod tests {
                 .iter()
                 .map(|value| value.as_str().expect("pattern string").to_string())
                 .collect();
+            let only: Vec<String> = case
+                .get("only")
+                .and_then(|value| value.as_array())
+                .map(|values| {
+                    values
+                        .iter()
+                        .map(|value| value.as_str().expect("only string").to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
             let compiled =
-                compile_matcher(&patterns).unwrap_or_else(|error| panic!("{name}: {error}"));
+                compile_matcher(&patterns, &only).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let policy = CompiledPolicy {
+                excludes: compiled.patterns.clone(),
+                only: compiled
+                    .only
+                    .iter()
+                    .map(|prefix| prefix.trim_start_matches('/').to_string())
+                    .collect(),
+            };
             let entries = case["paths"].as_array().expect("paths array");
             for entry in entries {
                 let path = entry["path"].as_str().expect("path string");
                 let is_dir = entry["isDir"].as_bool().expect("isDir bool");
                 let excluded = entry["excluded"].as_bool().expect("excluded bool");
                 assert_eq!(
-                    matches_with_ancestors(&compiled.patterns, path, is_dir),
-                    excluded,
+                    policy.is_managed(path, is_dir),
+                    !excluded,
                     "{name}: {path} isDir={is_dir}"
                 );
             }

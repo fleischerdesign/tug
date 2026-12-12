@@ -58,7 +58,7 @@ function fakeClient({ stdout = Buffer.alloc(0), exitCode = 0, hang = false } = {
   const stderrStream = nextStream++;
   return {
     cancelled: () => cancelled,
-    info: { capabilities: { 'workspace.attach@1': 1 } },
+    info: { capabilities: { 'workspace.attach': 1 } },
     async request(method, params) {
       if (method === 'workspace.attach') {
         return { workspaceId: params.workspaceId, root: params.root, kind: 'attached', state: 'ATTACHED' };

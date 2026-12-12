@@ -17,7 +17,7 @@ use crate::model::JobState;
 
 pub const SPOOL_LIMIT: usize = 8 * 1024 * 1024;
 pub const CHUNK: usize = 64 * 1024;
-pub const DEFAULT_PATH: &str = "/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin";
+pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 #[derive(Debug, Default)]
 struct BufferState {
@@ -535,6 +535,47 @@ mod tests {
         };
         persist(&state, &record).unwrap();
         assert!(!state.exists());
+    }
+
+    fn output_of(job: &Job) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Some(bytes) = job.stdout.take(CHUNK) {
+            if bytes.is_empty() {
+                if job.stdout.take(0).is_none() {
+                    break;
+                }
+                continue;
+            }
+            out.extend(bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn fallback_path_has_no_nixos_specific_directory() {
+        assert_eq!(DEFAULT_PATH, "/usr/local/bin:/usr/bin:/bin");
+        assert!(!DEFAULT_PATH.contains("current-system"));
+    }
+
+    #[test]
+    fn request_env_replaces_the_fallback_path_and_locale_defaults() {
+        let mut req = request(vec![
+            "/bin/sh",
+            "-c",
+            "printf '%s|%s|%s' \"$PATH\" \"$LANG\" \"$TZ\"",
+        ]);
+        req.env = vec![
+            ("PATH".into(), "/request/only".into()),
+            ("LANG".into(), "de_DE.UTF-8".into()),
+            ("TZ".into(), "Europe/Berlin".into()),
+        ];
+        let job = spawn(req).unwrap();
+        let record = wait_for(&job, 5000);
+        assert_eq!(record.exit_code, Some(0));
+        assert_eq!(
+            String::from_utf8(output_of(&job)).unwrap(),
+            "/request/only|de_DE.UTF-8|Europe/Berlin"
+        );
     }
 
     #[test]

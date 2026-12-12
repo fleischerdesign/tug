@@ -367,9 +367,9 @@ pub fn add_entries(
     let compiled = record.policy.compile()?;
     for entry in entries {
         entry.validate()?;
-        if compiled.is_excluded(&entry.path, entry.is_dir()) {
+        if !compiled.is_managed(&entry.path, entry.is_dir()) {
             return Err(format!(
-                "INVALID_REQUEST entry {} is excluded by matcher {}",
+                "INVALID_REQUEST entry {} is not managed by matcher {}",
                 entry.path, record.matcher_digest
             ));
         }
@@ -548,6 +548,7 @@ fn plan_metrics(
         Some(applied) => {
             let previous = Policy {
                 excludes: applied.excludes.clone(),
+                only: applied.only.clone(),
             }
             .compile()
             .map_err(|error| {
@@ -560,8 +561,8 @@ fn plan_metrics(
                 .entries
                 .iter()
                 .filter(|entry| {
-                    previous.is_excluded(&entry.path, entry.is_dir())
-                        && !policy.is_excluded(&entry.path, entry.is_dir())
+                    !previous.is_managed(&entry.path, entry.is_dir())
+                        && policy.is_managed(&entry.path, entry.is_dir())
                 })
                 .map(|entry| ExposedEntry {
                     path: entry.path.clone(),
@@ -605,12 +606,12 @@ pub fn compute(
     let streamed = record.source_manifest.is_none();
     let mut desired_entries = Vec::with_capacity(record.entries.len());
     for entry in &record.entries {
-        if policy.is_excluded(&entry.path, entry.is_dir()) {
+        if !policy.is_managed(&entry.path, entry.is_dir()) {
             if streamed {
                 return Err(SyncError::new(
                     "INVALID_REQUEST",
                     format!(
-                        "entry {} is excluded by matcher {}",
+                        "entry {} is not managed by matcher {}",
                         entry.path, record.matcher_digest
                     ),
                 ));
@@ -676,7 +677,7 @@ pub fn compute(
         if seen.contains(previous.path.as_str()) {
             continue;
         }
-        if policy.is_excluded(&previous.path, previous.is_dir()) {
+        if !policy.is_managed(&previous.path, previous.is_dir()) {
             continue;
         }
         changes.push(Change {
@@ -1091,7 +1092,8 @@ pub fn commit(
             ));
         }
     }
-    let current_matcher = crate::model::matcher_digest_for(&record.policy.excludes)?;
+    let current_matcher =
+        crate::model::matcher_digest_for(&record.policy.excludes, &record.policy.only)?;
     let accepted = resolve_grant(replica, &scan, grant, &current_matcher)?;
     // A root replaced since the journal was written must not receive an apply. The same check
     // returns the identity written into the applying record.
@@ -1371,7 +1373,11 @@ pub fn establish_invariant(
 fn applied_policy(record: &TxnRecord) -> Result<AppliedPolicy, String> {
     Ok(AppliedPolicy {
         excludes: record.policy.excludes.clone(),
-        matcher_digest: crate::model::matcher_digest_for(&record.policy.excludes)?,
+        only: record.policy.only.clone(),
+        matcher_digest: crate::model::matcher_digest_for(
+            &record.policy.excludes,
+            &record.policy.only,
+        )?,
     })
 }
 
@@ -1466,7 +1472,7 @@ pub fn policy_digest(policy: &Policy) -> Result<String, String> {
         matcher_digest: String,
     }
     let identity = PolicyIdentity {
-        matcher_digest: crate::model::matcher_digest_for(&policy.excludes)
+        matcher_digest: crate::model::matcher_digest_for(&policy.excludes, &policy.only)
             .map_err(|error| format!("INVALID_REQUEST {error}"))?,
     };
     let bytes = serde_json::to_vec(&identity).map_err(|error| error.to_string())?;
@@ -1642,7 +1648,7 @@ pub fn filtered_manifest(replica: &Replica, policy: &Policy) -> Result<Manifest,
         .manifest
         .entries
         .iter()
-        .filter(|entry| !compiled.is_excluded(&entry.path, entry.is_dir()))
+        .filter(|entry| compiled.is_managed(&entry.path, entry.is_dir()))
         .cloned()
         .collect();
     Manifest::from_entries(entries)
@@ -1659,7 +1665,7 @@ pub fn establish_for_exec(
     let compiled = policy.compile()?;
     let probe = probe::probe_root(&replica.root);
     let scan = classify_ownership(replica, &manifest, policy, &compiled, &probe)?;
-    let matcher = crate::model::matcher_digest_for(&policy.excludes)?;
+    let matcher = crate::model::matcher_digest_for(&policy.excludes, &policy.only)?;
     let current_root = check_root_identity(replica)?;
     let durable = match (&replica.ownership, current_root) {
         (Some(grant), Some(root)) => {
@@ -1952,7 +1958,7 @@ fn directory_check(
             format!("{path}/{name}")
         };
         let is_dir = child.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-        if policy.is_excluded(&relative, is_dir) || allowed_prefix(&relative) {
+        if !policy.is_managed(&relative, is_dir) || allowed_prefix(&relative) {
             continue;
         }
         return Err(blocked(&relative, reason));
@@ -2223,7 +2229,7 @@ fn run_engine(
         .collect();
     directories.sort_by_key(|entry| entry.path.matches('/').count());
     for entry in directories {
-        if policy.is_excluded(&entry.path, true) {
+        if !policy.is_managed(&entry.path, true) {
             continue;
         }
         let class = classes.get(entry.path.as_str()).copied();
@@ -2677,7 +2683,7 @@ mod tests {
             txn_id,
             claim_id,
             None,
-            crate::model::matcher_digest_for(&[]).unwrap(),
+            crate::model::matcher_digest_for(&[], &[]).unwrap(),
             Vec::new(),
         )
     }
@@ -2719,7 +2725,7 @@ mod tests {
             base_generation: 0,
             phase: "applying".into(),
             policy: Policy::default(),
-            matcher_digest: crate::model::matcher_digest_for(&[]).unwrap(),
+            matcher_digest: crate::model::matcher_digest_for(&[], &[]).unwrap(),
             claim_id: "claim".into(),
             replica_id: 0,
             source_manifest: None,
@@ -2756,7 +2762,10 @@ mod tests {
         ];
         let manifest = Manifest::from_entries(desired.clone()).unwrap();
         replica.manifest = manifest;
-        let policy = Policy { excludes: vec![] };
+        let policy = Policy {
+            excludes: vec![],
+            only: vec![],
+        };
 
         let mut record = begin_with_entries(
             &replica,
@@ -2765,7 +2774,7 @@ mod tests {
             "txn-a",
             "claim",
             None,
-            crate::model::matcher_digest_for(&[]).unwrap(),
+            crate::model::matcher_digest_for(&[], &[]).unwrap(),
             desired.clone(),
         )
         .unwrap();
@@ -2776,7 +2785,8 @@ mod tests {
 
         replica.policy = Some(AppliedPolicy {
             excludes: vec!["target/".into()],
-            matcher_digest: crate::model::matcher_digest_for(&["target/".into()]).unwrap(),
+            only: vec![],
+            matcher_digest: crate::model::matcher_digest_for(&["target/".into()], &[]).unwrap(),
         });
         let mut record = begin_with_entries(
             &replica,
@@ -2785,7 +2795,7 @@ mod tests {
             "txn-b",
             "claim",
             None,
-            crate::model::matcher_digest_for(&[]).unwrap(),
+            crate::model::matcher_digest_for(&[], &[]).unwrap(),
             desired.clone(),
         )
         .unwrap();
@@ -2828,7 +2838,10 @@ mod tests {
         for index in 0..12 {
             desired.push(file_entry(&format!("p{index}"), &format!("{index:02}")).0);
         }
-        let policy = Policy { excludes: vec![] };
+        let policy = Policy {
+            excludes: vec![],
+            only: vec![],
+        };
         let mut record = begin_with_entries(
             &replica,
             policy.clone(),
@@ -2836,7 +2849,7 @@ mod tests {
             "txn-top",
             "claim",
             None,
-            crate::model::matcher_digest_for(&[]).unwrap(),
+            crate::model::matcher_digest_for(&[], &[]).unwrap(),
             desired.clone(),
         )
         .unwrap();
@@ -2871,7 +2884,7 @@ mod tests {
             "txn-preview",
             "",
             None,
-            crate::model::matcher_digest_for(&[]).unwrap(),
+            crate::model::matcher_digest_for(&[], &[]).unwrap(),
             desired,
         )
         .unwrap();
@@ -4063,14 +4076,17 @@ mod tests {
     fn set_replica_policy(replica: &mut Replica, policy: &Policy) {
         replica.policy = Some(AppliedPolicy {
             excludes: policy.excludes.clone(),
-            matcher_digest: crate::model::matcher_digest_for(&policy.excludes).unwrap(),
+            only: policy.only.clone(),
+            matcher_digest: crate::model::matcher_digest_for(&policy.excludes, &policy.only)
+                .unwrap(),
         });
         replica.policy_digest = Some(policy_digest(policy).unwrap());
     }
 
     fn grant_for(scan: &OwnershipScan, policy: &Policy) -> GrantRequest {
         GrantRequest {
-            matcher_digest: crate::model::matcher_digest_for(&policy.excludes).unwrap(),
+            matcher_digest: crate::model::matcher_digest_for(&policy.excludes, &policy.only)
+                .unwrap(),
             foreign_digest: scan.digest.clone(),
         }
     }
@@ -4468,6 +4484,7 @@ mod tests {
         replica.root_identity = workspace::current_root_identity(&root);
         let old_policy = Policy {
             excludes: vec!["secret.txt".into()],
+            only: vec![],
         };
         set_replica_policy(&mut replica, &old_policy);
         fs::write(root.join("secret.txt"), b"secret").unwrap();
@@ -5185,6 +5202,7 @@ mod tests {
         replica.root_identity = workspace::current_root_identity(&root);
         let policy = Policy {
             excludes: vec!["excluded/".into()],
+            only: vec![],
         };
         crate::ownership::reset_sweep_reads();
         let scan = scan_now(&replica, &Manifest::empty(), &policy);
@@ -5259,7 +5277,7 @@ mod tests {
             root_identity: workspace::current_root_identity(&root),
             phase: "entries".into(),
             policy: policy.clone(),
-            matcher_digest: crate::model::matcher_digest_for(&[]).unwrap(),
+            matcher_digest: crate::model::matcher_digest_for(&[], &[]).unwrap(),
             claim_id: String::new(),
             replica_id: 0,
             source_manifest: None,
@@ -5328,6 +5346,7 @@ mod tests {
         fs::write(root.join("a/x.log"), b"x").unwrap();
         let policy = Policy {
             excludes: vec!["*.log".into()],
+            only: vec![],
         };
         let mut txn = begin_sweep(&replica, policy, 0, "retained-1", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();
@@ -5477,6 +5496,7 @@ mod tests {
         let replica = adopted_replica(&root, &state, &[]);
         let policy = Policy {
             excludes: vec!["excluded/".into()],
+            only: vec![],
         };
         let mut txn = begin_sweep(&replica, policy, 0, "special-2", "lease").unwrap();
         add_entries(&mut txn, vec![], &replica).unwrap();

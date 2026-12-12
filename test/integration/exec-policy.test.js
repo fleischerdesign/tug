@@ -23,12 +23,13 @@ process.env.TUG_AGENT_STATE_DIR = state;
 fs.mkdirSync(state, { recursive: true });
 after(() => fs.rmSync(base, { recursive: true, force: true }));
 
-function workspaceConfig(name, dir, excludes = []) {
+function workspaceConfig(name, dir, excludes = [], only = []) {
   return {
     name,
     dir,
     hosts: {},
     excludes,
+    only,
     env: {},
     shell: 'bash',
     source: 'file',
@@ -211,6 +212,80 @@ describe('policy-bound exec', { skip: !available && `agent binary not built at $
         assert.equal(completed.state, 'succeeded', completed.error ?? 'background job did not finish');
         assert.equal(completed.stdoutTail, 'BLOB\n');
         assert.equal(fs.readFileSync(path.join(root, 'cache/blob'), 'utf8'), 'BLOB\n');
+      } finally {
+        await registry.cleanup();
+      }
+    } finally {
+      client.close();
+    }
+  });
+
+  test('E5 a background job carries only and leaves outside content untouched', { timeout: 90_000 }, async () => {
+    const workspaceId = 'exec-background-only';
+    const root = rootFor(workspaceId);
+    const source = sourceTree(workspaceId, { 'src/file.txt': 'included\n', 'other/file.txt': 'outside\n' });
+    const owner = 'session:exec-background-only';
+    const config = workspaceConfig(workspaceId, source, [], ['/src']);
+    const client = await connectProcess(binary);
+    try {
+      await runWorkspace(client, config, hostFor(root), {
+        argv: ['true'], sync: 'apply', owner,
+      });
+      assert.equal(fs.readFileSync(path.join(root, 'src/file.txt'), 'utf8'), 'included\n');
+      assert.equal(fs.existsSync(path.join(root, 'other')), false, 'the source outside only is not materialized');
+      fs.writeFileSync(path.join(root, 'local.txt'), 'LOCAL\n');
+      fs.mkdirSync(path.join(root, 'other'), { recursive: true });
+      fs.writeFileSync(path.join(root, 'other/local.txt'), 'OUTSIDE\n');
+
+      const prepared = await prepareBackgroundRun(client, config, hostFor(root), {
+        argv: ['sh', '-c', 'cat src/file.txt && cat local.txt && cat other/local.txt'],
+        sync: 'never',
+        owner,
+      });
+      assert.ok(prepared.pin);
+      assert.deepEqual(prepared.syncPolicy.only, ['/src']);
+
+      const storage = new Map();
+      const ctx = {
+        location: { directory: base },
+        storage: {
+          get: async (key) => storage.get(key),
+          set: async (key, value) => { storage.set(key, value); },
+          remove: async (key) => { storage.delete(key); },
+          scan: async ({ prefix, after }) => ({
+            entries: [...storage]
+              .filter(([key]) => key.startsWith(prefix) && (!after || key > after))
+              .sort(([left], [right]) => left.localeCompare(right))
+              .map(([key, value]) => ({ key, value })),
+          }),
+        },
+        session: { synthetic: async () => ({}) },
+      };
+      const registry = new InProcessJobRegistry(ctx, binary, {
+        connect: async () => connectProcess(binary),
+        start: startExecCommand,
+      });
+      try {
+        const record = await registry.start({
+          config,
+          host: hostFor(root),
+          sessionID: 'ses_exec_background_only',
+          argv: ['sh', '-c', 'cat src/file.txt && cat local.txt && cat other/local.txt'],
+          expectedGeneration: prepared.sync.generation,
+          expectedManifestDigest: prepared.sync.manifestDigest,
+          preferReplica: prepared.sync.replicaId,
+          syncPolicy: prepared.syncPolicy,
+          owner,
+          agentPath: binary,
+        });
+        let completed = record;
+        for (let attempt = 0; attempt < 400 && !TERMINAL.has(completed.state); attempt += 1) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          completed = await registry.status(record.jobId, 'ses_exec_background_only');
+        }
+        assert.equal(completed.state, 'succeeded', completed.error ?? 'background job did not finish');
+        assert.equal(completed.stdoutTail, 'included\nLOCAL\nOUTSIDE\n');
+        assert.equal(fs.readFileSync(path.join(root, 'other/local.txt'), 'utf8'), 'OUTSIDE\n');
       } finally {
         await registry.cleanup();
       }

@@ -45,6 +45,24 @@ derived configuration view and no default `result*` exclusion. A checkout-scoped
 its workspace id from `projectId + root` so existing checkout state remains addressable, but the
 scope itself is stored in the project file.
 
+Host selection is a diagnostic decision, not a scheduler. `host=auto` keeps the hosts that pass
+the project filters, probes them in parallel, and prefers a reachable host with a replica at the
+desired manifest digest, then the largest `replica.rootFreeBytes` (doctor state roots as the
+fallback), then registry order. The one normal
+run scan produces that digest; selection never adds a scan. `doctor` exposes the same filesystem
+facts (`fsType`, `network`, `writable`, free/total) and warns when a state root is on a network
+filesystem where `flock`, `(dev,ino)` identity and the stat cache are unreliable. The warning is
+advisory; there is no new scheduling layer, quota or protocol capability.
+
+A project may be rooted at a repository subtree
+(`source:{kind:"subtree",path:"services/api"}`). The project id hashes the normalized remote and the
+canonical relative path; the effective root is `<toplevel>/<path>`, and excludes, `only`, scan and
+sync use that root. Lookup ascends from the session directory to the git toplevel and takes the
+nearest project file, consulting a human-written binding before the computed identity at each
+directory. The binding is the only way to name an identity that the remote+path rule would not
+produce, and only `tug init --id` writes it. Rooting at a subtree is deliberately different from
+`only`: it moves the managed tree's boundary instead of hiding paths inside the repository root.
+
 ## 3. Invariants
 
 | # | Invariant | Where it is enforced |
@@ -59,7 +77,7 @@ scope itself is stored in the project file.
 | S6 | Bounded eviction | opportunistic at claim time; Tug-created, free, idle replicas `k>=1` only; release refreshes idleness; replica 0 never evicted |
 | S7 | State from liveness | journal+free = STALE, journal+held = SYNCING; a journal alone is not RECOVERY |
 | S8 | Apply-time mtimes | the agent never copies controller mtimes; mtimes only increase per replica |
-| I4 | Excluded paths are never deleted or repaired | compiled policy at plan, commit and point of use; the sweep never enters an excluded directory |
+| I4 | Excluded or non-included paths are never deleted or repaired | compiled policy at plan, commit and point of use; the sweep never enters an excluded or outside-only directory |
 | I5 | Foreign files are deleted only with consent | created-root ownership, adopted M0 consent, or a durable per-matcher grant |
 | I6 | A crash leaves the previous generation or a journaled apply | journal written before apply |
 | I7 | Commands do not inherit the caller's environment | `env_clear` + fixed base + declared vars |
@@ -69,13 +87,13 @@ scope itself is stored in the project file.
 | I11 | Ownership is a name, not an inode | byte-exact managed path; inode only guards a planned delete and the root |
 | A1 | Tug never creates, deletes, renames or evicts an attached root, or any path not named by a write, except its own journaled temp files | attached registration; transfer/exec; remove stages only the state directory |
 | A2 | Every attached operation acts on a root fd whose identity matched the registration; a write re-checks path <-> fd before publishing | `Root::open_checked`, `write.lock` |
-| A3 | The agent never traverses or replaces a symlink; file tools follow an agent-reported, root-contained resolution once | `fsat` walk; `PATH_UNSAFE.resolved` |
+| A3 | The agent never traverses or replaces a symlink; file tools follow an agent-reported resolution once, and a cross-root hop must land in a registered root of the same attachment | `fsat` walk; `PATH_UNSAFE.resolved`/`resolvedRoot` |
 | A4 | An attached overwrite publishes only on the expected digest, an unchanged stat tuple, the same parent directory fd and preservable metadata; otherwise nothing changes | attached `transfer.put` |
-| A5 | Tug writes to one attached root are linearizable | `write.lock` |
-| A6 | Only a human registers, re-accepts or detaches an attached root | `tug attach add/accept/remove` |
-| A7 | Under the native names a session sees exactly one tree: its project's source | plugin route in `src/plugin/route.ts` |
+| A5 | Tug writes to one attachment are linearizable across all its roots | attachment `write.lock` |
+| A6 | Only a human registers, re-accepts or detaches an attached root | `tug attach add/accept/remove, add-root/accept-root/remove-root` |
+| A7 | Under the native names a session sees exactly one tree: its project's source, with named secondary roots addressed as part of it | plugin route in `src/plugin/route.ts` |
 
-A1–A7 are attached-specific. Managed and scratch roots keep their existing `safe_join` and
+Each A1–A7 invariant holds per registered root. Managed and scratch roots keep their existing `safe_join` and
 `safe_directory` walk in 0.18.0; the attached descriptor walk does not replace them.
 
 ## 4. Components
@@ -133,10 +151,10 @@ Both are excellent at what they do, and both create a second contract:
 
 - a bash wrapper cannot stream with backpressure, cannot report structured progress, and needs
   quoted-script tricks for cancellation;
-- rsync excludes must stay byte-for-byte compatible with the manifest matcher, or the plan and the
-  transfer disagree — a class of bug we had to test around. This is why the agent is the single
-  exclude compiler: the controller evaluates the agent's AST instead of maintaining a second
-  matcher.
+- rsync excludes and include prefixes must stay byte-for-byte compatible with the manifest matcher,
+  or the plan and the transfer disagree — a class of bug we had to test around. This is why the
+  agent is the single policy compiler: the controller evaluates the agent's AST instead of
+  maintaining a second matcher.
 
 The agent owns both the file semantics and the process semantics in one place. This costs an
 installed binary per node. That is the trade: one contract instead of three.
@@ -148,9 +166,15 @@ in-memory preview for `mode=plan`.
 
 - The controller claims a replica, then sends its desired manifest. The agent diffs it against the
   replica's last committed manifest. A different replica runs the same flow in parallel.
+- The policy is `{excludes, only}`. A path is managed when no exclude matches and it is inside an
+  include prefix or is an ancestor of one; an empty `only` is the unrestricted tree. Exclusion wins.
+  The controller scans with the agent's AST, so `matches` is exactly "not managed": a path outside
+  the managed set is never written, deleted, repaired or entered. Narrowing `only` drops manifest
+  paths without deleting them; widening reports the existing disk paths as exposed and routes them
+  through the same per-matcher ownership grant as a lifted exclusion.
 - `begin` has three modes: `noop` when the replica already carries the desired digest and policy,
   verifies clean and the ownership set is empty; `known` when the store has the desired manifest
-  (seeded, no entries streamed); `entries` otherwise. Protocol 1.3 has one claim contract; there is
+  (seeded, no entries streamed); `entries` otherwise. Protocol 1.4 has one claim contract; there is
   no old-controller shape.
 - Missing blobs are content-addressed, verified on receipt and published by rename. A transaction
   holds the store shared lock from begin through commit so GC cannot remove what it references.
@@ -193,8 +217,8 @@ in-memory preview for `mode=plan`.
   and never creates a root, state directory, journal or manifest. `adopt:true` scans an unmanaged
   root read-only for an adopt plan and returns M0 with `state:"UNMANAGED"`.
 - Ownership is classified by byte-exact managed path in every transaction. An adopted replica owns
-  its previous manifest and missing paths; a created replica owns its non-excluded area. Anything
-  else that exists is foreign. `sync.plan` returns the foreign set and a canonical digest; an
+  its previous manifest and missing paths; a created replica owns its managed area (the paths inside
+  its excludes and `only` policy). Anything else that exists is foreign. `sync.plan` returns the foreign set and a canonical digest; an
   apply commits only with a durable per-matcher grant when the set needs one. The grant is written
   with the generation, so a crash cannot leave a generation whose ownership is unrecorded.
 - The scan also derives transitions: a desired path whose disk type differs. They share the delete
@@ -243,17 +267,17 @@ artifact read takes the same claim file shared for its lifetime: an exclusive cl
    free replica, else replica 0. `sync.previewBegin` targets that `replicaId`; the preview never
    claims or provisions.
 2. **Approve.** The plan token is
-   `tug-plan-v2:` + SHA-256 of canonical
-   `{workspaceId, hostIdentity, root, excludes: sorted-unique, matcherDigest, foreignDigest,
-   desiredManifestDigest}`. `matcherDigest` is the agent-compiled AST digest. `foreignDigest` is the
+   `tug-plan-v3:` + SHA-256 of canonical
+   `{workspaceId, hostIdentity, root, excludes: sorted-unique, only: sorted-unique, matcherDigest,
+   foreignDigest, desiredManifestDigest}`. `matcherDigest` is the agent-compiled AST digest. `foreignDigest` is the
    plan's ownership set. An apply rescans and compares it, re-previews the ownership set before
    claiming and refuses a different set after the real plan.
 3. **Claim.** A standalone sync opens the workspace, acquires one claim and releases it in
    `finally`. A run opens once, acquires one claim, and passes the same claim through sync and
    execution; the claim is released after the job reaches terminal or on any failure. Every claim
-   carries the compiled matcher and its raw excludes; there is no contract switch.
+   carries the compiled matcher and its raw excludes and `only`; there is no contract switch.
 4. **Sync.** `sync.begin` sends `claimId`, `desiredManifestDigest`, `matcherDigest` and the same
-   excludes. `noop` returns no transaction only when the ownership set is empty,
+   excludes and `only`. `noop` returns no transaction only when the ownership set is empty,
    `known` skips entries and plans/commits from the store, and `entries` streams the manifest.
    `sync.plan` returns `foreign`, `ownershipRequired` and `foreignDigest`. An apply without a grant
    stops with `OWNERSHIP_REQUIRED` and the list; `grantOwnership` sends the digest that the plan
@@ -267,7 +291,7 @@ artifact read takes the same claim file shared for its lifetime: an exclusive cl
    `SYNC_REQUIRED` because the controller has no source at that point. The agent establishes the invariant (verify, repair, sweep) before an exec only while no invariant
    was established under that claim yet (`ever_synced`); after a commit, no-op or first exec, a
    later exec verifies/repairs without sweeping and keeps the previous command's output. Verify,
-   repair and capture filter the committed manifest by the claim's excludes. `exec.start` returns
+   repair and capture filter the committed manifest by the claim's policy (excludes and `only`). `exec.start` returns
    the number of restored paths as `repaired` and any retained sweep paths as `sweepSkipped`. The
    `sync.begin` is
    `verifyOnly:true` for the no-source
@@ -287,7 +311,22 @@ An attached workspace uses the same `exec.start` with no claim. The agent opens 
 `cwd` by fd, changes the child directory with `fchdir`, sets `PWD` to the root-relative `cwd`,
 keeps `attach.lock` shared until the job is terminal and passes only the declared environment.
 The controller wrapper routes native `shell` by `workdir`; a local command needs a `workdir`
-outside the project. One command runs on exactly one host.
+outside the project. It executes `[...shellArgv, command]`, with `shell` as the legacy alias for
+`[shell,"-c"]`; managed `tug_run` keeps its free argv. One command runs on exactly one host.
+
+An attachment may also have named secondary roots. Each is a separate `attached-root` registry
+entry with its own identity; the primary marker is unchanged. The configured name→path set is sent
+on every `workspace.attach@2` and the agent refuses a different set. A path under a secondary root
+routes there for the native file tools and shell `workdir`; the result names host and root, and
+the permission key becomes `tug:<host>/<attachment>@<root>/<rel>`. A symlink may leave one root
+only when its target lands in another registered root of the same attachment; the agent reports
+`PATH_UNSAFE` with `resolved`/`resolvedRoot`, and the wrapper asks with the secondary key before
+following once. The same one-retry rule covers the background shell start, so a cross-root
+`workdir` does not have to fall back to a foreground call. `resolvedRoot` is absent for same-root
+and primary hops. `cwd` stays in the
+primary root. A replaced secondary root is `ROOT_MISMATCH` for that root alone; the attachment's
+`attach.lock` protects every root against remove/remove-root, while `write.lock` is per
+attachment.
 
 
 
@@ -369,9 +408,9 @@ prepared manifest is unprotected after the claim is gone. A plan returns before 
 pins nothing. A `sync:"never"` background job instead does no
 source scan or upload: it reads the current replica list (owner affinity, then MRU), pins that
 committed snapshot without a claim or mutation, and the supervisor materializes it under the
-current excludes on whichever replica it claims. Entries excluded by
-that policy are filtered out of the materialized manifest and never written or deleted; the run
-manifest is the pin minus excludes, and excluded local values survive. The policy applies even
+current policy on whichever replica it claims. Entries outside that policy's managed set are
+filtered out of the materialized manifest and never written or deleted; the run manifest is the pin
+filtered by the policy, and excluded or non-included local values survive. The policy applies even
 when the job lands on the pinned replica itself; foreground `sync:"never"` passes the same policy
 before exec (and on a never-synced empty manifest, skips materialization without sending an empty
 expected digest). Foreground `never` on an old-agent adopted workspace uses `verifyOnly` so an
@@ -389,11 +428,16 @@ expected manifest to `startExecCommand`, which acquires a claim (preferring the 
 materializes the expected manifest with `ensureReplica` when needed, and releases the claim after
 the job is terminal. The supervisor unpins on the same connection once `exec.start` has resolved;
 start failure, queued cancellation, shutdown and the retry deadline also unpin. Unpin cannot change
-the job outcome. A protocol-3 supervisor is structurally recognised but gets no new
-work: the plugin requests a cooperative drain once, runs in-process and releases the pin until the
-old supervisor exits, and never grace-interrupts its jobs. A dead recognised lock is cleared and
-replaced by the current protocol. Supervisor protocol 4 is the current one; the known set is
-`{3, 4}`. Only protocol 4 is admitted for new work.
+the job outcome. A protocol-4 supervisor is a 0.19 supervisor: it is structurally recognised,
+gets no new work, and the plugin requests a cooperative drain once, runs in-process and releases
+the pin until the old supervisor exits; its jobs are never grace-interrupted. A background job is tracked for the lifetime of its supervisor. Work that must outlive an
+OpenChamber restart belongs in a detached process (`systemd-run --user` or `setsid nohup … >log`),
+outside Tug tracking; its log can be read afterwards with the native read/download tools. Tug
+deliberately provides no job id, cancellation or terminal state for detached work.
+
+A dead recognised
+lock is cleared and replaced by the current protocol. Supervisor protocol 5 is the current one;
+the known set is `{4, 5}`. Only protocol 5 is admitted for new work; 3 and 6 are not recognised.
 
 Rollback note: a 0.14 build cannot read a protocol-3 or protocol-4 lock, so its `readLock` returns null and its
 acquire path cannot clear a stale one. After a crash followed by a downgrade, an operator must
@@ -425,6 +469,31 @@ one warning note read from the plugin's `routing.json` under the state root. The
 checked against the latest OpenChamber bundled OpenCode server by `.github/workflows/contract.yml`
 daily, on dispatch and before a release publishes; a missing tool, field, output shape or plugin API
 fails the job by name.
+
+### Tool surface (0.20.0)
+
+`src/plugin/surface.ts` is the single source of truth for whether a tool may run in a context and,
+when it may not, which stable code and alternative apply. Its rows are
+`(tool, rootKind, target, hostAllow, capability) -> ok | refused(code, alternative)`:
+
+- `rootKind` is `managed`, `attached`, `scratch`, `projectless` or `attached-root`
+  (secondary attached roots, Slice 4).
+- `target` is `workspace`, `scratch` or `-` for a tool without that parameter.
+- `hostAllow` is the result of the operation's host allowlist, or `-` when the tool does not ask.
+- `capability` is whether the optional `workspace.attach@2` capability is present, or `-`.
+
+The table generates four consumers: the runtime refusal where the decision is plugin-level, the
+complete `tug_status.surface` list (stably sorted, additive in the tool result and `tug status
+--json`), the appended description line for every Tug tool, and the attached-session instruction.
+Only an attached project gets an instruction; a managed session is the default and gets none. The
+attached instruction is generated from the rows and names every attached deviation, so a row
+cannot be added without the session text carrying it. Refusals whose source is the agent or the
+native route stay where they are; the row declares the observed code and the drift test compares
+it.
+
+Every later 0.20 slice that adds a tool or context adds its rows and its drift coverage in the same
+change. A surface refusal in a tool handler outside this table is a bug. The external native-tool
+contract remains `.github/workflows/contract.yml`; the table does not replace it.
 
 ## 8. Errors and recovery
 

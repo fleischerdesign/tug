@@ -38,7 +38,15 @@ root. Nothing is written to the repository.
 | `hosts.<alias>.replicaIdleHours` | integer | optional idle eviction age for derived replicas, 1–8760, default 168 (7 days) |
 
 Tags are how an agent selects a machine without a UI choice: `tug_hosts` lists them, and
-`tug_run` accepts `host: "auto"` plus required tags. They describe capability; they are not
+`tug_run` accepts `host: "auto"` plus required tags. `auto` first keeps only hosts that pass
+`requires`/`allow`/`tags`, then probes them in parallel (5 s each), prefers a reachable host with a
+replica at the desired manifest digest, then the largest `replica.rootFreeBytes` at the workspace
+root (doctor state-root facts as fallback), then registry order.
+`tug_hosts` reports the live `reachable`/`reason`/`agent`/`state`/`space` facts and the same
+`selected` rule; `tug hosts --probe` shows the same values without changing the registry-only
+default. A state root on `nfs`, `nfs4`, `cifs`, `smb`, `9p`, `fuse.sshfs` or `afpfs` produces a
+`STATE_FS_NETWORK` warning in `doctor`; it is advisory. See
+[ADR-0018](adr/0018-host-auto-derives-from-facts.md). Tags describe capability; they are not
 authorization. `allow` is controller-side policy: a host can be scratch-only or transfer-only
 without becoming a sync target. The operations are independent: `workspace` covers sync, status and
 workspace execution; `scratch` covers scratch execution/status; `transfer` covers upload and
@@ -129,14 +137,37 @@ A host registry entry may expose named attached trees:
   "worker": {
     "ssh": "user@worker",
     "allow": ["workspace", "transfer", "attach"],
-    "attachments": { "aosp": { "root": "/srv/aosp" } }
+    "attachments": {
+      "aosp": {
+        "root": "/srv/aosp",
+        "roots": { "out": "/fast/aosp-out", "ccache": "/fast/ccache" }
+      }
+    }
   }
 }
 ```
 
-The root is absolute and remote. `tug attach add <host> <name> <root>` records it and registers
-the root with the agent; `tug attach accept` re-accepts an identity mismatch with the consent
-digest; `tug attach remove` unregisters the state and the name, never the root.
+The primary `root` and every secondary `roots.<name>` are absolute and remote. `tug attach add
+<host> <name> <root>` records the primary; `tug attach add-root <host> <name> <root-name> <root>`
+records one secondary. Each root is a separate agent registration with its own identity, and
+`tug attach accept-root <host> <name> <root-name> --digest <consentDigest>` re-accepts only that
+root. `tug attach remove-root <host> <name> <root-name>` removes only the registration. `tug attach
+remove <host> <name>` removes the secondary registrations first and then the attachment; none of
+these commands touches a remote root. `tug attach list` prints the primary and every secondary as
+`<alias>:<attachment> <root>` and `<alias>:<attachment>@<root-name> <root>`.
+
+The name set is the source of truth: `workspace.attach@2` sends the configured names and paths and
+the agent refuses a set that differs from its registry, never merging it. A project with configured
+secondary roots needs an agent that advertises `workspace.attach@2`; a 1.4 agent that advertises
+only `@1` is used for the primary root but refuses secondary roots with `UNSUPPORTED_CAPABILITY`.
+Upgrading the agent does not change a primary-only project's `attached.json`, approvals or routing.
+
+Secondary roots are registered human-only, like the primary. Each must be a real directory and
+must not overlap any managed, scratch or attached registration (equality, parent/child or a
+sibling root of the same attachment): the registration is `WORKSPACE_ROOT_CONFLICT`. A replaced or
+renamed secondary root reports `ROOT_MISMATCH` for that root alone; operations on the primary and
+other roots keep working. `attach.lock` on the attachment protects every root against a concurrent
+remove/remove-root; `write.lock` is per attachment.
 
 A project selects one attached tree instead of managed host roots. The values below are examples only, not product defaults: `env.PATH` and the `rg`/`find` search clauses describe one project's choice, and Tug ships no built-in tools or PATH value.
 
@@ -177,7 +208,15 @@ returns the partial result instead of an error. Results are in traversal order, 
 mtime order. A 0 exit is not required after a cancellation.
 
 `tug status` does not report local files shadowed by the attached tree. Paths under D still route
-to the attachment; the omission is reporting-only. The native `patch` tool is refused for remote
+to the attachment; the omission is reporting-only. A path under a configured secondary root routes
+to that root, and every result names both host and root. The permission key is
+`tug:<alias>/<attachment>/<rel>` for the primary root and
+`tug:<alias>/<attachment>@<root>/<rel>` for a secondary root; the root itself is `.`. A symlink
+that leaves one root is followed only when it lands in another registered root of the same
+attachment: the agent reports `PATH_UNSAFE` with `resolved` and `resolvedRoot`, and the wrapper
+asks again with the secondary key before following exactly once. A symlink to any other place stays
+`PATH_UNSAFE` without `resolved`. `resolvedRoot` is absent for a same-root resolution and for the
+primary root, so a primary-only path payload is unchanged. The native `patch` tool is refused for remote
 paths; use `write`/`edit` or the shell.
 
 A session lookup or config failure fails closed only when the project source is attached, or when
@@ -189,6 +228,13 @@ In an attached project `tug_read`, `tug_write`, `tug_download` and `tug_fetch` w
 `target:"workspace"` executes there. `tug_sync` and `tug_recover` are refused. A native `shell`
 with `background:true` starts an attached background job and returns its id; fetch the output with
 `tug_job_status`.
+
+The plugin's tool surface table (`src/plugin/surface.ts`) is the authoritative list of which tool
+is allowed in which root, target, host-allowlist and capability context, and of the stable code and
+alternative when it is refused. `tug_status.surface` returns the complete, stably sorted table;
+`tug status --json` includes the same field. The attached-session instruction, the tool description
+summary lines and the plugin-level refusals are generated from those rows. A later slice adds its
+rows there, not as a new handler-local refusal.
 
 ### AOSP build tree (example)
 
@@ -276,11 +322,13 @@ is the explicit opt-in to one shared replica id across checkouts. An existing ex
 preserved; a later panel save cannot silently switch it. The panel's save path creates the project
 file when it is missing.
 
-`tug init --host <existing-alias>` (without `--ssh`/`--node`), `--requires`, `--from` and
-`--excludes` are the self-init form. It selects from the existing host registry, writes no
-`hosts.json` and never adopts a replica. The `tug_init` tool exposes the same selection as
-`requires`, `hosts`, `excludes` and `from`; it has no `ssh`/`node`/`root`/`name`/`scope`/`force`/
-`directory` property.
+`tug init --host <existing-alias>` (without `--ssh`/`--node`), `--requires`, `--from`,
+`--excludes`, `--only`, `--subtree` and `--id` are the self-init form. It selects from the existing
+host registry, writes no `hosts.json` and never adopts a replica. `--subtree` roots the project at a
+repository-relative directory; `--id` binds an explicit 32-hex project identity (both are described
+below). The `tug_init` tool exposes the same selection as `requires`, `hosts`, `excludes`, `only`,
+`from` and `subtree`; it has no `ssh`/`node`/`root`/`name`/`scope`/`force`/`directory`/`id`
+property.
 
 ```json
 {
@@ -303,9 +351,21 @@ file when it is missing.
 | `hosts` | string[] | optional allowlist; omitted means every host in the registry |
 | `requires` | string[] | optional capabilities; a host must carry every listed tag |
 | `roots` | object | optional per-host replica roots; under `checkout` scope each value is a **base** and the checkout workspace id is appended |
-| `excludes` | string[] | baseline rsync-compatible patterns |
+| `excludes` | string[] | baseline rsync-compatible patterns, relative to the workspace root |
+| `only` | string[] | optional anchored include prefixes, relative to the workspace root |
 | `env` | object | environment variables passed to remote commands |
-| `shell` | string | `bash`, `sh`, `dash` or `zsh` |
+| `shell` | string | legacy alias: `bash`, `sh`, `dash` or `zsh`; maps to `shellArgv` as `[shell,"-c"]` |
+| `shellArgv` | string[] | argv prefix for the attached native `shell`; default `["bash","-c"]`; mutually exclusive with `shell` |
+| `source` | object | optional `{kind:"attached",…}` or `{kind:"subtree",path}` source; absent means the repository root |
+
+`shellArgv` is the argv prefix used by the attached native `shell`: the command is appended as the
+last argument, so `["bash","-lc"]` runs `bash -lc <command>`. The array must have at least one
+element; the first element must be non-empty, every element must be a string without NUL, and later
+empty arguments are allowed. `shell` and `shellArgv` are mutually exclusive; the legacy `shell`
+value maps to `[shell,"-c"]`, and neither key means `["bash","-c"]`. `tug init` continues to write
+`shell`, so an untouched project file stays byte-identical. Managed `tug_run`/`tug exec` keep their
+free `argv`; `shellArgv` applies only to the attached native shell and is carried into that
+command's permission metadata. See [ADR-0019](adr/0019-shell-argv-prefix.md).
 
 Host selection is the intersection of the two optional filters:
 
@@ -346,11 +406,69 @@ the same repository do not share settings, and identical relative URLs can colli
 `origin` changes the settings identity; a move with the same `origin` keeps the settings but not the
 checkout-scoped workspace id.
 
+### Repository subtree sources
+
+A project may select a subtree of its repository instead of the toplevel:
+
+```json
+{
+  "version": 1,
+  "name": "api",
+  "scope": "checkout",
+  "source": { "kind": "subtree", "path": "services/api" },
+  "excludes": ["target/"],
+  "env": {},
+  "shell": "bash"
+}
+```
+
+The effective workspace root, `dir`, is `<toplevel>/<path>`; excludes, `only`, scanning, status,
+sync and relative tool paths are all relative to that root. `source.path` must be relative to the
+git toplevel, non-empty, and use canonical POSIX spelling: no leading or trailing `/`, no `.`, `..`
+or empty segment, no backslash. It must name an existing directory when the project is loaded, and its real path must stay inside
+the repository; a symlink that escapes the toplevel is refused.
+`source.kind` is a discriminator: `subtree` and `attached` cannot be combined, and an unknown kind,
+an empty path or a file is `config-invalid`. A subtree project requires a git checkout; without one
+`tug init --subtree` is refused and loading such a project is `config-invalid`.
+
+The identity is `H(remote || "\0" || subpath)`, where `remote` is the normalized origin URL
+without `.git` and `subpath` is the canonical POSIX path below the toplevel. Without a git remote it
+is `H(realpath(<toplevel>/<path>))`. A project without `source` keeps the previous identity
+`H(remote)` or `H(realpath)`; existing project files and ids are unchanged. The workspace id still
+adds the canonical root, so two worktrees of the same repository share the project file but get
+different checkout-scoped ids and replica pools. `scope: "name"` shares the workspace id as before.
+
+Lookup walks upward from the session directory to the git toplevel, inclusive. At each directory it
+checks, in order:
+
+1. an explicit human binding at `<configDir>/bindings/<sha256(realpath)>` with content
+   `{"version":1,"projectId":"<32hex>"}`;
+2. the computed id for that directory (`H(remote)` at the toplevel, `H(remote || "\0" || subpath)`
+   below it, or `H(realpath)` without a remote).
+
+The nearest directory with an existing project file wins. A session in the repository root therefore
+finds the root project, a session in `services/api/src` finds a project rooted at `services/api`, and
+a session in a sibling subtree does not find it. Without git there is no upward search: only the
+exact directory is checked, first with its binding and then with `H(realpath)`.
+
+`tug init --subtree <path>` resolves the path against the git toplevel (not the current directory)
+and creates the subtree project. `tug init --id <32hex>` writes the binding and uses that identity
+instead of the computed one; it is the only writer of `bindings/` and never writes into the
+repository. An explicit id that would shadow an existing computed project or a different binding is
+refused with `config-invalid`; no file is overwritten silently. `--subtree` and `--id` cannot be
+combined with `--attach`, `--from` or the host-registration form (`--ssh`/`--node` and related
+flags); the CLI reports `usage`. The `tug_init` tool has `subtree` but no `id`, so binding an
+arbitrary identity stays a human decision.
+
+Subtree and `only` are different tools: a subtree **re-roots** the tree, so `../shared` outside it is
+not reachable, while `only` keeps the repository layout and hides prefixes inside the managed root.
+
 ### Self-init and recovery
 
-`tug_init` (and `tug init` with an existing alias, or `--from`/`--requires`/`--excludes`) creates
-the missing project file from the local host registry. It never writes the repository, never
-changes `hosts.json` and never adopts an unmanaged replica. The sources are, in order:
+`tug_init` (and `tug init` with an existing alias, or
+`--from`/`--requires`/`--excludes`/`--subtree`) creates the missing project file from the local
+host registry. It never writes the repository, never changes `hosts.json` and never adopts an
+unmanaged replica. The sources are, in order:
 
 1. `from`: a previous remote URL or a 32-hex project id. Its settings are copied to the new project
    id; the source is never moved or deleted. A name-scoped source is refused by the tool; the CLI
@@ -361,8 +479,12 @@ changes `hosts.json` and never adopts an unmanaged replica. The sources are, in 
 3. A fresh project. It is created only with an explicit `excludes` list (`[]` is allowed); Tug
    never invents a default.
 
-The new file is always `scope: "checkout"`, named from the checkout directory, and carries no
-`roots` or `rootBase`. A copied project keeps its requirements, host filter, excludes, environment
+A `--subtree` creation follows the fresh path and additionally writes `source:{kind:"subtree",
+path}` and roots the project at that subtree. `--id` is the CLI-only explicit identity for the same
+directory; the tool never sets it.
+
+The new file is always `scope: "checkout"`, named from the effective workspace directory, and
+carries no `roots` or `rootBase`. A copied project keeps its requirements, host filter, excludes, environment
 and shell; per-host replica roots belong to the old identity and are not inherited. The host list
 is the explicit `hosts`/`requires` selection when given, otherwise the project follows the whole
 registry. An unknown alias or tag is an error. The create is exclusive: mode `0600`, a temporary
@@ -501,13 +623,48 @@ was synced with. Nothing is guessed from the project type; a plan names generate
 to replicate, and the caller decides.
 
 The agent is the single compiler: the controller asks it for the AST (`policy.compile`), scans
-with a direct port of the agent's evaluator, and binds the plan token (`tug-plan-v2`, including
-`matcherDigest`) to that AST. The agent recompiles the raw excludes at `sync.begin` and refuses a
-different digest as `POLICY_MISMATCH` before any journal. There is no controller-side matcher in
-protocol 1.3.
+with a direct port of the agent's evaluator, and binds the plan token (`tug-plan-v3`, including
+`matcherDigest` and `only`) to that AST. The agent recompiles the raw excludes and include prefixes
+at `sync.begin` and refuses a different digest as `POLICY_MISMATCH` before any journal. There is no
+controller-side matcher in protocol 1.4.
 
 Patterns are compiled before `tug init` or a panel save writes the project. An invalid exclusion
 is refused instead of producing a configuration the tools reject on the next read.
+
+## Include only
+
+`only` narrows a managed workspace to a list of anchored, literal path prefixes:
+
+```json
+{"excludes": ["target/"], "only": ["/services/api", "/docs/public"]}
+```
+
+| Prefix | Manages |
+|---|---|
+| `/services/api` | `services/api` itself, everything below it, and its ancestors (`services`) |
+| `/docs/public/` | the same, with the trailing slash ignored |
+| `/資料/ログ` | byte-exact UTF-8; `é` composed and decomposed are different prefixes |
+
+Each prefix starts with `/`; a trailing `/` is stripped. `.`, `..`, empty segments, NUL and the
+glob characters `*`, `?`, `[`, `]`, `\` are refused, and `/` alone is refused: an empty `only`
+means the unrestricted tree. Entries are validated before a project is written, then deduplicated
+and sorted by UTF-8 bytes. At most 4096 prefixes are accepted; each is limited to 64 segments and
+4096 bytes. `tug init --only /services/api,/docs/public` writes the list; the project file
+round-trips it unchanged.
+
+A path is replicated only when it is inside a prefix or is an ancestor of one, and no exclude
+matches it. Excludes always win, so `{"only": ["/services/api"], "excludes": ["secret/"]}` keeps
+`services/api/secret` on the host and out of the replica. A path outside `only` is treated like an
+excluded path: it is never written, deleted, repaired or entered, and it is not reported as
+foreign.
+
+Narrowing `only` behaves like adding an exclude: paths that leave the managed set are dropped from
+the replica manifest but are **not** deleted, and a later scan does not enter them. Widening it
+exposes the local paths that already exist on the replica; the plan reports them in `metrics.exposed`
+and in the foreign list as `overwrite`, and the apply needs the same ownership grant as a lifted
+exclusion (`grantOwnership`/`tug.own`). A grant is bound to the compiled matcher digest, which
+covers both `excludes` and `only`, so changing the include set retires the old grant. An attached
+project refuses a non-empty `only`, just as it refuses `excludes`.
 
 An excluded path stays out of **every** remote replica, even when it exists in the local checkout.
 That is deliberate: a pattern such as `.env`, `*.pem` or a local secrets directory keeps the file

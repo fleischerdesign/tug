@@ -25,10 +25,12 @@ export interface ClaimOptions {
   readonly verify?: boolean;
   /** Explicit acceptance of an unverifiable root, bound to `prefer`. */
   readonly acceptRoot?: { readonly replicaId: number; readonly consentDigest: string };
-  /** The agent-compiled matcher this claim is bound to. Required by protocol 1.3. */
+  /** The agent-compiled matcher this claim is bound to. Required by protocol 1.4. */
   readonly matcherDigest: string;
   /** The raw excludes behind `matcherDigest`, needed for an exec sweep. */
   readonly excludes: readonly string[];
+  /** The raw include prefixes behind `matcherDigest`, needed for an exec sweep. */
+  readonly only: readonly string[];
   readonly signal?: AbortSignal;
 }
 
@@ -125,7 +127,7 @@ function poolExhausted(error: AgentError): AgentError {
   );
 }
 
-/** Acquire one replica claim. Protocol 1.3 has one contract: the claim carries its matcher. */
+/** Acquire one replica claim. Protocol 1.4 has one contract: the claim carries its matcher. */
 export async function acquireClaim(client: AgentClient, options: ClaimOptions): Promise<ReplicaClaim> {
   throwIfAborted(options.signal);
   if (options.matcherDigest === undefined) {
@@ -146,6 +148,7 @@ export async function acquireClaim(client: AgentClient, options: ClaimOptions): 
       ...(options.acceptRoot === undefined ? {} : { acceptRoot: options.acceptRoot }),
       matcherDigest: options.matcherDigest,
       excludes: options.excludes,
+      only: options.only ?? [],
     })) as {
       claimId: string;
       replicaId: number;

@@ -114,8 +114,20 @@ export function routePath(input) {
     }
     value = expandHome(value, home);
     const directory = normalizeAbsolute(input.directory);
-    const root = normalizeAbsolute(input.root);
+    const root = normalizeAbsolute(expandHome(input.root, home));
     const absolute = normalizeAbsolute(path.isAbsolute(value) ? value : path.join(directory, value));
+    // Overlap is refused at registration, so one named root owns this path; the primary root keeps
+    // the 0.19 spelling and its byte-identical permission keys.
+    for (const [rootName, rootPath] of Object.entries(input.roots ?? {})) {
+        const secondary = normalizeAbsolute(expandHome(rootPath, home));
+        if (isUnder(absolute, secondary)) {
+            const relative = relativeTo(absolute, secondary);
+            if (metadataMatch(relative, input.metadata ?? METADATA_EXCEPTIONS)) {
+                return { target: 'local', path: path.join(directory, relative) };
+            }
+            return { target: 'remote', root: rootName, relative, path: absolute };
+        }
+    }
     if (isUnder(absolute, root) || isUnder(absolute, directory)) {
         const relative = isUnder(absolute, root) ? relativeTo(absolute, root) : relativeTo(absolute, directory);
         if (metadataMatch(relative, input.metadata ?? METADATA_EXCEPTIONS)) {

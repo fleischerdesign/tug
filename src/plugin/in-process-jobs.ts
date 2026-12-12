@@ -29,6 +29,8 @@ export interface StartJobInput {
   workspaceId?: string;
   attachment?: string;
   attachedRoot?: string;
+  attachedRootName?: string;
+  attachedRoots?: Record<string, string>;
   sessionID: string;
   argv: string[];
   cwd?: string;

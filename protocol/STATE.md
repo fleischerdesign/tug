@@ -99,19 +99,30 @@ ABSENT ──preview──▶ ABSENT (no state, no journal)
 
 ## Attached
 
-An attached id has one durable marker, `attached.json`, and two locks.
+An attachment has one primary durable marker, `attached.json`, and zero or more named secondary
+markers `<workspaceId>@<name>/attached.json`. All of them use the same schema with
+`kind:"attached"` or `kind:"attached-root"`. The attachment directory holds `attach.lock`,
+`write.lock` and `pending/`; secondary directories hold only their marker.
 
 ```
 UNREGISTERED --attach register:true--> ATTACHED
-ATTACHED --remove(attach.lock exclusive)--> .remove-<id>@<stamp> --delete--> UNREGISTERED
-ATTACHED --root identity mismatch--> ROOT_MISMATCH (reaccept only for Unverifiable/Replaced)
-ATTACHED --root replaced/missing--> ROOT_MISMATCH (never re-accepted when missing)
+ATTACHED --attach rootName register:true--> ATTACHED + ROOT(name)
+ROOT(name) --root identity mismatch--> ROOT_MISMATCH (reaccept only for Unverifiable/Replaced)
+ATTACHED --remove rootName(attach.lock exclusive)--> ROOT(name) removed
+ATTACHED --remove(attach.lock exclusive)--> remove children, then .remove-<id>@<stamp> --delete--> UNREGISTERED
 ```
 
 `ATTACHED` has no generation, manifest, claim, journal, replica or store. `attach.lock` is shared
-by every exec and transfer until terminal; remove is the exclusive non-blocking holder. `write.lock`
-serializes publications. `pending/<owner>-<stream>.json` is the crash journal; replay takes `attach.lock` exclusively and never touches a live upload's temp. An attached root is never
-created, moved or deleted; remove stages only the state directory.
+by every exec and transfer on every root until terminal; remove and remove-root are the exclusive
+non-blocking holders. `write.lock` serializes publications for the whole attachment. Each root is
+opened with `Root::open_checked` against its own identity; a replaced secondary root reports
+`ROOT_MISMATCH` for that root while the primary root keeps serving. `pending/<owner>-<stream>.json`
+carries an optional `root` name; replay takes `attach.lock` exclusively and never touches a live
+upload's temp. `tug attach add-root` confirms only the new root and requires the primary identity to
+compare `Same`/`Renumbered`; `accept-root` uses the consent digest for that secondary state path.
+The root guard, overlap reservation and `WORKSPACE_ROOT_CONFLICT` apply to every registry entry, so
+a managed or attached root inside another root is refused. An attached root is never created,
+moved or deleted; remove stages only state directories, children first.
 
 ## Ownership
 
@@ -126,7 +137,9 @@ desired path        page type differs from disk -> transition (delete pass), nev
 
 
 - `state.json` carries `origin`, `ownership`, `policy` and `rootIdentity`; a legacy state without
-  them is `adopted` with no grant and no policy. `rootIdentity` is `{dev, ino, birthNs?}`. Its
+  them is `adopted` with no grant and no policy. `policy` is `{excludes, only?, matcherDigest}`;
+  an empty `only` is omitted so a pre-1.4 state stays byte-identical. `rootIdentity` is
+  `{dev, ino, birthNs?}`. Its
   comparison classes are `Same` (dev+ino equal; birth equal or at least one absent), `Renumbered`
   (same ino and equal recorded births, different dev; accepted automatically and the next commit
   records the new dev), `Unverifiable` (retained with `reaccept:true` and a `consentDigest`) and
@@ -139,18 +152,22 @@ desired path        page type differs from disk -> transition (delete pass), nev
   `birthNs` is a nanosecond epoch value above JavaScript's safe
   integer range; a tool that reads `state.json` must not round-trip it through a JS number.
 - A grant is durable per compiled matcher digest and valid only while the root identity compares
-  `Same` or `Renumbered`. It is written with the generation in one state write.
+  `Same` or `Renumbered`. The digest covers excludes and `only`, so changing either policy retires
+  the grant. It is written with the generation in one state write.
 - `adopt=true` consents to M0. The first sync removes M0 minus M_new as owned paths. Anything that
   appears after M0 is foreign.
-- Removing an exclusion that would write over an existing path needs a grant on every origin. A
-  missing `state.policy` with a changed or absent policy digest is conservative until one commit
-  stores the policy.
+- Removing an exclusion or adding an include prefix that would write over an existing path needs
+  a grant on every origin. A missing `state.policy` with a changed or absent policy digest is
+  conservative until one commit stores the policy. Narrowing `only` behaves like a new exclusion:
+  the path leaves the manifest but is not deleted, and the scan never enters it. Widening `only`
+  makes an existing disk path managed again and is reported through the exposed list and the same
+  grant path.
 - The ownership digest is SHA-256 over `action\0type\0path\n`, sorted by path bytes.
-- Every protocol 1.3 transaction classifies and sweeps; there is no plain or lease contract. A sync
+- Every protocol 1.4 transaction classifies and sweeps; there is no plain or lease contract. A sync
   sweeps at plan/commit, at a no-op `sync.begin`, and at `exec.start` only until the invariant was
   first established under that claim; after that the claim is marked `ever_synced` and later execs
   verify/repair only, so a second command keeps the first command's output. Verify/repair and
-  capture use the committed manifest filtered by the claim's excludes.
+  capture use the committed manifest filtered by the claim's managed set (`excludes` and `only`).
 - The scan derives `transitions`: a desired path whose disk type differs. They are applied by the
   same delete pass as managed deletes and ownership entries, are not part of `changes` or the
   foreign digest, and never bump the generation.
@@ -376,16 +393,18 @@ FREE ──flock(LOCK_EX|LOCK_NB)──▶ HELD ──release/connection lost─
 ```
 
 - The flock is the authority; `claim.json` is advisory metadata. A leftover file is never ownership.
-- Protocol 1.3 has one claim contract. `replica.claim` requires the compiled `matcherDigest` and
-  the raw `excludes`; the claim is bound to both and stores the policy. A claim sweeps at
+- Protocol 1.4 has one claim contract. `replica.claim` requires the compiled `matcherDigest`, the
+  raw `excludes` and the optional `only`; the claim is bound to all three and stores the policy. A
+  claim sweeps at
   plan/commit, at a no-op `sync.begin`, and at `exec.start` when no invariant was established under
   the claim yet (`ever_synced` is false). If an invariant was established and a command then clears
   `synced`, a later exec verifies/repairs without sweeping; `ever_synced` is never cleared by an
   exec or abort. There is no `contract` parameter and no fallback claim. `leaseId`, `preserve`,
   `deleteManaged`, `policy.preserve`, `policy.deleteManaged` and `contract` are `INVALID_REQUEST`
   on `replica.claim`, `sync.begin`, `exec.start` and `sync.previewBegin`; `sync.recover` and
-  `sync.abort` keep `leaseId` as the recovery-lock handle only. The `policy` object has exactly one
-  key, `excludes`; every other key, known or unknown, is `INVALID_REQUEST` on those four methods.
+  `sync.abort` keep `leaseId` as the recovery-lock handle only. The `policy` object has exactly two
+  keys, `excludes` and optional `only`; every other key, known or unknown, is `INVALID_REQUEST` on
+  those four methods.
 - `workspace.lease` is not a sync credential. It is the admin/recovery lock used by `sync.recover`
   and `sync.abort` on an orphan journal, requires `recovery:true` and its `txnId`, and claims
   replica 0 on `lease.lock`.
@@ -512,7 +531,8 @@ BEGIN ──entries│known──▶ PLANNED ──blobs──▶ TRANSFERRING �
 ```
 
 - `BEGIN` records schema 3, the root identity, `baseGeneration`, the owning claim, replica, compiled
-  matcher and policy **before** any file is touched. A journal below schema 3 or without
+  matcher and policy (excludes and `only`, the latter omitted when empty) **before** any file is
+  touched. A journal below schema 3 or without
   `matcherDigest` is `STATE_TOO_OLD`; a newer schema is `STATE_TOO_NEW`. Neither is resumed, wiped
   or deleted. An `applying` journal without `rootIdentity` is `STORE_CORRUPT`. A transaction on one
   replica never blocks a transaction on another.

@@ -44,6 +44,31 @@ Search does not hardcode a tool. `search.grep`, `search.glob` and `search.list` 
 human-edited project configuration provide whole-argv clauses; no clause means the model is told
 to use the shell.
 
+### Secondary roots (0.20.0, Slice 4)
+
+An attachment may expose named secondary roots beside its primary root. Each is a **separate**
+registry entry `<stateRoot>/<attachmentWorkspaceId>@<name>/attached.json` with
+`kind:"attached-root"` and the same schema as the primary marker; the primary `attached.json` stays
+byte-identical. The name and attachment come only from that directory name, split at its single
+`@`. `hosts.json` carries the set as `attachments.<attachment>.roots.<name>`, and
+`workspace.attach@2` sends it; the agent refuses a set that differs from its registry instead of
+merging.
+
+Resolution is root-local except for a symlink whose absolute target lands in another registered
+root of the same attachment. The agent reports `PATH_UNSAFE` with `resolved` and, when that final
+root is not the primary, `resolvedRoot`; the controller asks the secondary permission key and
+retries exactly once with an explicit root. A hop to an unregistered path has no resolution.
+`resolvedRoot` is absent for same-root and primary resolutions, so a primary-only payload stays
+byte-identical. `cwd` remains in the primary root.
+
+Every root is opened with `Root::open_checked` against its own identity and a replaced secondary
+root is `ROOT_MISMATCH` for that root only. The attachment's `attach.lock` covers every root
+against remove/remove-root; `write.lock` is per attachment. Overlap remains the existing
+`WORKSPACE_ROOT_CONFLICT` because each root is an ordinary registry entry. `tug attach
+add-root/accept-root/remove-root` are human-only; add/accept confirm one root and require the
+primary identity to compare `Same`/`Renumbered`, remove-root deletes only the child state, and
+`remove` deletes children first.
+
 ## Consequences
 
 - The agent and controller stay protocol 1.3. An older agent refuses `workspace.attach` with

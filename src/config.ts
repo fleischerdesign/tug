@@ -26,7 +26,7 @@ import type { HostTransport, IrohTransport } from './protocol/transport.js';
 const HOST_REGISTRY_KEYS = new Set(['version', 'hosts']);
 const HOST_ENTRY_KEYS = new Set(['ssh', 'port', 'transport', 'tags', 'allow', 'maxReplicas', 'replicaIdleHours', 'attachments']);
 const IROH_KEYS = new Set(['kind', 'nodeId', 'relay', 'addrs']);
-const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'env', 'shell', 'source', 'search']);
+const PROJECT_KEYS = new Set(['version', 'name', 'scope', 'hosts', 'requires', 'roots', 'rootBase', 'excludes', 'only', 'env', 'shell', 'shellArgv', 'source', 'search']);
 const DEFAULTS_KEYS = new Set(['version', 'directory']);
 const SHELLS = new Set(['bash', 'sh', 'dash', 'zsh']);
 const CONFIG_VERSION = 1;
@@ -41,6 +41,8 @@ export function workspaceLabel(config: Pick<WorkspaceConfig, 'name' | 'label'>):
 
 export interface AttachmentConfig {
   readonly root: string;
+  /** Named secondary roots of this attachment, by root name. */
+  readonly roots?: Readonly<Record<string, string>>;
 }
 
 export type Attachments = Readonly<Record<string, AttachmentConfig>>;
@@ -67,7 +69,7 @@ interface HostTargetEntry {
   readonly allow?: readonly HostOperation[];
   readonly maxReplicas?: number;
   readonly replicaIdleHours?: number;
-  readonly attachments?: Record<string, { root: string }>;
+  readonly attachments?: Record<string, { root: string; roots?: Record<string, string> }>;
 }
 
 function resolveHost(alias: string, entry: HostTargetEntry, root: string): HostConfig {
@@ -99,8 +101,25 @@ export interface ExcludeMatcher {
 }
 
 export type Shell = 'bash' | 'sh' | 'dash' | 'zsh';
+export const DEFAULT_SHELL_ARGV: readonly string[] = ['bash', '-c'];
+
+/** The legacy scalar maps to one argv prefix. */
+export function shellArgvFor(shell: Shell): string[] {
+  return [shell, '-c'];
+}
+
+export function isDefaultShellArgv(value: readonly string[] | undefined): boolean {
+  return value === undefined
+    || (value.length === DEFAULT_SHELL_ARGV.length
+      && value.every((entry, index) => entry === DEFAULT_SHELL_ARGV[index]));
+}
+
 export type HostOperation = 'workspace' | 'scratch' | 'transfer' | 'attach';
 const HOST_OPERATIONS: readonly HostOperation[] = ['workspace', 'scratch', 'transfer', 'attach'];
+
+export type ProjectSource =
+  | { readonly kind: 'attached'; readonly host: string; readonly attachment: string }
+  | { readonly kind: 'subtree'; readonly path: string };
 
 export interface WorkspaceConfig {
   readonly name: string;
@@ -109,13 +128,19 @@ export interface WorkspaceConfig {
   readonly file: string;
   readonly hosts: Readonly<Record<string, HostConfig>>;
   readonly excludes: readonly string[];
+  /** Literal, anchored include prefixes; empty means no include restriction. */
+  readonly only: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly shell: Shell;
+  /** argv prefix; the command is appended as one final argument. */
+  readonly shellArgv?: readonly string[];
   readonly projectId?: string;
   /** Where this effective workspace came from; shown to the model and the panel. */
   readonly source?: 'project' | 'default' | 'scratch';
   /** The attached source selected by this project, when kind is attached. */
   readonly attached?: AttachedProjectSource;
+  /** The repository subpath selected by this project, when kind is subtree. */
+  readonly subtree?: string;
   /** Search argv declared by the human-edited project configuration. */
   readonly search?: SearchConfig;
 }
@@ -148,7 +173,7 @@ export interface SearchConfig {
 
 export interface HostRegistryCommon {
   readonly tags?: string[];
-  readonly attachments?: Record<string, { root: string }>;
+  readonly attachments?: Record<string, { root: string; roots?: Record<string, string> }>;
   readonly allow?: HostOperation[];
   readonly maxReplicas?: number;
   readonly replicaIdleHours?: number;
@@ -184,9 +209,12 @@ export interface ProjectConfigFile {
   /** Base for a host without an explicit root; set only by the one-time state migration. */
   readonly rootBase?: string;
   readonly excludes: string[];
+  /** Literal, anchored include prefixes. Absent and empty are the same unrestricted set. */
+  readonly only?: string[];
   readonly env: Record<string, string>;
-  readonly shell: Shell;
-  readonly source?: { kind: 'attached'; host: string; attachment: string };
+  readonly shell?: Shell;
+  readonly shellArgv?: readonly string[];
+  readonly source?: ProjectSource;
   readonly search?: SearchConfig;
 }
 
@@ -209,6 +237,8 @@ export interface ConfigPaths {
   readonly projectFile: string;
   readonly projectId: string;
   readonly workspaceRoot: string;
+  /** The git toplevel the project was found under; absent outside a checkout. */
+  readonly repositoryRoot?: string;
 }
 
 export interface LoadConfigOptions {
@@ -250,8 +280,14 @@ export interface CreateProjectFromRegistryOptions {
   readonly hosts?: readonly string[];
   /** A fresh project must name its excludes explicitly; `[]` is allowed. */
   readonly excludes?: readonly string[];
+  /** Include prefixes; omitted on a fresh project means the unrestricted set. */
+  readonly only?: readonly string[];
   /** A previous remote URL or a 32-hex project id whose settings are copied. */
   readonly from?: string;
+  /** Repository-relative subpath; the project root is `<toplevel>/<subtree>`. */
+  readonly subtree?: string;
+  /** CLI-only: bind this 32-hex project id instead of the computed identity. */
+  readonly id?: string;
   readonly configDir?: string;
   /** CLI-only: a name-scoped source may be copied with `--force`; the tool never allows it. */
   readonly allowNameScope?: boolean;
@@ -264,12 +300,17 @@ export interface ProjectCreationDescriptor {
   readonly workspaceRoot: string;
   readonly projectFile: string;
   readonly source: 'fresh' | 'equivalent-remote' | 'from';
+  /** The project source written to the project file, when it is not the repository root. */
+  readonly projectSource?: ProjectSource;
+  /** Repository-relative subtree path, duplicated for a readable descriptor. */
+  readonly subtree?: string;
   readonly sourceId?: string;
   readonly scope: 'checkout';
   readonly followsRegistry: boolean;
   readonly hosts: Array<{ alias: string; endpointIdentity: string }>;
   readonly requires: string[];
   readonly excludes: string[];
+  readonly only: string[];
   /** Environment variable names only; values never enter an approval descriptor. */
   readonly envKeys: string[];
   readonly rootBase: null;
@@ -317,16 +358,171 @@ export function configDirOf(options: LoadConfigOptions = {}): string {
 }
 
 export function configPaths(cwd: string = process.cwd(), options: LoadConfigOptions = {}): ConfigPaths {
-  const root = workspaceRoot(cwd);
-  const projectId = projectIdFor(root);
-  const configDir = configDirOf(options);
+  return locateProject(cwd, configDirOf(options));
+}
+
+const BINDING_VERSION = 1;
+const PROJECT_ID = /^[0-9a-f]{32}$/;
+
+function canonicalDirectory(directory: string): string {
+  const absolute = path.resolve(directory);
+  try {
+    return fs.realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+function gitTopLevel(directory: string): string | undefined {
+  try {
+    const root = execFileSync('git', ['-C', path.resolve(directory), 'rev-parse', '--show-toplevel'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (root) return fs.realpathSync(root);
+  } catch {
+    // Not a git checkout, or git is unavailable.
+  }
+  return undefined;
+}
+
+function isWithin(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+/** The repository-relative POSIX subpath, or undefined for the toplevel and paths outside it. */
+function subpathOf(toplevel: string, directory: string): string | undefined {
+  const relative = path.relative(toplevel, directory);
+  if (relative === '') return undefined;
+  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
+  return relative.split(path.sep).join('/');
+}
+
+function normalizedRemote(remote: string): string {
+  return remote.trim().replace(/\.git$/, '');
+}
+
+function hashProjectIdentity(identity: string): string {
+  return crypto.createHash('sha256').update(identity).digest('hex').slice(0, 32);
+}
+
+function projectIdForRemote(remote: string): string {
+  return hashProjectIdentity(normalizedRemote(remote));
+}
+
+function projectIdForSubtree(remote: string, subpath: string): string {
+  return hashProjectIdentity(`${normalizedRemote(remote)}\0${subpath}`);
+}
+
+function projectIdForDirectory(directory: string, toplevel: string, remote: string | undefined): string {
+  if (remote === undefined) return hashProjectIdentity(canonicalDirectory(directory));
+  const subpath = subpathOf(toplevel, directory);
+  return subpath === undefined ? projectIdForRemote(remote) : projectIdForSubtree(remote, subpath);
+}
+
+function bindingFile(configDir: string, directory: string): string {
+  const digest = crypto.createHash('sha256').update(canonicalDirectory(directory)).digest('hex');
+  return path.join(configDir, 'bindings', digest);
+}
+
+function readBinding(configDir: string, directory: string): string | undefined {
+  const file = bindingFile(configDir, directory);
+  if (!fs.existsSync(file)) return undefined;
+  const top = asRecord(readJson(file), 'binding');
+  rejectUnknown(top, new Set(['version', 'projectId']), 'binding');
+  if (top.version !== BINDING_VERSION) {
+    throw new TugError('config-invalid', `binding ${file} must have version ${BINDING_VERSION}`, { file });
+  }
+  const projectId = requireString(top, 'projectId', 'binding');
+  if (!PROJECT_ID.test(projectId)) {
+    throw new TugError('config-invalid', `binding ${file} projectId must be a 32-character lowercase hex id`, { file });
+  }
+  return projectId;
+}
+
+function writeBinding(configDir: string, directory: string, projectId: string): void {
+  writeJson(bindingFile(configDir, directory), { version: BINDING_VERSION, projectId });
+}
+
+/** The source path a project file records, without validating the rest of the file. */
+function projectSubtreePath(projectFile: string): string | undefined {
+  try {
+    const value = JSON.parse(fs.readFileSync(projectFile, 'utf8')) as { source?: { kind?: unknown; path?: unknown } };
+    if (value?.source?.kind !== 'subtree' || typeof value.source.path !== 'string') return undefined;
+    assertSubtreePath(value.source.path);
+    return value.source.path;
+  } catch {
+    // A malformed project file is reported when it is loaded; the path is only a hint here.
+    return undefined;
+  }
+}
+
+function projectLocation(
+  configDir: string,
+  projectId: string,
+  directory: string,
+  toplevel: string | undefined,
+): ConfigPaths {
+  const projectFile = path.join(configDir, 'workspaces', `${projectId}.json`);
+  const subtreePath = projectSubtreePath(projectFile);
+  let workspaceRoot = toplevel ?? canonicalDirectory(directory);
+  if (subtreePath !== undefined) {
+    const root = path.resolve(toplevel ?? directory, ...subtreePath.split('/'));
+    try {
+      workspaceRoot = fs.realpathSync(root);
+    } catch {
+      workspaceRoot = root;
+    }
+  }
   return {
     configDir,
     hostsFile: path.join(configDir, 'hosts.json'),
-    projectFile: path.join(configDir, 'workspaces', `${projectId}.json`),
+    projectFile,
     projectId,
-    workspaceRoot: root,
+    workspaceRoot,
+    ...(toplevel === undefined ? {} : { repositoryRoot: toplevel }),
   };
+}
+
+/** The nearest existing project file from the session directory to the git toplevel. */
+function locateProject(cwd: string, configDir: string): ConfigPaths {
+  const start = canonicalDirectory(cwd);
+  const toplevel = gitTopLevel(start);
+  if (toplevel !== undefined && isWithin(toplevel, start)) {
+    const remote = originRemote(toplevel);
+    let current = start;
+    for (;;) {
+      const binding = readBinding(configDir, current);
+      if (binding !== undefined) {
+        const candidate = projectLocation(configDir, binding, current, toplevel);
+        if (fs.existsSync(candidate.projectFile)) return candidate;
+      }
+      const computed = projectIdForDirectory(current, toplevel, remote);
+      if (computed !== binding) {
+        const candidate = projectLocation(configDir, computed, current, toplevel);
+        if (fs.existsSync(candidate.projectFile)) return candidate;
+      }
+      if (current === toplevel) break;
+      const parent = path.dirname(current);
+      if (parent === current || !isWithin(toplevel, parent)) break;
+      current = parent;
+    }
+    // No project exists yet. `tug init` without --subtree still creates the repository-root
+    // project, as it always has; an explicit binding at exactly this directory wins first.
+    const exact = readBinding(configDir, start);
+    if (exact !== undefined) return projectLocation(configDir, exact, start, toplevel);
+    const root = projectIdForDirectory(toplevel, toplevel, remote);
+    return projectLocation(configDir, root, toplevel, toplevel);
+  }
+  const exact = readBinding(configDir, start);
+  if (exact !== undefined) return projectLocation(configDir, exact, start, undefined);
+  return projectLocation(
+    configDir,
+    projectIdForDirectory(start, start, undefined),
+    start,
+    undefined,
+  );
 }
 
 export function defaultsPath(options: LoadConfigOptions = {}): string {
@@ -431,45 +627,27 @@ export function loadHostsOnlyConfig(directory: string = process.cwd(), options: 
     file: paths.hostsFile,
     hosts,
     excludes: [],
+    only: [],
     env: {},
     shell: 'bash',
+    shellArgv: [...DEFAULT_SHELL_ARGV],
     projectId: paths.projectId,
   };
 }
 
-/** Resolve the project identity. A git remote makes the identity stable across clones
- * and worktrees; a plain directory falls back to its canonical path.
- */
+/** Resolve the repository root; a plain directory keeps its canonical path. */
 function workspaceRoot(cwd: string): string {
-  const absolute = path.resolve(cwd);
-  try {
-    const root = execFileSync('git', ['-C', absolute, 'rev-parse', '--show-toplevel'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    if (root) return fs.realpathSync(root);
-  } catch {
-    // Not a git checkout, or git is unavailable.
+  return gitTopLevel(path.resolve(cwd)) ?? canonicalDirectory(cwd);
+}
+
+/** The repository subtree identity: `H(remote \0 subpath)` or `H(realpath)` without a remote. */
+function subtreeIdentity(toplevel: string, root: string, remote: string | undefined): string {
+  if (remote === undefined) return hashProjectIdentity(canonicalDirectory(root));
+  const subpath = subpathOf(toplevel, canonicalDirectory(root));
+  if (subpath === undefined) {
+    throw new TugError('config-invalid', `subtree root ${root} is not inside ${toplevel}`);
   }
-  try {
-    return fs.realpathSync(absolute);
-  } catch {
-    return absolute;
-  }
-}
-
-function projectIdFor(root: string): string {
-  const remote = originRemote(root);
-  if (remote) return projectIdForRemote(remote);
-  return crypto.createHash('sha256').update(root).digest('hex').slice(0, 32);
-}
-
-function projectIdForRemote(remote: string): string {
-  return hashProjectIdentity(remote.trim());
-}
-
-function hashProjectIdentity(identity: string): string {
-  return crypto.createHash('sha256').update(identity.replace(/\.git$/, '')).digest('hex').slice(0, 32);
+  return projectIdForSubtree(remote, subpath);
 }
 
 function originRemote(root: string): string | undefined {
@@ -516,7 +694,7 @@ function remoteIdentity(remote: string): RemoteIdentity | undefined {
   return { host, path: pathname };
 }
 
-/** Spellings of the same repository that `projectIdFor` hashes to another id. */
+/** Spellings of the same repository that `projectIdForRemote` hashes to another id. */
 function equivalentRemotes(remote: string): string[] {
   const parts = remoteIdentity(remote);
   if (!parts) return [];
@@ -576,14 +754,18 @@ function resolveSourceProject(configDir: string, from: string): { readonly id: s
   });
 }
 
-export function defaultWorkspaceName(cwd: string = process.cwd()): string {
-  const base = path.basename(workspaceRoot(cwd));
+function workspaceBaseName(directory: string): string {
+  const base = path.basename(directory);
   const normalized = base
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^[^a-z0-9]+/, '')
     .replace(/[^a-z0-9]+$/, '');
   return normalized || 'workspace';
+}
+
+export function defaultWorkspaceName(cwd: string = process.cwd()): string {
+  return workspaceBaseName(workspaceRoot(cwd));
 }
 
 export function loadConfig(cwd: string = process.cwd(), options: LoadConfigOptions = {}): WorkspaceConfig {
@@ -604,7 +786,7 @@ export function loadConfigDocuments(
   options: LoadConfigOptions = {},
 ): ConfigDocuments {
   const paths = configPaths(cwd, options);
-  const name = defaultWorkspaceName(paths.workspaceRoot);
+  const name = workspaceBaseName(paths.workspaceRoot);
   const hasProject = fs.existsSync(paths.projectFile);
   if (!hasProject) {
     const legacy = legacyWorkspacePath(paths.workspaceRoot);
@@ -647,7 +829,11 @@ export function saveHostAttachment(
     if (!/^[a-z0-9][a-z0-9._-]*$/.test(attachment)) {
       throw new TugError('config-invalid', `${JSON.stringify(attachment)} is not a valid attachment name`);
     }
-    attachments[attachment] = { root: assertRemoteRoot(root) };
+    const previous = attachments[attachment];
+    attachments[attachment] = {
+      root: assertRemoteRoot(root),
+      ...(previous?.roots === undefined ? {} : { roots: { ...previous.roots } }),
+    };
   }
   const allow = host.allow === undefined
     ? undefined
@@ -685,6 +871,7 @@ export function saveConfigDocuments(
     : parsedProject;
   validateProjectSelection(projectConfig, registry, paths);
   compileExcludes(projectConfig.excludes);
+  normalizeOnly(projectConfig.only ?? [], 'project.only');
   assertNoCrossProjectRemoval(paths, registry);
   writeJson(paths.hostsFile, registry);
   writeJson(paths.projectFile, projectConfig);
@@ -878,12 +1065,14 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
     ...(explicit === null ? {} : { hosts: [...explicit] }),
     roots,
     excludes: [...project.excludes],
+    ...(project.only === undefined ? {} : { only: [...project.only] }),
     env: { ...project.env },
-    shell: project.shell,
+    ...(project.shell === undefined ? {} : { shell: project.shell }),
   };
 
   validateProjectSelection(projectConfig, hosts, paths);
   compileExcludes(projectConfig.excludes);
+  normalizeOnly(projectConfig.only ?? [], 'project.only');
   writeJson(paths.hostsFile, hosts);
   writeJson(paths.projectFile, projectConfig);
   return {
@@ -892,6 +1081,113 @@ export function initProjectConfig(cwd: string, options: InitProjectOptions): Con
     project: projectConfig,
     revision: configRevision(paths),
   };
+}
+
+interface ProjectTarget {
+  readonly paths: ConfigPaths;
+  /** The project file this directory would find without an explicit id or subtree. */
+  readonly computedId: string;
+  readonly computedFile: string;
+  readonly subtree?: string;
+  readonly explicitId?: string;
+}
+
+function assertProjectId(value: string): string {
+  const id = value.trim().toLowerCase();
+  if (!PROJECT_ID.test(id)) {
+    throw new TugError('usage', 'project id must be exactly 32 lowercase hex characters');
+  }
+  return id;
+}
+
+/** Resolve the project file a create targets, before any file is written or read. */
+function createTarget(
+  cwd: string,
+  options: CreateProjectFromRegistryOptions,
+  loadOptions: LoadConfigOptions,
+): ProjectTarget {
+  const contextual = configPaths(cwd, loadOptions);
+  const explicitId = options.id === undefined ? undefined : assertProjectId(options.id);
+  if (options.subtree !== undefined) {
+    if (options.from !== undefined) {
+      throw new TugError('usage', '--subtree cannot be combined with --from');
+    }
+    const toplevel = gitTopLevel(path.resolve(cwd));
+    if (toplevel === undefined) {
+      throw new TugError(
+        'config-invalid',
+        'a subtree project needs a git checkout; --subtree is resolved relative to the repository toplevel',
+      );
+    }
+    const subtree = assertSubtreePath(options.subtree);
+    const root = canonicalDirectory(path.join(toplevel, ...subtree.split('/')));
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(root);
+    } catch {
+      throw new TugError('config-invalid', `subtree ${JSON.stringify(subtree)} does not exist under ${toplevel}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new TugError('config-invalid', `subtree ${JSON.stringify(subtree)} is not a directory`);
+    }
+    if (!isWithin(toplevel, root)) {
+      throw new TugError('config-invalid', `subtree ${JSON.stringify(subtree)} resolves outside the repository`);
+    }
+    const remote = originRemote(toplevel);
+    const computedId = subtreeIdentity(toplevel, root, remote);
+    const projectId = explicitId ?? computedId;
+    return {
+      paths: {
+        configDir: contextual.configDir,
+        hostsFile: contextual.hostsFile,
+        projectFile: path.join(workspacesDir(contextual.configDir), `${projectId}.json`),
+        projectId,
+        workspaceRoot: root,
+        repositoryRoot: toplevel,
+      },
+      computedId,
+      computedFile: path.join(workspacesDir(contextual.configDir), `${computedId}.json`),
+      ...(explicitId === undefined ? {} : { explicitId }),
+      subtree,
+    };
+  }
+  return {
+    paths: explicitId === undefined
+      ? contextual
+      : {
+        ...contextual,
+        projectId: explicitId,
+        projectFile: path.join(workspacesDir(contextual.configDir), `${explicitId}.json`),
+      },
+    computedId: contextual.projectId,
+    computedFile: contextual.projectFile,
+    ...(explicitId === undefined ? {} : { explicitId }),
+  };
+}
+
+/** An explicit id must not shadow an existing computed project or another binding. */
+function assertTargetConflicts(target: ProjectTarget, requested: string | undefined): void {
+  const id = target.paths.projectId;
+  const binding = readBinding(target.paths.configDir, target.paths.workspaceRoot);
+  if (binding !== undefined && binding !== id) {
+    throw new TugError(
+      'config-invalid',
+      `the directory is already bound to project ${binding}; refusing to bind ${id} over it`,
+      { directory: target.paths.workspaceRoot, projectFile: bindingFile(target.paths.configDir, target.paths.workspaceRoot) },
+    );
+  }
+  if (requested !== undefined && id !== target.computedId && fs.existsSync(target.computedFile)) {
+    throw new TugError(
+      'config-invalid',
+      `a project for the computed id ${target.computedId} already exists; refusing to bind ${id} over it`,
+      { projectFile: target.computedFile, hint: 'omit --id to use the computed project' },
+    );
+  }
+}
+
+function persistBinding(target: ProjectTarget): void {
+  if (target.explicitId === undefined || target.explicitId === target.computedId) return;
+  writeBinding(target.paths.configDir, target.paths.workspaceRoot, target.explicitId);
 }
 
 /**
@@ -904,18 +1200,30 @@ export async function createProjectFromRegistry(
   options: CreateProjectFromRegistryOptions = {},
 ): Promise<CreatedProject> {
   const loadOptions: LoadConfigOptions = options.configDir === undefined ? {} : { configDir: options.configDir };
-  const paths = configPaths(cwd, loadOptions);
+  const target = createTarget(cwd, options, loadOptions);
+  const paths = target.paths;
+  assertTargetConflicts(target, options.id);
 
   if (fs.existsSync(paths.projectFile)) {
-    const project = readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot));
+    const project = readProjectConfig(paths.projectFile, false, workspaceBaseName(paths.workspaceRoot));
+    if (target.subtree !== undefined
+      && (project.source?.kind !== 'subtree' || project.source.path !== target.subtree)) {
+      throw new TugError(
+        'config-invalid',
+        `project ${paths.projectId} exists but does not describe subtree ${JSON.stringify(target.subtree)}`,
+        { file: paths.projectFile, hint: 'pass a different --id or inspect the existing project file' },
+      );
+    }
     const registry = readHostRegistry(paths.hostsFile, false);
     validateProjectSelection(project, registry, paths);
+    persistBinding(target);
+    const config = loadSplitConfig(paths);
     return {
       created: false,
       projectId: paths.projectId,
       projectFile: paths.projectFile,
-      workspaceRoot: paths.workspaceRoot,
-      config: loadSplitConfig(paths),
+      workspaceRoot: config.dir,
+      config: config,
       project,
       followsRegistry: project.hosts === undefined,
       hosts: selectedHostDetails(project, registry),
@@ -931,7 +1239,7 @@ export async function createProjectFromRegistry(
     );
   }
   const registry = readHostRegistry(paths.hostsFile, false);
-  const name = defaultWorkspaceName(paths.workspaceRoot);
+  const name = workspaceBaseName(paths.workspaceRoot);
 
   let source: ProjectCreationDescriptor['source'] = 'fresh';
   let sourceId: string | undefined;
@@ -941,7 +1249,7 @@ export async function createProjectFromRegistry(
     source = 'from';
     sourceId = resolved.id;
     sourceProject = readProjectConfig(resolved.file, false, name);
-  } else {
+  } else if (target.subtree === undefined) {
     const remote = originRemote(paths.workspaceRoot);
     if (remote) {
       const ids = matchingProjectIds(paths.configDir, [remote, ...equivalentRemotes(remote)]);
@@ -986,8 +1294,13 @@ export async function createProjectFromRegistry(
       { hint: 'pass excludes (an empty array is allowed); Tug never invents a default exclude set' },
     );
   }
-  // Refuse an invalid pattern before the permission question and before any file exists.
+  const only = options.only === undefined
+    ? [...(sourceProject?.only ?? [])]
+    : [...options.only];
+  // Refuse an invalid pattern or include prefix before the permission question and before any
+  // file exists.
   compileExcludes(excludes);
+  const normalizedOnly = normalizeOnly(only, 'only');
 
   const draft = {
     version: CONFIG_VERSION,
@@ -996,8 +1309,12 @@ export async function createProjectFromRegistry(
     ...(hosts === undefined ? {} : { hosts }),
     ...(requires.length === 0 ? {} : { requires }),
     excludes,
+    ...(normalizedOnly.length === 0 ? {} : { only: normalizedOnly }),
     env: { ...(sourceProject?.env ?? {}) },
-    shell: sourceProject?.shell ?? 'bash',
+    ...(sourceProject?.shellArgv === undefined
+      ? { shell: sourceProject?.shell ?? 'bash' }
+      : { shellArgv: [...sourceProject.shellArgv] }),
+    ...(target.subtree === undefined ? {} : { source: { kind: 'subtree', path: target.subtree } }),
   };
   const project = parseProjectConfig(draft, paths.projectFile, name);
   const knownTags = new Set(
@@ -1021,11 +1338,15 @@ export async function createProjectFromRegistry(
     projectFile: paths.projectFile,
     source,
     ...(sourceId === undefined ? {} : { sourceId }),
+    ...(target.subtree === undefined
+      ? {}
+      : { projectSource: { kind: 'subtree' as const, path: target.subtree }, subtree: target.subtree }),
     scope: 'checkout',
     followsRegistry,
     hosts: hostDetails,
     requires: [...(project.requires ?? [])],
     excludes: [...project.excludes],
+    only: [...(project.only ?? [])],
     envKeys: Object.keys(project.env).sort(),
     rootBase: null,
   };
@@ -1034,6 +1355,7 @@ export async function createProjectFromRegistry(
   // `roots` is deliberately absent: a copied project carries requirements and excludes, not
   // another checkout's replica roots. The exclusive create makes a concurrent second call lose.
   const { roots: _roots, ...fileProject } = project;
+  persistBinding(target);
   if (!writeProjectExclusive(paths.projectFile, fileProject)) {
     const existing = readProjectConfig(paths.projectFile, false, name);
     return {
@@ -1170,7 +1492,7 @@ function selectedAliases(project: ProjectConfigFile, registry: HostRegistry): st
 }
 
 function checkoutWorkspaceName(paths: ConfigPaths): string {
-  const base = defaultWorkspaceName(paths.workspaceRoot).slice(0, 48);
+  const base = workspaceBaseName(paths.workspaceRoot).slice(0, 48);
   const digest = crypto
     .createHash('sha256')
     .update(`${paths.projectId}\0${path.resolve(paths.workspaceRoot)}`)
@@ -1181,8 +1503,8 @@ function checkoutWorkspaceName(paths: ConfigPaths): string {
 
 function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
   const registry = readHostRegistry(paths.hostsFile, false);
-  const project = readProjectConfig(paths.projectFile, false, defaultWorkspaceName(paths.workspaceRoot));
-  if (project.source) {
+  const project = readProjectConfig(paths.projectFile, false, workspaceBaseName(paths.workspaceRoot));
+  if (project.source?.kind === 'attached') {
     const source = project.source;
     const entry = registry.hosts[source.host];
     if (!entry) {
@@ -1209,13 +1531,47 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
       file: paths.projectFile,
       hosts: { [source.host]: host },
       excludes: [],
+      only: [],
       env: project.env,
-      shell: project.shell,
+      shell: project.shell ?? 'bash',
+      shellArgv: project.shellArgv === undefined
+        ? shellArgvFor(project.shell ?? 'bash')
+        : [...project.shellArgv],
       projectId: paths.projectId,
       source: 'project',
       attached: { host: source.host, attachment: source.attachment, root: attachment.root },
       ...(project.search === undefined ? {} : { search: project.search }),
     };
+  }
+  const subtree = project.source?.kind === 'subtree' ? project.source.path : undefined;
+  if (subtree !== undefined) {
+    if (paths.repositoryRoot === undefined) {
+      throw new TugError('config-invalid', 'a subtree project needs a git checkout', {
+        file: paths.projectFile,
+        workspaceRoot: paths.workspaceRoot,
+      });
+    }
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(paths.workspaceRoot);
+    } catch {
+      throw new TugError('config-invalid', `project.source.path ${JSON.stringify(subtree)} does not exist`, {
+        file: paths.projectFile,
+        workspaceRoot: paths.workspaceRoot,
+      });
+    }
+    if (!stat.isDirectory()) {
+      throw new TugError('config-invalid', `project.source.path ${JSON.stringify(subtree)} is not a directory`, {
+        file: paths.projectFile,
+        workspaceRoot: paths.workspaceRoot,
+      });
+    }
+    if (!isWithin(paths.repositoryRoot, paths.workspaceRoot)) {
+      throw new TugError('config-invalid', `project.source.path ${JSON.stringify(subtree)} resolves outside the repository`, {
+        file: paths.projectFile,
+        workspaceRoot: paths.workspaceRoot,
+      });
+    }
   }
   validateProjectSelection(project, registry, paths);
 
@@ -1238,15 +1594,20 @@ function loadSplitConfig(paths: ConfigPaths): WorkspaceConfig {
 
   return {
     name: workspaceName,
-    label: scoped ? defaultWorkspaceName(paths.workspaceRoot) : project.name,
+    label: scoped ? workspaceBaseName(paths.workspaceRoot) : project.name,
     dir: paths.workspaceRoot,
     file: paths.projectFile,
     hosts,
     excludes: project.excludes,
+    only: project.only ?? [],
     env: project.env,
-    shell: project.shell,
+    shell: project.shell ?? 'bash',
+    shellArgv: project.shellArgv === undefined
+      ? shellArgvFor(project.shell ?? 'bash')
+      : [...project.shellArgv],
     projectId: paths.projectId,
     source: 'project',
+    ...(subtree === undefined ? {} : { subtree }),
   };
 }
 
@@ -1406,29 +1767,47 @@ function parseProjectConfig(value: unknown, file: string, nameFallback: string):
       roots[alias] = assertRemoteRoot(requireString({ root }, 'root', 'project.roots'));
     }
   }
-  let source: ProjectConfigFile['source'];
+  let source: ProjectSource | undefined;
   if (top.source !== undefined) {
     const raw = asRecord(top.source, 'project.source');
-    rejectUnknown(raw, new Set(['kind', 'host', 'attachment']), 'project.source');
-    if (raw.kind !== 'attached') {
-      throw new TugError('config-invalid', 'project.source.kind must be "attached"');
+    if (raw.kind === 'attached') {
+      rejectUnknown(raw, new Set(['kind', 'host', 'attachment']), 'project.source');
+      const host = requireString(raw, 'host', 'project.source');
+      assertAlias(host);
+      const attachment = requireString(raw, 'attachment', 'project.source');
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(attachment)) {
+        throw new TugError('config-invalid', 'project.source.attachment is not a valid attachment name');
+      }
+      if (top.scope !== undefined) {
+        throw new TugError('config-invalid', 'an attached project refuses scope');
+      }
+      if (Array.isArray(top.excludes) && top.excludes.length > 0) {
+        throw new TugError('config-invalid', 'an attached project refuses excludes');
+      }
+      if (top.only !== undefined) {
+        const attachedOnly = normalizeOnly(top.only, 'project.only');
+        if (attachedOnly.length > 0) {
+          throw new TugError('config-invalid', 'an attached project refuses only');
+        }
+      }
+      if (top.roots !== undefined && typeof top.roots === 'object' && top.roots !== null && Object.keys(top.roots).length > 0) {
+        throw new TugError('config-invalid', 'an attached project refuses roots');
+      }
+      source = { kind: 'attached', host, attachment };
+    } else if (raw.kind === 'subtree') {
+      rejectUnknown(raw, new Set(['kind', 'path']), 'project.source');
+      source = {
+        kind: 'subtree',
+        path: assertSubtreePath(requireString(raw, 'path', 'project.source')),
+      };
+    } else {
+      throw new TugError('config-invalid', 'project.source.kind must be "attached" or "subtree"');
     }
-    const host = requireString(raw, 'host', 'project.source');
-    assertAlias(host);
-    const attachment = requireString(raw, 'attachment', 'project.source');
-    if (!/^[a-z0-9][a-z0-9._-]*$/.test(attachment)) {
-      throw new TugError('config-invalid', 'project.source.attachment is not a valid attachment name');
-    }
-    if (top.scope !== undefined) {
-      throw new TugError('config-invalid', 'an attached project refuses scope');
-    }
-    if (Array.isArray(top.excludes) && top.excludes.length > 0) {
-      throw new TugError('config-invalid', 'an attached project refuses excludes');
-    }
-    if (top.roots !== undefined && typeof top.roots === 'object' && top.roots !== null && Object.keys(top.roots).length > 0) {
-      throw new TugError('config-invalid', 'an attached project refuses roots');
-    }
-    source = { kind: 'attached', host, attachment };
+  }
+  const shell = top.shell === undefined ? undefined : readShell(top);
+  const shellArgv = top.shellArgv === undefined ? undefined : readShellArgv(top);
+  if (shell !== undefined && shellArgv !== undefined) {
+    throw new TugError('config-invalid', 'project.shell and project.shellArgv are mutually exclusive');
   }
   return {
     version,
@@ -1439,8 +1818,10 @@ function parseProjectConfig(value: unknown, file: string, nameFallback: string):
     ...(rootBase === undefined ? {} : { rootBase }),
     roots,
     excludes: readExcludes(top),
+    ...(top.only === undefined ? {} : { only: normalizeOnly(top.only, 'project.only') }),
     env: readEnv(top),
-    shell: readShell(top),
+    ...(shell === undefined ? {} : { shell }),
+    ...(shellArgv === undefined ? {} : { shellArgv }),
     ...(source === undefined ? {} : { source }),
     ...(top.search === undefined ? {} : { search: readSearch(top.search, 'project.search') }),
   };
@@ -1527,6 +1908,7 @@ function defaultProjectConfig(name: string): ProjectConfigFile {
     name,
     roots: {},
     excludes: [],
+    only: [],
     env: {},
     shell: 'bash',
   };
@@ -1593,23 +1975,153 @@ function writeJson(file: string, value: unknown): void {
   fs.chmodSync(file, 0o600);
 }
 
+/** Canonical repository-relative POSIX path: no empty, `.` or `..` segment. */
+export function assertSubtreePath(value: string): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new TugError('config-invalid', 'project.source.path must be a non-empty repository-relative path');
+  }
+  if (value.includes('\0')) throw new TugError('config-invalid', 'project.source.path must not contain NUL');
+  if (value.includes('\\')) throw new TugError('config-invalid', 'project.source.path must use POSIX separators');
+  if (value.startsWith('/') || value.endsWith('/')) {
+    throw new TugError('config-invalid', 'project.source.path must not start or end with /');
+  }
+  for (const segment of value.split('/')) {
+    if (segment === '' || segment === '.' || segment === '..') {
+      throw new TugError('config-invalid', `project.source.path has an invalid segment ${JSON.stringify(segment)}`);
+    }
+  }
+  return value;
+}
+
 function readExcludes(top: Record<string, unknown>): string[] {
   return top.excludes === undefined ? [] : requireStringArray(top.excludes, 'excludes');
 }
 
-function readAttachments(value: unknown, where: string): Record<string, { root: string }> | undefined {
+const MAX_ONLY_PREFIXES = 4096;
+const MAX_ONLY_SEGMENTS = 64;
+const MAX_ONLY_PREFIX_BYTES = 4096;
+
+/**
+ * Validate and normalize `only`: anchored literal prefixes, byte-exact, trailing slashes removed,
+ * sorted and deduplicated. The agent enforces the same rules in `model::normalize_only`.
+ */
+export function normalizeOnly(value: unknown, where = 'only'): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new TugError('config-invalid', `${where} must be an array of strings`);
+  }
+  if (value.length > MAX_ONLY_PREFIXES) {
+    throw new TugError('config-invalid', `${where} has ${value.length} entries; the limit is ${MAX_ONLY_PREFIXES}`);
+  }
+  const prefixes = new Set<string>();
+  for (const [index, raw] of value.entries()) {
+    if (typeof raw !== 'string' || raw.length === 0) {
+      throw new TugError('config-invalid', `${where}[${index}] must be a non-empty string`);
+    }
+    if (Buffer.byteLength(raw, 'utf8') > MAX_ONLY_PREFIX_BYTES) {
+      throw new TugError('config-invalid', `${where}[${index}] is longer than ${MAX_ONLY_PREFIX_BYTES} bytes`);
+    }
+    if (!raw.startsWith('/')) {
+      throw new TugError('config-invalid', `${where}[${index}] must start with /`);
+    }
+    if (raw === '/') {
+      throw new TugError('config-invalid', `${where}[${index}] must not be /`);
+    }
+    if (raw.includes('\0')) {
+      throw new TugError('config-invalid', `${where}[${index}] must not contain NUL`);
+    }
+    if ([...raw].some((character) => '*?[]\\'.includes(character))) {
+      throw new TugError('config-invalid', `${where}[${index}] must be literal; glob characters are not allowed`);
+    }
+    const trimmed = raw.replace(/\/+$/, '');
+    if (trimmed === '/') {
+      throw new TugError('config-invalid', `${where}[${index}] must not be /`);
+    }
+    const segments = trimmed.slice(1).split('/');
+    if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+      throw new TugError('config-invalid', `${where}[${index}] must not contain empty, . or .. segments`);
+    }
+    if (segments.length > MAX_ONLY_SEGMENTS) {
+      throw new TugError('config-invalid', `${where}[${index}] has more than ${MAX_ONLY_SEGMENTS} segments`);
+    }
+    prefixes.add(trimmed);
+  }
+  return [...prefixes].sort((left, right) => Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8')));
+}
+
+function readAttachments(value: unknown, where: string): Record<string, { root: string; roots?: Record<string, string> }> | undefined {
   if (value === undefined) return undefined;
   const raw = asRecord(value, where);
-  const out: Record<string, { root: string }> = {};
+  const out: Record<string, { root: string; roots?: Record<string, string> }> = {};
   for (const [name, item] of Object.entries(raw)) {
     if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
       throw new TugError('config-invalid', `${where}.${name} is not a valid attachment name`);
     }
     const entry = asRecord(item, `${where}.${name}`);
-    rejectUnknown(entry, new Set(['root']), `${where}.${name}`);
-    out[name] = { root: assertRemoteRoot(requireString(entry, 'root', `${where}.${name}`)) };
+    rejectUnknown(entry, new Set(['root', 'roots']), `${where}.${name}`);
+    const roots = entry.roots === undefined
+      ? undefined
+      : readAttachmentRoots(entry.roots, `${where}.${name}.roots`);
+    out[name] = {
+      root: assertRemoteRoot(requireString(entry, 'root', `${where}.${name}`)),
+      ...(roots === undefined ? {} : { roots }),
+    };
   }
   return out;
+}
+
+function readAttachmentRoots(value: unknown, where: string): Record<string, string> {
+  const raw = asRecord(value, where);
+  const out: Record<string, string> = {};
+  for (const [name, root] of Object.entries(raw)) {
+    if (!/^[a-z0-9][a-z0-9._-]*$/.test(name)) {
+      throw new TugError('config-invalid', `${where}.${name} is not a valid root name`);
+    }
+    if (typeof root !== 'string' || root.length === 0) {
+      throw new TugError('config-invalid', `${where}.${name} must be an absolute path`);
+    }
+    out[name] = assertRemoteRoot(root);
+  }
+  return out;
+}
+
+/** Add, update or remove one named secondary root of an attachment. */
+export function saveHostAttachmentRoot(
+  alias: string,
+  attachment: string,
+  rootName: string,
+  root: string | null,
+  options: LoadConfigOptions = {},
+): void {
+  const paths = configPaths(process.cwd(), options);
+  const registry = readHostRegistry(paths.hostsFile, false);
+  const host = registry.hosts[alias];
+  if (!host) throw new TugError('config-invalid', `unknown host alias ${JSON.stringify(alias)}`);
+  if (!/^[a-z0-9][a-z0-9._-]*$/.test(rootName)) {
+    throw new TugError('config-invalid', `${JSON.stringify(rootName)} is not a valid root name`);
+  }
+  const attachments = { ...(host.attachments ?? {}) };
+  const attachmentConfig = attachments[attachment];
+  if (!attachmentConfig) {
+    throw new TugError('config-invalid', `host ${JSON.stringify(alias)} has no attachment ${JSON.stringify(attachment)}`);
+  }
+  const roots = { ...(attachmentConfig.roots ?? {}) };
+  if (root === null) delete roots[rootName];
+  else roots[rootName] = assertRemoteRoot(root);
+  attachments[attachment] = {
+    root: attachmentConfig.root,
+    ...(Object.keys(roots).length === 0 ? {} : { roots }),
+  };
+  const allow = host.allow === undefined
+    ? undefined
+    : host.allow.includes('attach') ? [...host.allow] : [...host.allow, 'attach' as HostOperation];
+  const updated = {
+    ...host,
+    attachments,
+    ...(allow === undefined ? {} : { allow }),
+  };
+  registry.hosts[alias] = updated as HostRegistryEntry;
+  writeJson(paths.hostsFile, registry);
 }
 
 function readAllow(value: unknown, where: string): HostOperation[] | undefined {
@@ -1655,11 +2167,34 @@ function readEnv(top: Record<string, unknown>): Record<string, string> {
 }
 
 function readShell(top: Record<string, unknown>): Shell {
-  const shellValue = top.shell === undefined ? 'bash' : requireString(top, 'shell', 'top-level');
+  const shellValue = requireString(top, 'shell', 'top-level');
   if (!SHELLS.has(shellValue)) {
     throw new TugError('config-invalid', `shell ${JSON.stringify(shellValue)} must be one of ${[...SHELLS].join(', ')}`);
   }
   return shellValue as Shell;
+}
+
+function readShellArgv(top: Record<string, unknown>): string[] {
+  const value = top.shellArgv;
+  if (!Array.isArray(value)) {
+    throw new TugError('config-invalid', 'project.shellArgv must be an array of strings');
+  }
+  if (value.length === 0) {
+    throw new TugError('config-invalid', 'project.shellArgv must have at least one element');
+  }
+  const argv = value.map((entry, index) => {
+    if (typeof entry !== 'string') {
+      throw new TugError('config-invalid', `project.shellArgv[${index}] must be a string`);
+    }
+    if (entry.includes('\0')) {
+      throw new TugError('config-invalid', `project.shellArgv[${index}] must not contain NUL`);
+    }
+    return entry;
+  });
+  if (argv[0]!.length === 0) {
+    throw new TugError('config-invalid', 'project.shellArgv[0] must not be empty');
+  }
+  return argv;
 }
 
 function readSearch(value: unknown, where: string): SearchConfig {
