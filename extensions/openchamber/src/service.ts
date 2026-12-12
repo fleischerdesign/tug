@@ -585,7 +585,9 @@ async function trustHost(target: SshTarget, port: number, expectedFingerprint: u
       `the host key is marked @revoked in known_hosts (${assessment.revoked.host}); it cannot be trusted until that revocation is removed`,
     );
   }
-  if (knownHostKeyForHost(knownHosts, config.lookupHost, config.matchPort, key.key)) {
+  // Already known only when the assessment's deciding pin is this key; an exact pin of a
+  // non-deciding type does not make the host trusted while ssh would refuse it as changed.
+  if (assessment.known !== null && assessment.known.key === key.key) {
     return { trusted: true, alreadyKnown: true, fingerprint: match.fingerprint, hostSpec: spec, line };
   }
   if (assessment.known !== null) {

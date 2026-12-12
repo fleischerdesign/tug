@@ -158,7 +158,11 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
   pinned for the lookup host. Removing the old entry is required before a rekey or type change can
   be pinned.
 - Known follow-ups: `known_hosts` writes are append-only rather than symlink-aware/atomic rewrites,
-  and hashed-vs-plain line normalisation is not attempted.
+  and hashed-vs-plain line normalisation is not attempted. With an explicitly configured
+  `HostKeyAlgorithms` list ssh does not reorder candidates by pinned type; `ssh -G` output does
+  not distinguish that from the default list, so the probe can report a later pinned type as
+  known while ssh presents the first configured type and refuses (nothing is written, and the
+  live probe still fails).
 - A panel or Work Status service does not inherit `SSH_AUTH_SOCK`. An SSH probe can therefore fail
   while an agent job, whose request carries the socket, succeeds. The panel reports the probe
   separately and does not block the host on it.
