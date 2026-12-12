@@ -8,6 +8,7 @@ import {
   formatKnownHostsLine,
   hostKeyFingerprint,
   hostKeyTrustAction,
+  hostKeyTypePreference,
   hostKeyTrustState,
   isHostKeyFingerprint,
   knownHostKeyForHost,
@@ -467,6 +468,124 @@ describe('host key assessment', () => {
     );
     assert.notEqual(assessment.revoked, null);
     assert.equal(assessment.changed, null);
+  });
+
+  // The candidate model below mirrors a live OpenSSH 10.6p2 sshd on a non-default port:
+  // canonical pins are consulted per candidate type in preference order, bare pins only
+  // for the first candidate.
+  test('a wrong pin of the preferred type is changed even when a later type is pinned exactly', () => {
+    const knownHosts = file(
+      entry('[h.example.com]:2222', 'ssh-ed25519', KEY_B),
+      entry('[h.example.com]:2222', 'ssh-rsa', KEY_A),
+    );
+    const scanned = [
+      { type: 'ssh-rsa', key: KEY_A },
+      { type: 'ssh-ed25519', key: KEY_A },
+    ];
+    const assessment = assessHostKeys(knownHosts, 'h.example.com', 2222, scanned);
+    assert.equal(assessment.known, null);
+    assert.equal(assessment.changed?.type, 'ssh-ed25519');
+    assert.equal(assessment.changed?.fingerprint, FINGERPRINT_B);
+    assert.equal(assessment.changed?.portless, false);
+  });
+
+  test('an unpinned preferred type falls through to an exactly pinned later type', () => {
+    const knownHosts = entry('[h.example.com]:2222', 'ssh-rsa', KEY_A);
+    const assessment = assessHostKeys(knownHosts, 'h.example.com', 2222, [
+      { type: 'ssh-ed25519', key: KEY_B },
+      { type: 'ssh-rsa', key: KEY_A },
+    ]);
+    assert.equal(assessment.known?.type, 'ssh-rsa');
+    assert.equal(assessment.changed, null);
+  });
+
+  test('a host pinned only through an unoffered type reports that pin as changed', () => {
+    const assessment = assessHostKeys(
+      entry('[h.example.com]:2222', 'ssh-rsa', KEY_B),
+      'h.example.com',
+      2222,
+      [{ type: 'ssh-ed25519', key: KEY_A }],
+    );
+    assert.equal(assessment.known, null);
+    assert.equal(assessment.changed?.type, 'ssh-rsa');
+    assert.equal(assessment.changed?.portless, false);
+  });
+
+  test('bare pins decide on the preferred candidate alone', () => {
+    const scanned = [
+      { type: 'ssh-ed25519', key: KEY_A },
+      { type: 'ssh-rsa', key: KEY_B },
+    ];
+    const wrongPreferred = assessHostKeys(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B), entry('h.example.com', 'ssh-rsa', KEY_B)),
+      'h.example.com',
+      2222,
+      scanned,
+    );
+    assert.equal(wrongPreferred.known, null);
+    assert.equal(wrongPreferred.changed?.type, 'ssh-ed25519');
+    assert.equal(wrongPreferred.changed?.portless, true);
+    const unpinnedPreferred = assessHostKeys(
+      entry('h.example.com', 'ssh-rsa', KEY_B),
+      'h.example.com',
+      2222,
+      scanned,
+    );
+    assert.equal(unpinnedPreferred.known, null);
+    assert.equal(unpinnedPreferred.changed?.type, 'ssh-rsa');
+    assert.equal(unpinnedPreferred.changed?.portless, true);
+    const exactPreferred = assessHostKeys(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_A), entry('h.example.com', 'ssh-rsa', KEY_A)),
+      'h.example.com',
+      2222,
+      scanned,
+    );
+    assert.equal(exactPreferred.known?.type, 'ssh-ed25519');
+    assert.equal(exactPreferred.changed, null);
+  });
+
+  test('a configured preference reorders the candidates', () => {
+    const knownHosts = file(
+      entry('[h.example.com]:2222', 'ssh-ed25519', KEY_B),
+      entry('[h.example.com]:2222', 'ssh-rsa', KEY_A),
+    );
+    const assessment = assessHostKeys(
+      knownHosts,
+      'h.example.com',
+      2222,
+      [
+        { type: 'ssh-ed25519', key: KEY_A },
+        { type: 'ssh-rsa', key: KEY_A },
+      ],
+      hostKeyTypePreference(['rsa-sha2-256', 'ssh-ed25519']),
+    );
+    assert.equal(assessment.known?.type, 'ssh-rsa');
+    assert.equal(assessment.changed, null);
+  });
+
+  test('algorithm names map to known_hosts types in preference order', () => {
+    assert.deepEqual(
+      hostKeyTypePreference([
+        'ssh-ed25519-cert-v01@openssh.com',
+        'rsa-sha2-512-cert-v01@openssh.com',
+        'ssh-ed25519',
+        'rsa-sha2-256',
+        'ecdsa-sha2-nistp256',
+      ]),
+      ['ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256'],
+    );
+    assert.deepEqual(hostKeyTypePreference([]), []);
+  });
+
+  test('the single-key decision reports the same-type pin as the conflict', () => {
+    const knownHosts = file(
+      entry('[h.example.com]:2222', 'ssh-rsa', KEY_A),
+      entry('[h.example.com]:2222', 'ssh-ed25519', KEY_B),
+    );
+    const state = hostKeyTrustState(knownHosts, 'h.example.com', 2222, 'ssh-ed25519', 'Y2FuZGlkYXRlIGtleQ==');
+    assert.equal(state.known, false);
+    assert.equal(state.changed?.type, 'ssh-ed25519');
+    assert.equal(state.changed?.fingerprint, FINGERPRINT_B);
   });
 });
 

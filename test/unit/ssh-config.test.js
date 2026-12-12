@@ -72,6 +72,16 @@ describe('ssh -G parsing', () => {
     const parsed = parseSshConfig('hostname only.example.com\n');
     assert.deepEqual(parsed.userKnownHostsFiles, []);
     assert.deepEqual(parsed.globalKnownHostsFiles, []);
+    assert.deepEqual(parsed.hostKeyAlgorithms, []);
+  });
+
+  test('HostKeyAlgorithms parses as an ordered comma list', () => {
+    const parsed = parseSshConfig('hostkeyalgorithms rsa-sha2-256, ssh-ed25519-cert-v01@openssh.com,ssh-ed25519\n');
+    assert.deepEqual(parsed.hostKeyAlgorithms, [
+      'rsa-sha2-256',
+      'ssh-ed25519-cert-v01@openssh.com',
+      'ssh-ed25519',
+    ]);
   });
 });
 

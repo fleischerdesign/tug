@@ -49,7 +49,11 @@ connects to), while the known_hosts check, the pinned line and the `ssh-keygen -
 port, so the alias alone is used even on a non-default port. Without an alias the spec is the host
 for port 22 and `[host]:port` otherwise. Canonical `[host]:port` pins win; on a non-default port
 OpenSSH consults a bare host pin only when that canonical lookup has no entry, and Tug resolves the
-same effective pin. CA and revoked markers also apply to the bare host on a non-default port.
+same effective pin. Within a tier ssh considers the offered keys in its configured
+`HostKeyAlgorithms` preference order: in the canonical tier the first candidate whose type is
+pinned decides, and in the bare tier only an exact pin of the first candidate counts, so Tug does
+the same (verified against a live sshd on a non-default port). CA and revoked markers also apply
+to the bare host on a non-default port.
 
 A changed host key is refused: when the effective pin for this host and port is not one of the
 offered keys, including a different key type, the panel names the pinned type, fingerprint and
@@ -143,8 +147,9 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
   host* click appends it to the first user `known_hosts` file. The service rescans before writing
   and refuses when the fingerprint differs from the one the user saw. It reads every
   `known_hosts` file ssh reports, so a pin in a system file counts. It resolves canonical
-  `[host]:port` pins before the bare-host fallback, refuses any different effective pin including
-  a different key type, any key listed as `@revoked` (also bare on non-default ports), and any host
+  `[host]:port` pins before the bare-host fallback, in ssh's `HostKeyAlgorithms` candidate order,
+  refuses any different effective pin including a different key type, any key listed as `@revoked`
+  (also bare on non-default ports), and any host
   whose trust is CA-managed (`@cert-authority`, also bare) or command-managed
   (`KnownHostsCommand`). `ProxyJump`/`ProxyCommand` configurations and unusable
   `HostName`/`HostKeyAlias` values are refused because Tug cannot tell which name or machine ssh
