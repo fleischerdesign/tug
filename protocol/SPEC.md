@@ -185,6 +185,36 @@ Rules:
 - The agent MUST refuse every other method before a successful handshake with `NOT_INITIALIZED`.
 - The agent reports its own limits; the effective limit is the minimum of both sides.
 
+### 5.1 Doctor facts
+
+`doctor` is diagnostic and additive under protocol 1.4. In addition to `protocol`, `agent`, `os`,
+`arch`, `stateDir`, `workspaceStateDir` and `capabilities`, the result MAY carry:
+
+```json
+{
+  "state": { "path": "/home/user/.local/state/tug-agent", "fsType": "ext4",
+             "network": false, "writable": true, "freeBytes": 123, "totalBytes": 456 },
+  "workspaceState": { "path": "/home/user/.local/state/tug-agent/workspaces",
+                      "fsType": "ext4", "network": false, "writable": true,
+                      "freeBytes": 123, "totalBytes": 456 },
+  "warnings": [{ "code": "STATE_FS_NETWORK", "path": "/home/user/.local/state/tug-agent",
+                 "fsType": "nfs",
+                 "message": "state root is on a network filesystem; flock, (dev,ino) identity and the stat cache are not reliable here" }]
+}
+```
+
+`state` describes `identity::state_root()` and `workspaceState` describes
+`workspace::state_root()`; they MAY be the same path. `fsType` is derived from `statfs.f_type` on
+Linux and `statfs.f_fstypename` on macOS, and is `unknown` when the platform cannot name it. It MUST
+NOT be guessed. `network` is true exactly for `nfs`, `nfs4`, `cifs`, `smb`, `9p`, `fuse.sshfs` and
+`afpfs`; an unknown type is not network. A failed `statfs` or `statvfs` reports `writable:false` and
+zero bytes rather than failing the request. A missing field is treated as unavailable by the
+controller.
+
+Protocol 1.4 defines one warning code, `STATE_FS_NETWORK`. The agent emits one warning per unique
+network state-root path, so two equal roots produce one warning. The warning is advisory: it never
+blocks a handshake, open, sync or execution. Clients that do not know a field or code ignore it.
+
 ## 6. Workspaces
 
 ### 6.1 Registration

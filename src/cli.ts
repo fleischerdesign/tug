@@ -15,11 +15,12 @@ import {
 import type { HostConfig, HostOperation, WorkspaceConfig } from './config.js';
 import { parseDurationMs } from './duration.js';
 import { poolSummary, attachedState } from './status.js';
-import { TugError, friendlyErrorMessage } from './errors.js';
+import { EXIT, TugError, friendlyErrorMessage } from './errors.js';
 import { agentPathOverride, assertNoRemovedEnvironment } from './env.js';
 import { TUG_VERSION } from './version.js';
-import { hostViews, selectHost } from './hosts.js';
-import { runWorkspace } from './run.js';
+import { HostUnreachableError, hostViews, probeHost, resolveHost, selectHost, withProbes } from './hosts.js';
+import type { HostQuery, ProbedHostView } from './hosts.js';
+import { prepareRunSelection, runWorkspace } from './run.js';
 import { attachRemove, attachRoot, attachWorkspace, attachedTarget, connectAttached, probeAttached, statusKind, type AttachedTarget } from './attached.js';
 export { statusKind } from './attached.js';
 import { initAttachedProject, saveHostAttachment, saveHostAttachmentRoot } from './config.js';
@@ -49,9 +50,11 @@ import {
   status,
   storeGc,
   syncWorkspace,
+  doctor,
   uploadFile,
 } from './protocol/operations.js';
 import { renderOutput } from './protocol/output.js';
+import type { PreparedScan } from './protocol/operations.js';
 
 interface Parsed {
   command: string;
@@ -60,7 +63,7 @@ interface Parsed {
   rest: string[];
 }
 
-const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'clear', 'scratch', 'yes', 'sizes', 'processes']);
+const BOOLEAN_FLAGS = new Set(['json', 'plan', 'apply', 'overwrite', 'force', 'adopt', 'abort', 'help', 'clear', 'scratch', 'yes', 'sizes', 'processes', 'probe']);
 const REPEATABLE_FLAGS = new Set(['addr']);
 
 export async function main(argv: readonly string[]): Promise<void> {
@@ -94,7 +97,7 @@ export async function main(argv: readonly string[]): Promise<void> {
       case 'fetch': return await cmdFetch(parsed);
       case 'upload': return await cmdUpload(parsed);
       case 'download': return await cmdDownload(parsed);
-      case 'hosts': return cmdHosts(parsed);
+      case 'hosts': return await cmdHosts(parsed);
       case 'attach': return await cmdAttach(parsed);
       case 'workspaces': return await cmdWorkspaces(parsed);
       default: throw new TugError('usage', `unknown command ${parsed.command}`);
@@ -569,23 +572,50 @@ async function cmdAttach(parsed: Parsed): Promise<void> {
   throw new TugError('usage', 'attach supports list, add, accept, remove, add-root, accept-root and remove-root');
 }
 
+/** `EXIT.doctor` exactly when the answer carries a warning. */
+export function doctorExitCode(warnings: readonly unknown[]): number {
+  return warnings.length > 0 ? EXIT.doctor : EXIT.ok;
+}
+
+function printDoctorFacts(label: string, facts: { path: string; fsType: string; network: boolean; writable: boolean; freeBytes: number; totalBytes: number } | undefined, fallback: string): void {
+  if (facts === undefined) {
+    process.stdout.write(`  ${label} ${fallback} (facts unavailable)\n`);
+    return;
+  }
+  process.stdout.write(`  ${label} ${facts.path} (${facts.fsType}${facts.network ? ', network' : ''}${facts.writable ? '' : ', not writable'}, ${facts.freeBytes} free / ${facts.totalBytes} total)\n`);
+}
+
 async function cmdDoctor(parsed: Parsed): Promise<void> {
   const config = configOf(parsed.flags);
   const alias = typeof parsed.flags.get('host') === 'string' ? String(parsed.flags.get('host')) : undefined;
   const aliases = alias ? [alias] : Object.keys(config.hosts);
-  process.stdout.write(`node ${process.version}\n`);
+  const reports: Array<{ alias: string } & Awaited<ReturnType<typeof doctor>>> = [];
   for (const name of aliases) {
     const host = config.hosts[name];
     if (!host) throw new TugError('usage', `unknown host ${name}`);
     const client = await connectSsh(host, connectOptions(host, parsed.flags));
     try {
-      const info = (await client.request('doctor', {})) as Record<string, unknown>;
-      const agent = info.agent as { version?: string } | undefined;
-      process.stdout.write(`${name}: protocol ${(info.protocol as { major?: number }).major}, agent ${agent?.version}, state ${String(info.stateDir)}\n`);
+      const report = await doctor(client);
+      reports.push({ alias: name, ...report });
     } finally {
       client.close();
     }
   }
+  if (flagSet(parsed.flags, 'json')) {
+    process.stdout.write(`${JSON.stringify({ node: process.version, hosts: reports }, null, 2)}\n`);
+  } else {
+    process.stdout.write(`node ${process.version}\n`);
+    for (const report of reports) {
+      process.stdout.write(`${report.alias}: protocol ${report.protocol.major}.${report.protocol.minor}, agent ${report.agent.version}, os ${report.os}, arch ${report.arch}\n`);
+      printDoctorFacts('state', report.state, report.stateDir);
+      printDoctorFacts('workspaceState', report.workspaceState, report.workspaceStateDir);
+      for (const warning of report.warnings) {
+        process.stdout.write(`  warning ${warning.code} ${warning.path} (${warning.fsType}): ${warning.message}\n`);
+      }
+    }
+  }
+  const exit = doctorExitCode(reports.flatMap((report) => report.warnings));
+  if (exit !== EXIT.ok) process.exitCode = exit;
 }
 
 async function cmdStatus(parsed: Parsed): Promise<void> {
@@ -980,11 +1010,6 @@ async function cmdRun(parsed: Parsed): Promise<void> {
     throw new TugError('usage', 'use either --sync or --plan/--apply, not both');
   }
   const config = executionConfigOf(parsed.flags);
-  const host = selectHost(config, {
-    ...(typeof parsed.flags.get('host') === 'string' ? { host: String(parsed.flags.get('host')) } : {}),
-    tags: tagsOf(parsed.flags),
-    operation: flagSet(parsed.flags, 'scratch') ? 'scratch' : 'workspace',
-  });
   const argv = parsed.rest.length > 0 ? parsed.rest : parsed.positional;
   if (argv.length === 0) throw new TugError('usage', 'run needs a command after --');
   const sync: RunSyncMode = syncFlag === 'never' || syncFlag === 'plan' || syncFlag === 'apply'
@@ -994,18 +1019,65 @@ async function cmdRun(parsed: Parsed): Promise<void> {
       : applyFlag === true
         ? 'apply'
         : 'auto';
-  if (flagSet(parsed.flags, 'scratch') && (sync === 'plan' || sync === 'apply')) {
+  const scratch = flagSet(parsed.flags, 'scratch');
+  if (scratch && (sync === 'plan' || sync === 'apply')) {
     throw new TugError('usage', '--scratch has no source tree; sync=plan/apply requires a project workspace');
   }
   if (flagSet(parsed.flags, 'adopt')) {
     throw new TugError('usage', '--adopt is only valid for tug sync --apply');
   }
-  const additions = flagSet(parsed.flags, 'scratch')
+  const additions = scratch
     ? []
     : excludesOf(config, parsed.flags).filter((pattern) => !config.excludes.includes(pattern));
-  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   const timings = new PhaseTimings();
-  const scanOptions = flagSet(parsed.flags, 'scratch') || sync === 'never' ? {} : scanCacheOptionsFor();
+  const scanOptions = scratch || sync === 'never' ? {} : scanCacheOptionsFor();
+  const hostValue = parsed.flags.get('host');
+  const auto = hostValue === undefined || hostValue === '' || hostValue === 'auto';
+  const query: HostQuery = {
+    ...(typeof hostValue === 'string' ? { host: hostValue } : {}),
+    tags: tagsOf(parsed.flags),
+    operation: scratch ? 'scratch' : 'workspace',
+  };
+  const probe = (candidate: HostConfig, digest?: string) => probeHost(candidate, {
+    workspaceId: config.name,
+    agentPath: agentPath(parsed.flags),
+    ...(digest === undefined ? {} : { desiredManifestDigest: digest }),
+  });
+  let host: HostConfig;
+  let prepared: PreparedScan | undefined;
+  try {
+    if (auto && !scratch && sync !== 'never' && sync !== 'plan') {
+      const preliminary = await resolveHost(config, query, { probe });
+      const selectionClient = await connectSsh(preliminary, connectOptions(preliminary, parsed.flags));
+      try {
+        prepared = await prepareRunSelection(selectionClient, config, {
+          argv,
+          sync,
+          excludes: additions,
+          timings,
+          ...scanOptions,
+        });
+      } finally {
+        selectionClient.close();
+      }
+      host = await resolveHost(config, query, {
+        probe,
+        desiredManifestDigest: prepared.scanned.digest,
+      });
+    } else if (config.attached !== undefined) {
+      host = selectHost(config, query);
+    } else {
+      host = await resolveHost(config, query, { probe });
+    }
+  } catch (error) {
+    if (error instanceof HostUnreachableError) {
+      throw new TugError('node-unreachable', error.message, {
+        hosts: error.probes.map((entry) => `${entry.alias}: ${entry.reason ?? 'unreachable'}`).join('; '),
+      });
+    }
+    throw error;
+  }
+  const client = await connectSsh(host, connectOptions(host, parsed.flags));
   try {
     const result = flagSet(parsed.flags, 'scratch')
       ? await execCommand(client, {
@@ -1031,6 +1103,7 @@ async function cmdRun(parsed: Parsed): Promise<void> {
         ...hostPolicy(host),
         timings,
         ...scanOptions,
+        ...(prepared === undefined ? {} : { prepared }),
       });
     timings.finish();
     const phaseTimings = timings.snapshot();
@@ -1069,17 +1142,34 @@ async function cmdRun(parsed: Parsed): Promise<void> {
   }
 }
 
-function cmdHosts(parsed: Parsed): void {
+async function cmdHosts(parsed: Parsed): Promise<void> {
   const config = flagSet(parsed.flags, 'scratch') ? executionConfigOf(parsed.flags) : configOf(parsed.flags, true);
   const tags = tagsOf(parsed.flags);
   const views = hostViews(config);
+  const live = flagSet(parsed.flags, 'probe');
+  const probeOptions = {
+    workspaceId: config.name,
+    agentPath: agentPath(parsed.flags),
+  };
+  const probes = live
+    ? await Promise.all(views.map((view) => probeHost(config.hosts[view.alias]!, probeOptions)))
+    : [];
+  const rows = live ? withProbes(views, probes) : views;
+  const cached = new Map(probes.map((probe) => [probe.alias, probe]));
+  const probe = async (candidate: HostConfig) => cached.get(candidate.alias)
+    ?? probeHost(candidate, probeOptions);
   let selected: string | null = null;
   if (tags.length > 0) {
     try {
-      selected = selectHost(config, {
-        tags,
-        operation: flagSet(parsed.flags, 'scratch') ? 'scratch' : 'workspace',
-      }).alias;
+      selected = live
+        ? (await resolveHost(config, {
+          tags,
+          operation: flagSet(parsed.flags, 'scratch') ? 'scratch' : 'workspace',
+        }, { probe })).alias
+        : selectHost(config, {
+          tags,
+          operation: flagSet(parsed.flags, 'scratch') ? 'scratch' : 'workspace',
+        }).alias;
     } catch {
       selected = null;
     }
@@ -1089,13 +1179,21 @@ function cmdHosts(parsed: Parsed): void {
       workspace: workspaceLabel(config),
       root: config.dir,
       ...(config.subtree === undefined ? {} : { subtree: config.subtree }),
-      hosts: views,
+      hosts: rows,
       selected,
     }, null, 2)}\n`);
     return;
   }
-  for (const view of views) {
-    process.stdout.write(`${view.alias}\t${view.tagsLabel}\n`);
+  for (const view of rows) {
+    if (live) {
+      const probed = view as ProbedHostView;
+      const agent = probed.agent === null ? 'unreachable' : `agent ${probed.agent.version} ${probed.agent.os}/${probed.agent.arch}`;
+      const state = probed.state === null ? 'state unknown' : `${probed.state.fsType}${probed.state.network ? ' network' : ''}`;
+      const space = probed.space === null ? 'space unknown' : `${probed.space.freeBytes} free / ${probed.space.totalBytes} total`;
+      process.stdout.write(`${probed.alias}\t${probed.tagsLabel}\t${probed.reachable ? 'reachable' : `unreachable: ${probed.reason}`}\t${agent}\t${state}\t${space}\n`);
+    } else {
+      process.stdout.write(`${view.alias}\t${view.tagsLabel}\n`);
+    }
   }
   if (config.subtree !== undefined) {
     process.stdout.write(`subtree\t${config.subtree}\t${config.dir}\n`);
@@ -1522,8 +1620,8 @@ function printHelp(): void {
     '               writes $XDG_CONFIG_HOME/tug/',
     '  tug default [<project-dir>] [--clear] [--json]',
     '               set/show the workspace used by projectless chats',
-    '  tug doctor [--host <alias>] [--agent-path PATH]',
-    '  tug hosts [--tag a,b] [--json]',
+    '  tug doctor [--host <alias>] [--agent-path PATH] [--json]',
+    '  tug hosts [--tag a,b] [--probe] [--json]',
     '  tug attach list | add <host> <attachment> <root> | accept <host> <attachment> --digest <consent> | remove <host> <attachment>',
     '  tug attach add-root <host> <attachment> <name> <root> | accept-root <host> <attachment> <name> --digest <consent> | remove-root <host> <attachment> <name>',
     '  tug status --host <alias> [--processes] [--json]',

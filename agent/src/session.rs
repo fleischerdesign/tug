@@ -463,16 +463,25 @@ impl Session {
     }
 
     fn doctor(&mut self, request: &Request) -> Action {
-        let result = json!({
+        Action::Reply(rpc::response(&request.id, self.doctor_result()))
+    }
+
+    /// The diagnostic payload shared by the RPC and the standalone `tug-agent doctor` entry point.
+    pub fn doctor_result(&self) -> serde_json::Value {
+        let (state, workspace_state) = crate::fsinfo::state_root_facts();
+        let warnings = crate::fsinfo::warnings(&[state.clone(), workspace_state.clone()]);
+        json!({
             "protocol": { "major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR },
             "agent": { "version": AGENT_VERSION, "installationId": self.installation },
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "stateDir": identity::state_root().display().to_string(),
             "workspaceStateDir": workspace::state_root().display().to_string(),
+            "state": state.to_json(),
+            "workspaceState": workspace_state.to_json(),
+            "warnings": warnings,
             "capabilities": self.capabilities.to_json(),
-        });
-        Action::Reply(rpc::response(&request.id, result))
+        })
     }
 
     fn workspace_open(&mut self, request: &Request) -> Action {
@@ -695,18 +704,21 @@ impl Session {
                 },
                 (None, Some(_)) => "unverifiable",
             };
-            return Action::Reply(rpc::response(&request.id, json!({
-                "workspaceId": id,
-                "rootName": name,
-                "root": attached.root,
-                "kind": "attached-root",
-                "state": "ATTACHED",
-                "generation": 0,
-                "manifestDigest": crate::model::Manifest::empty().digest,
-                "rootIdentity": attached.root_identity,
-                "identity": identity,
-                "recovery": false,
-            })));
+            return Action::Reply(rpc::response(
+                &request.id,
+                json!({
+                    "workspaceId": id,
+                    "rootName": name,
+                    "root": attached.root,
+                    "kind": "attached-root",
+                    "state": "ATTACHED",
+                    "generation": 0,
+                    "manifestDigest": crate::model::Manifest::empty().digest,
+                    "rootIdentity": attached.root_identity,
+                    "identity": identity,
+                    "recovery": false,
+                }),
+            ));
         }
         if self.registry.get(id).is_none() {
             return Action::Reply(rpc::error(&request.id, "WORKSPACE_UNKNOWN", id, false));
@@ -2520,7 +2532,10 @@ impl Session {
             }
         }
         if let Some(name) = root_name {
-            if !mounts.iter().any(|mount| mount.name.as_deref() == Some(name)) {
+            if !mounts
+                .iter()
+                .any(|mount| mount.name.as_deref() == Some(name))
+            {
                 return Err(crate::fsat::FsError::new(
                     "INVALID_REQUEST",
                     format!("attached root {name:?} is not registered"),
@@ -2559,16 +2574,12 @@ impl Session {
             Ok(lock) => lock,
             Err(error) => return fs_error_action(&request.id, error),
         };
-        let mut target = match crate::fsat::write_target_in(
-            root,
-            Some(&roots),
-            root_name,
-            path,
-            create_parents,
-        ) {
-            Ok(target) => target,
-            Err(error) => return fs_error_action(&request.id, error),
-        };
+        let mut target =
+            match crate::fsat::write_target_in(root, Some(&roots), root_name, path, create_parents)
+            {
+                Ok(target) => target,
+                Err(error) => return fs_error_action(&request.id, error),
+            };
         let (previous_digest, previous_tuple) = if let Some(mut existing) = target.existing.take() {
             if !overwrite {
                 return Action::Reply(rpc::error(&request.id, "DEST_EXISTS", path, false));
@@ -2647,10 +2658,7 @@ impl Session {
             let _ = workspace::clear_pending(&workspace.state, &self.journal_key, stream);
             return Action::Reply(rpc::error(&request.id, "INTERNAL", &error, false));
         }
-        let temporary = root
-            .path
-            .join(&target.parent_rel)
-            .join(&temp_name);
+        let temporary = root.path.join(&target.parent_rel).join(&temp_name);
         self.uploads.insert(
             stream,
             Upload {
@@ -3725,12 +3733,7 @@ impl Session {
                 }
             }
         }
-        let opened = match crate::fsat::open_dir_in(
-            root,
-            Some(&roots),
-            root_name,
-            cwd.as_deref(),
-        ) {
+        let opened = match crate::fsat::open_dir_in(root, Some(&roots), root_name, cwd.as_deref()) {
             Ok(opened) => opened,
             Err(error) => return fs_error_action(&request.id, error),
         };
@@ -4639,6 +4642,44 @@ mod tests {
     }
 
     #[test]
+    fn doctor_reports_both_state_roots_as_additive_facts() {
+        let (mut session, _guard) = test_session("doctor-facts");
+        init(&mut session);
+        let response = reply(
+            &mut session,
+            r#"{"jsonrpc":"2.0","id":"doctor","method":"doctor","params":{}}"#,
+        );
+        let result = &response["result"];
+        for key in ["state", "workspaceState"] {
+            let facts = &result[key];
+            for field in [
+                "path",
+                "fsType",
+                "network",
+                "writable",
+                "freeBytes",
+                "totalBytes",
+            ] {
+                assert!(
+                    !facts[field].is_null(),
+                    "{key}.{field} is present: {result}"
+                );
+            }
+            assert!(facts["fsType"].is_string());
+            assert!(facts["network"].is_boolean());
+            assert!(facts["writable"].is_boolean());
+            assert!(facts["freeBytes"].is_u64());
+            assert!(facts["totalBytes"].is_u64());
+        }
+        assert!(result["warnings"].is_array());
+        assert_eq!(result["state"]["path"], result["stateDir"]);
+        assert_eq!(
+            result["workspaceState"]["path"],
+            result["workspaceStateDir"]
+        );
+    }
+
+    #[test]
     fn handshake_advertises_one_unversioned_capability_spelling() {
         let (mut session, _guard) = test_session("handshake-capabilities");
         let response = reply(
@@ -4865,7 +4906,10 @@ mod tests {
                 "workspaceId":id,"root":secondary.to_string_lossy(),"rootName":"out","register":true}}),
         );
         assert_eq!(added["result"]["kind"], "attached-root", "{added}");
-        assert!(added["result"]["rootIdentity"]["ino"].as_u64().is_some(), "{added}");
+        assert!(
+            added["result"]["rootIdentity"]["ino"].as_u64().is_some(),
+            "{added}"
+        );
 
         let status = call(
             &mut session,
@@ -4876,9 +4920,16 @@ mod tests {
             &mut session,
             json!({"jsonrpc":"2.0","id":"l","method":"workspace.list","params":{}}),
         );
-        assert!(listed["result"]["workspaces"].as_array().unwrap().iter().any(|entry| {
-            entry["workspaceId"] == format!("{id}@out") && entry["kind"] == "attached-root"
-        }), "{listed}");
+        assert!(
+            listed["result"]["workspaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["workspaceId"] == format!("{id}@out") && entry["kind"] == "attached-root"
+                }),
+            "{listed}"
+        );
 
         // A symlink from the primary root into the secondary root reports the final root and path.
         std::os::unix::fs::symlink(secondary.join("file.txt"), primary.join("link.txt")).unwrap();
@@ -4888,8 +4939,14 @@ mod tests {
                 "workspaceId":id,"path":"link.txt"}}),
         );
         assert_eq!(unsafe_path["error"]["code"], "PATH_UNSAFE", "{unsafe_path}");
-        assert_eq!(unsafe_path["error"]["data"]["resolvedRoot"], "out", "{unsafe_path}");
-        assert_eq!(unsafe_path["error"]["data"]["resolved"], "file.txt", "{unsafe_path}");
+        assert_eq!(
+            unsafe_path["error"]["data"]["resolvedRoot"], "out",
+            "{unsafe_path}"
+        );
+        assert_eq!(
+            unsafe_path["error"]["data"]["resolved"], "file.txt",
+            "{unsafe_path}"
+        );
         let read = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"r","method":"transfer.get","params":{
@@ -4932,7 +4989,10 @@ mod tests {
             json!({"jsonrpc":"2.0","id":"o","method":"workspace.attach","params":{
                 "workspaceId":id,"root":inside.to_string_lossy(),"rootName":"inside","register":true}}),
         );
-        assert_eq!(overlap["error"]["code"], "WORKSPACE_ROOT_CONFLICT", "{overlap}");
+        assert_eq!(
+            overlap["error"]["code"], "WORKSPACE_ROOT_CONFLICT",
+            "{overlap}"
+        );
         let added = call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"a","method":"workspace.attach","params":{
@@ -4947,10 +5007,15 @@ mod tests {
             json!({"jsonrpc":"2.0","id":"m","method":"workspace.open","params":{
                 "workspaceId":"managed-inside-root","root":nested.to_string_lossy(),"adopt":true}}),
         );
-        assert_eq!(conflict["error"]["code"], "WORKSPACE_ROOT_CONFLICT", "{conflict}");
+        assert_eq!(
+            conflict["error"]["code"], "WORKSPACE_ROOT_CONFLICT",
+            "{conflict}"
+        );
         let base = workspace::state_root().join(id);
         let child = crate::workspace::attached_root_state(&base, "out");
-        let mut state = crate::workspace::read_attached_root(&child).unwrap().unwrap();
+        let mut state = crate::workspace::read_attached_root(&child)
+            .unwrap()
+            .unwrap();
         state.root_identity = Some(crate::workspace::RootIdentity {
             dev: 1,
             ino: 2,
@@ -5047,7 +5112,9 @@ mod tests {
         let second = attached_root("root-chain-second");
         fs::write(second.join("target.txt"), b"target").unwrap();
         let id = "attached-root-chain";
-        assert!(attach_value(&mut session, id, &primary, true, None).get("result").is_some());
+        assert!(attach_value(&mut session, id, &primary, true, None)
+            .get("result")
+            .is_some());
         assert!(call(
             &mut session,
             json!({"jsonrpc":"2.0","id":"a","method":"workspace.attach","params":{
@@ -5067,8 +5134,14 @@ mod tests {
                 "workspaceId":id,"path":"link"}}),
         );
         assert_eq!(resolved["error"]["code"], "PATH_UNSAFE", "{resolved}");
-        assert_eq!(resolved["error"]["data"]["resolvedRoot"], "second", "{resolved}");
-        assert_eq!(resolved["error"]["data"]["resolved"], "target.txt", "{resolved}");
+        assert_eq!(
+            resolved["error"]["data"]["resolvedRoot"], "second",
+            "{resolved}"
+        );
+        assert_eq!(
+            resolved["error"]["data"]["resolved"], "target.txt",
+            "{resolved}"
+        );
         // A hop to a path outside every registered root has no resolution.
         std::os::unix::fs::symlink("/etc/hostname", primary.join("outside")).unwrap();
         let outside = call(
@@ -5077,7 +5150,10 @@ mod tests {
                 "workspaceId":id,"path":"outside"}}),
         );
         assert_eq!(outside["error"]["code"], "PATH_UNSAFE", "{outside}");
-        assert!(outside["error"]["data"].get("resolved").is_none(), "{outside}");
+        assert!(
+            outside["error"]["data"].get("resolved").is_none(),
+            "{outside}"
+        );
         // A same-root resolution never carries resolvedRoot.
         std::os::unix::fs::symlink(primary.join("inside.txt"), primary.join("same")).unwrap();
         fs::write(primary.join("inside.txt"), b"inside").unwrap();
@@ -5087,7 +5163,10 @@ mod tests {
                 "workspaceId":id,"path":"same"}}),
         );
         assert_eq!(same["error"]["data"]["resolved"], "inside.txt", "{same}");
-        assert!(same["error"]["data"].get("resolvedRoot").is_none(), "{same}");
+        assert!(
+            same["error"]["data"].get("resolvedRoot").is_none(),
+            "{same}"
+        );
         let _ = fs::remove_dir_all(&primary);
         let _ = fs::remove_dir_all(&first);
         let _ = fs::remove_dir_all(&second);

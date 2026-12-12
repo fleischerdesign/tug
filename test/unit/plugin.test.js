@@ -476,6 +476,59 @@ describe('OpenCode plugin surface', () => {
     }
   });
 
+  test('tug_hosts probes each host and reports doctor facts without dropping a row', async () => {
+    const doctor = {
+      protocol: { major: 1, minor: 4 },
+      agent: { version: '0.20.0', installationId: 'a'.repeat(32) },
+      os: 'linux',
+      arch: 'x86_64',
+      stateDir: '/state',
+      workspaceStateDir: '/workspaces',
+      state: { path: '/state', fsType: 'ext4', network: false, writable: true, freeBytes: 100, totalBytes: 1000 },
+      workspaceState: { path: '/workspaces', fsType: 'ext4', network: false, writable: true, freeBytes: 123, totalBytes: 456 },
+      warnings: [],
+      capabilities: { 'workspace.sync': 1 },
+    };
+    const client = { request: async (method) => {
+      assert.equal(method, 'doctor');
+      return doctor;
+    }, close: () => {} };
+    {
+      const { tools, cleanup } = await register(workspace, { connect: async () => client });
+      try {
+        const result = await tool(tools, 'tug_hosts').execute({}, context);
+        const row = result.output.hosts[0];
+        assert.equal(row.alias, 'node');
+        assert.equal(row.reachable, true);
+        assert.equal(row.reason, null);
+        assert.deepEqual(row.agent, { version: '0.20.0', os: 'linux', arch: 'x86_64' });
+        assert.deepEqual(row.state, { fsType: 'ext4', network: false });
+        assert.deepEqual(row.space, { freeBytes: 123, totalBytes: 456 });
+        assert.equal(result.output.selected, null);
+      } finally {
+        await cleanup();
+      }
+    }
+    {
+      const { tools, cleanup } = await register(workspace, {
+        connect: async () => { throw new Error('connection refused'); },
+      });
+      try {
+        const result = await tool(tools, 'tug_hosts').execute({ tags: ['linux'] }, context);
+        assert.equal(result.output.hosts.length, 1);
+        assert.equal(result.output.hosts[0].alias, 'node');
+        assert.equal(result.output.hosts[0].reachable, false);
+        assert.match(result.output.hosts[0].reason, /connection refused/);
+        assert.equal(result.output.hosts[0].agent, null);
+        assert.equal(result.output.hosts[0].state, null);
+        assert.equal(result.output.hosts[0].space, null);
+        assert.equal(result.output.selected, null);
+      } finally {
+        await cleanup();
+      }
+    }
+  });
+
   test('scratch host listing works without a project config', async () => {
     const { tools, cleanup } = await register('/nonexistent');
     try {

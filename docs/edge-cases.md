@@ -245,6 +245,14 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | HOST-03 | An idle supervisor of another version is replaced; a busy one defers | `test/unit/health.test.js` |
 | HOST-12 | Pool policy defaults to 4/168, accepts 16/8760, rejects out-of-range values and reaches claims | `test/unit/config.test.js`, `test/unit/operations.test.js`, `test/unit/supervisor.test.js` |
 
+## Doctor facts
+
+| ID | Statement | Test |
+|---|---|---|
+| DOCT-01 | `doctor` reports both state roots as `{path, fsType, network, writable, freeBytes, totalBytes}` with an additive warning array; the standalone agent prints the same payload | `fsinfo::tests::known_magic_names_are_exact_and_unknown_is_not_guessed`, `session::tests::doctor_reports_both_state_roots_as_additive_facts`, `test/unit/operations.test.js`, `test/unit/cli.test.js` |
+| DOCT-02 | Known `statfs` magics name ext4/tmpfs/nfs (and the fixed list); an unknown magic stays `unknown`; a failed stat reports `writable:false` and zero bytes; the network class covers nfs/nfs4/cifs/smb/9p/fuse.sshfs/afpfs only | `fsinfo::tests::known_magic_names_are_exact_and_unknown_is_not_guessed`, `fsinfo::tests::network_classification_uses_the_fixed_list`, `fsinfo::tests::a_missing_path_reports_unknown_and_is_not_writable`, `fsinfo::tests::warnings_use_the_fixed_code_and_deduplicate_the_same_path`, `fsinfo::tests::mount_table_escapes_are_decoded_for_fuse_subtypes` |
+| DOCT-03 | `tug doctor` renders text and full `--json`, and exits 8 exactly when a warning is present (0 otherwise); `--json` is additive | `test/unit/cli.test.js` |
+
 ## Host selection
 
 | ID | Statement | Test |
@@ -258,6 +266,10 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | SEL-07 | Removing a registry host is refused while another project names it in `hosts` or `roots`; implicit projects follow the registry | `test/unit/config.test.js` |
 | SEL-08 | A new project registered by `tug init` omits the allowlist and uses the registry | `test/unit/config.test.js` |
 | SEL-09 | Panel read and save routes use the default project for a projectless chat | `test/unit/service.test.js` |
+| SEL-10 | `host=auto` skips unreachable candidates, keeps registry order, and names every candidate and reason when none are reachable | `test/unit/hosts-resolve.test.js` |
+| SEL-11 | A reachable warm replica for the desired digest wins before free space; otherwise the most free state-root space wins; ties keep registry order | `test/unit/hosts-resolve.test.js` |
+| SEL-12 | Probes run in parallel under one per-host timeout; an explicit alias returns without a probe | `test/unit/hosts-resolve.test.js` |
+| SEL-13 | `tug_hosts` adds live `reachable`/`reason`/`agent`/`state`/`space` and a `selected` using the same rule without dropping a failed host; `tug hosts` adds the same only with `--probe` | `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
 
 ## Default workspace
 

@@ -45,6 +45,14 @@ derived configuration view and no default `result*` exclusion. A checkout-scoped
 its workspace id from `projectId + root` so existing checkout state remains addressable, but the
 scope itself is stored in the project file.
 
+Host selection is a diagnostic decision, not a scheduler. `host=auto` keeps the hosts that pass
+the project filters, probes them in parallel, and prefers a reachable host with a replica at the
+desired manifest digest, then the most free state-root space, then registry order. The one normal
+run scan produces that digest; selection never adds a scan. `doctor` exposes the same filesystem
+facts (`fsType`, `network`, `writable`, free/total) and warns when a state root is on a network
+filesystem where `flock`, `(dev,ino)` identity and the stat cache are unreliable. The warning is
+advisory; there is no new scheduling layer, quota or protocol capability.
+
 A project may be rooted at a repository subtree
 (`source:{kind:"subtree",path:"services/api"}`). The project id hashes the normalized remote and the
 canonical relative path; the effective root is `<toplevel>/<path>`, and excludes, `only`, scan and

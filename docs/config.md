@@ -38,7 +38,14 @@ root. Nothing is written to the repository.
 | `hosts.<alias>.replicaIdleHours` | integer | optional idle eviction age for derived replicas, 1–8760, default 168 (7 days) |
 
 Tags are how an agent selects a machine without a UI choice: `tug_hosts` lists them, and
-`tug_run` accepts `host: "auto"` plus required tags. They describe capability; they are not
+`tug_run` accepts `host: "auto"` plus required tags. `auto` first keeps only hosts that pass
+`requires`/`allow`/`tags`, then probes them in parallel (5 s each), prefers a reachable host with a
+replica at the desired manifest digest, then the most free state-root space, then registry order.
+`tug_hosts` reports the live `reachable`/`reason`/`agent`/`state`/`space` facts and the same
+`selected` rule; `tug hosts --probe` shows the same values without changing the registry-only
+default. A state root on `nfs`, `nfs4`, `cifs`, `smb`, `9p`, `fuse.sshfs` or `afpfs` produces a
+`STATE_FS_NETWORK` warning in `doctor`; it is advisory. See
+[ADR-0018](adr/0018-host-auto-derives-from-facts.md). Tags describe capability; they are not
 authorization. `allow` is controller-side policy: a host can be scratch-only or transfer-only
 without becoming a sync target. The operations are independent: `workspace` covers sync, status and
 workspace execution; `scratch` covers scratch execution/status; `transfer` covers upload and

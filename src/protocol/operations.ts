@@ -29,6 +29,10 @@ export interface ConnectOptions {
   readonly sshPath?: string;
   readonly helperPath?: string;
   readonly keyPath?: string;
+  /** SSH only: `ConnectTimeout` seconds; normal connections keep the transport default. */
+  readonly connectTimeoutSeconds?: number;
+  /** Handshake timeout for a probe; normal connections keep the client default. */
+  readonly timeoutMs?: number;
 }
 
 const PAGE = 5000;
@@ -61,8 +65,12 @@ export async function connectHost(host: Host, options: ConnectOptions = {}): Pro
       ...(options.sshPath === undefined ? {} : { sshPath: options.sshPath }),
       ...(options.helperPath === undefined ? {} : { helperPath: options.helperPath }),
       ...(options.keyPath === undefined ? {} : { keyPath: options.keyPath }),
+      ...(options.connectTimeoutSeconds === undefined ? {} : { connectTimeoutSeconds: options.connectTimeoutSeconds }),
     }),
-    { capabilities: [...REQUIRED_CAPABILITIES] },
+    {
+      capabilities: [...REQUIRED_CAPABILITIES],
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    },
   );
 }
 
@@ -103,6 +111,93 @@ export async function compileAgentMatcher(
     throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
   }
   return { ast: parseMatcherAst(compiled.ast), matcherDigest: compiled.matcherDigest };
+}
+
+/** One state-root snapshot in the additive `doctor` result. */
+export interface DoctorRootFacts {
+  readonly path: string;
+  readonly fsType: string;
+  readonly network: boolean;
+  readonly writable: boolean;
+  readonly freeBytes: number;
+  readonly totalBytes: number;
+}
+
+export interface DoctorWarning {
+  readonly code: string;
+  readonly path: string;
+  readonly fsType: string;
+  readonly message: string;
+}
+
+export interface DoctorReport {
+  readonly protocol: { readonly major: number; readonly minor: number };
+  readonly agent: { readonly version: string; readonly installationId?: string };
+  readonly os: string;
+  readonly arch: string;
+  readonly stateDir: string;
+  readonly workspaceStateDir: string;
+  /** Absent on an agent from before the additive facts. */
+  readonly state?: DoctorRootFacts;
+  readonly workspaceState?: DoctorRootFacts;
+  readonly warnings: readonly DoctorWarning[];
+  readonly capabilities: Readonly<Record<string, number>>;
+}
+
+function doctorFacts(value: unknown): DoctorRootFacts | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const entry = value as Record<string, unknown>;
+  const number = (field: unknown): number => typeof field === 'number' && Number.isFinite(field) && field >= 0 ? field : 0;
+  return {
+    path: typeof entry.path === 'string' ? entry.path : '',
+    fsType: typeof entry.fsType === 'string' && entry.fsType.length > 0 ? entry.fsType : 'unknown',
+    network: entry.network === true,
+    writable: entry.writable === true,
+    freeBytes: number(entry.freeBytes),
+    totalBytes: number(entry.totalBytes),
+  };
+}
+
+/** Read the diagnostic facts. Additive fields are optional so a 1.4 peer without them still answers. */
+export async function doctor(client: AgentClient, timeoutMs = 15_000): Promise<DoctorReport> {
+  const raw = (await client.request('doctor', {}, timeoutMs)) as Record<string, unknown>;
+  const protocol = raw.protocol && typeof raw.protocol === 'object' ? raw.protocol as Record<string, unknown> : {};
+  const agent = raw.agent && typeof raw.agent === 'object' ? raw.agent as Record<string, unknown> : {};
+  const capabilities = raw.capabilities && typeof raw.capabilities === 'object' && !Array.isArray(raw.capabilities)
+    ? Object.fromEntries(Object.entries(raw.capabilities).filter((entry): entry is [string, number] => typeof entry[1] === 'number'))
+    : {};
+  const warnings = Array.isArray(raw.warnings)
+    ? raw.warnings.flatMap((entry) => {
+      if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return [];
+      const warning = entry as Record<string, unknown>;
+      return [{
+        code: typeof warning.code === 'string' ? warning.code : 'UNKNOWN',
+        path: typeof warning.path === 'string' ? warning.path : '',
+        fsType: typeof warning.fsType === 'string' ? warning.fsType : 'unknown',
+        message: typeof warning.message === 'string' ? warning.message : '',
+      }];
+    })
+    : [];
+  const state = doctorFacts(raw.state);
+  const workspaceState = doctorFacts(raw.workspaceState);
+  return {
+    protocol: {
+      major: typeof protocol.major === 'number' ? protocol.major : 0,
+      minor: typeof protocol.minor === 'number' ? protocol.minor : 0,
+    },
+    agent: {
+      version: typeof agent.version === 'string' ? agent.version : 'unknown',
+      ...(typeof agent.installationId === 'string' ? { installationId: agent.installationId } : {}),
+    },
+    os: typeof raw.os === 'string' ? raw.os : 'unknown',
+    arch: typeof raw.arch === 'string' ? raw.arch : 'unknown',
+    stateDir: typeof raw.stateDir === 'string' ? raw.stateDir : '',
+    workspaceStateDir: typeof raw.workspaceStateDir === 'string' ? raw.workspaceStateDir : '',
+    ...(state === undefined ? {} : { state }),
+    ...(workspaceState === undefined ? {} : { workspaceState }),
+    warnings,
+    capabilities,
+  };
 }
 
 function operationId(): string {

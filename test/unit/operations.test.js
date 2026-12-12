@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, DOWNLOAD_IDLE_TIMEOUT_MS, DOWNLOAD_TOTAL_TIMEOUT_MS, downloadFile, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, openWorkspaceUnmanaged, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, resetScratchRootWarningsForTest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
+import { canonicalArtifactTarget, canonicalTransferSource, canonicalTransferTarget, checkScratchSpace, doctor, DOWNLOAD_IDLE_TIMEOUT_MS, DOWNLOAD_TOTAL_TIMEOUT_MS, downloadFile, ensureReplica, evictReplica, getRemoteBytes, listWorkspaces, MIN_SCRATCH_FREE_BYTES, openWorkspaceUnmanaged, ownershipDigest, putRemoteBytes, recoverWorkspace, removeWorkspace, resetScratchRootWarningsForTest, startExecCommand, syncPlanToken, syncWorkspace } from '../../dist/protocol/operations.js';
 import { acquireClaim, processOwner } from '../../dist/protocol/claim.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 import { canonicalPath } from '../helpers/paths.js';
@@ -30,6 +30,50 @@ describe('admin request timeouts', () => {
     await evictReplica(client, 'w', '/replica', 1, true);
     assert.deepEqual(calls.map(([method]) => method), ['workspace.remove', 'replica.evict']);
     assert.deepEqual(calls.map(([, , timeout]) => timeout), [1_800_000, 1_800_000]);
+  });
+});
+
+describe('doctor additive facts', () => {
+  test('parses both state roots and warnings, and tolerates an older payload', async () => {
+    const client = {
+      request: async (method, params) => {
+        assert.equal(method, 'doctor');
+        assert.deepEqual(params, {});
+        return {
+          protocol: { major: 1, minor: 4 },
+          agent: { version: '0.20.0' },
+          os: 'linux',
+          arch: 'x86_64',
+          stateDir: '/state',
+          workspaceStateDir: '/workspaces',
+          state: { path: '/state', fsType: 'tmpfs', network: false, writable: true, freeBytes: 10, totalBytes: 20 },
+          workspaceState: { path: '/workspaces', fsType: 'ext4', network: false, writable: true, freeBytes: 30, totalBytes: 40 },
+          warnings: [{ code: 'STATE_FS_NETWORK', path: '/state', fsType: 'nfs', message: 'network' }],
+          capabilities: { 'workspace.sync': 1 },
+        };
+      },
+    };
+    const report = await doctor(client);
+    assert.equal(report.protocol.major, 1);
+    assert.equal(report.agent.version, '0.20.0');
+    assert.equal(report.state.fsType, 'tmpfs');
+    assert.equal(report.workspaceState.freeBytes, 30);
+    assert.deepEqual(report.warnings, [{ code: 'STATE_FS_NETWORK', path: '/state', fsType: 'nfs', message: 'network' }]);
+
+    const older = await doctor({
+      request: async () => ({
+        protocol: { major: 1, minor: 4 },
+        agent: { version: '0.20.0' },
+        os: 'linux',
+        arch: 'x86_64',
+        stateDir: '/state',
+        workspaceStateDir: '/workspaces',
+        capabilities: {},
+      }),
+    });
+    assert.equal(older.state, undefined);
+    assert.equal(older.workspaceState, undefined);
+    assert.deepEqual(older.warnings, []);
   });
 });
 

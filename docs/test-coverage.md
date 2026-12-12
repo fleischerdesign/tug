@@ -93,6 +93,8 @@ same variable with a v0.19.x agent. Both prove refusals, not compatibility.
 | One tool-surface table: unique rows, drift-checked refusals, status list, descriptions and attached instruction | CTL-58 | `test/unit/surface.test.js`, `test/unit/plugin.test.js` |
 | Pool exhaustion holders, no retry | CTL-12 | `test/integration/pool.test.js` |
 | Config validation | — | `test/unit/config.test.js` |
+| Doctor state-root facts, fsType/network mapping and the fixed network warning | DOCT-01…DOCT-03 | `agent/src/fsinfo.rs`, `test/unit/operations.test.js`, `test/unit/cli.test.js` |
+| `host=auto` reachability/warm/space selection, parallel probes and `tug_hosts` live facts | SEL-10…SEL-13 | `test/unit/hosts-resolve.test.js`, `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
 | Project self-init, equivalent remote spellings and `from` recovery | PROJ-05…PROJ-14 | `test/unit/config.test.js`, `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
 | Repository subtree sources: identity, upward search, bindings, worktrees, validation, sync root and descriptor/status output | PROJ-15…PROJ-20 | `test/unit/config.test.js`, `test/unit/plugin.test.js`, `test/unit/cli.test.js`, `test/integration/subtree.test.js` |
 | `tug.own` split; strict deny blocks the ownership grant | — | `test/unit/plugin.test.js` |

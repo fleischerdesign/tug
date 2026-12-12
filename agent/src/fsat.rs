@@ -592,7 +592,10 @@ fn resolve_chain(
             parts.pop();
             parts
         };
-        (root_name.map(ToString::to_string), normalize_relative(&base, target)?)
+        (
+            root_name.map(ToString::to_string),
+            normalize_relative(&base, target)?,
+        )
     };
     let combined = if suffix.is_empty() {
         joined
@@ -639,7 +642,15 @@ fn canonicalize(
             } else {
                 format!("{}/{}", parts.join("/"), segment)
             };
-            return resolve_chain(roots, root_name, &link_rel, &target, &suffix, depth + 1, visited);
+            return resolve_chain(
+                roots,
+                root_name,
+                &link_rel,
+                &target,
+                &suffix,
+                depth + 1,
+                visited,
+            );
         }
         if index + 1 == segments.len() {
             return Some((root_name.map(ToString::to_string), rel.to_string()));
@@ -928,7 +939,9 @@ pub fn read_file_in(
         } else {
             format!("{}/{}", parent.parent_rel, parent.name)
         };
-        return Err(symlink_error(root, roots, root_name, path, &link_rel, &target, ""));
+        return Err(symlink_error(
+            root, roots, root_name, path, &link_rel, &target, "",
+        ));
     }
     if !is_regular(&stat) {
         return Err(FsError::path(
@@ -948,7 +961,9 @@ pub fn read_file_in(
             } else {
                 format!("{}/{}", parent.parent_rel, parent.name)
             };
-            return Err(symlink_error(root, roots, root_name, path, &link_rel, &target, ""));
+            return Err(symlink_error(
+                root, roots, root_name, path, &link_rel, &target, "",
+            ));
         }
         Err(error) => return Err(io_error(error)),
     };
@@ -991,7 +1006,9 @@ pub fn write_target_in(
             } else {
                 format!("{}/{}", parent.parent_rel, parent.name)
             };
-            Err(symlink_error(root, roots, root_name, path, &link_rel, &target, ""))
+            Err(symlink_error(
+                root, roots, root_name, path, &link_rel, &target, "",
+            ))
         }
         Ok(stat) if is_regular(&stat) => {
             let file = open_leaf_read(&parent.dir, &parent.name).map_err(io_error)?;
@@ -1069,7 +1086,9 @@ pub fn open_dir_in(
         } else {
             format!("{}/{}", walk.parent_rel, walk.leaf)
         };
-        return Err(symlink_error(root, roots, root_name, path, &link_rel, &target, ""));
+        return Err(symlink_error(
+            root, roots, root_name, path, &link_rel, &target, "",
+        ));
     }
     if !is_dir(&stat) {
         return Err(FsError::path(

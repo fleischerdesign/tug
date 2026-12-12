@@ -244,7 +244,10 @@ fn read_attached_kind(state: &Path, kind: &str) -> Result<Option<AttachedState>,
     let value: AttachedState = serde_json::from_str(&text)
         .map_err(|error| format!("STORE_CORRUPT attached state is corrupt: {error}"))?;
     if value.kind != kind {
-        return Err(format!("STORE_CORRUPT {} has an unknown kind", file.display()));
+        return Err(format!(
+            "STORE_CORRUPT {} has an unknown kind",
+            file.display()
+        ));
     }
     Ok(Some(value))
 }
@@ -261,7 +264,10 @@ pub fn read_attached_any(state: &Path) -> Result<Option<AttachedState>, String> 
     let value: AttachedState = serde_json::from_str(&text)
         .map_err(|error| format!("STORE_CORRUPT attached state is corrupt: {error}"))?;
     if value.kind != "attached" && value.kind != "attached-root" {
-        return Err(format!("STORE_CORRUPT {} has an unknown kind", file.display()));
+        return Err(format!(
+            "STORE_CORRUPT {} has an unknown kind",
+            file.display()
+        ));
     }
     Ok(Some(value))
 }
@@ -291,7 +297,9 @@ pub fn validate_root_name(name: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!("INVALID_REQUEST invalid attached root name {name:?}"))
+        Err(format!(
+            "INVALID_REQUEST invalid attached root name {name:?}"
+        ))
     }
 }
 
@@ -2449,7 +2457,13 @@ pub fn attach_secondary_root(
                     }]}),
                 ))
             }
-            Err(error) => return Err(OpenError::with_data(error.code, error.message, error.data.unwrap_or_else(|| serde_json::json!({})))),
+            Err(error) => {
+                return Err(OpenError::with_data(
+                    error.code,
+                    error.message,
+                    error.data.unwrap_or_else(|| serde_json::json!({})),
+                ))
+            }
         };
         let root = resolve_root(root_input)?;
         assert_root_unowned(&secondary_id, &root)?;
@@ -2634,10 +2648,7 @@ pub fn remove_secondary_root(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_millis() as u64)
         .unwrap_or(0);
-    let tombstone = secondary_state.with_file_name(format!(
-        ".remove-{}@{name}@{stamp}",
-        id
-    ));
+    let tombstone = secondary_state.with_file_name(format!(".remove-{}@{name}@{stamp}", id));
     fs::rename(&secondary_state, &tombstone).map_err(|error| {
         OpenError::from(format!(
             "INTERNAL could not stage attached root {id}@{name}: {error}"

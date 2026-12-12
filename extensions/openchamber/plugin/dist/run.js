@@ -145,6 +145,18 @@ async function prepareScan(client, config, options, matcher) {
         scanned,
     };
 }
+/**
+ * Prepare the one local scan used by host selection and by the run that follows. The matcher AST
+ * is portable across protocol-1.4 agents; the returned scan is passed back through `RunOptions`.
+ */
+export async function prepareRunSelection(client, config, options) {
+    const excludes = excludesOf(config, options.excludes);
+    const only = onlyOf(config);
+    const matcher = options.timings === undefined
+        ? await compileAgentMatcher(client, excludes, only)
+        : await options.timings.measure('matcherCompile', () => compileAgentMatcher(client, excludes, only));
+    return prepareScan(client, config, options, matcher);
+}
 function summarizeSnapshot(summary) {
     return {
         mode: 'noop',
@@ -220,8 +232,10 @@ export async function prepareBackgroundRun(client, config, host, options, operat
     const only = onlyOf(config);
     const timings = options.timings;
     const measured = (phase, work) => timings === undefined ? work() : timings.measure(phase, work);
-    const agentMatcher = await measured('matcherCompile', () => compileAgentMatcher(client, excludes, only));
-    const prepared = await prepareScan(client, config, options, agentMatcher);
+    const agentMatcher = options.prepared === undefined
+        ? await measured('matcherCompile', () => compileAgentMatcher(client, excludes, only))
+        : undefined;
+    const prepared = options.prepared ?? await prepareScan(client, config, options, agentMatcher);
     const matcherDigest = prepared.matcherDigest;
     const desiredManifestDigest = prepared.scanned.digest;
     await openWorkspace(client, config.name, host.root, false, options.signal);
@@ -310,12 +324,12 @@ export async function runWorkspace(client, config, host, options, operations = d
     // describe one snapshot of the tree.
     const excludes = excludesOf(config, options.excludes);
     const only = onlyOf(config);
-    const agentMatcher = requested === 'never'
+    const agentMatcher = requested === 'never' || options.prepared !== undefined
         ? undefined
         : await timings.measure('matcherCompile', () => compileAgentMatcher(client, excludes, only));
-    const prepared = agentMatcher === undefined
+    const prepared = requested === 'never'
         ? undefined
-        : await prepareScan(client, config, options, agentMatcher);
+        : options.prepared ?? (agentMatcher === undefined ? undefined : await prepareScan(client, config, options, agentMatcher));
     const desiredManifestDigest = prepared?.scanned.digest;
     const matcherDigest = prepared?.matcherDigest
         ?? await timings.measure('matcherCompile', () => compileMatcherDigest(client, excludes, only));

@@ -119,15 +119,18 @@ export function connectionOptionsFor(transport, agentPath, env = process.env, cw
     return irohTransportPaths(env, cwd);
 }
 const SAFE_AGENT_PATH = /^[A-Za-z0-9._/+-]+$/;
-export function sshArgs(host, agentPath) {
+export function sshArgs(host, agentPath, connectTimeoutSeconds = 10) {
     if (!SAFE_AGENT_PATH.test(agentPath)) {
         throw new Error(`agent path ${JSON.stringify(agentPath)} contains characters that are unsafe over SSH`);
+    }
+    if (!Number.isInteger(connectTimeoutSeconds) || connectTimeoutSeconds <= 0) {
+        throw new Error(`SSH ConnectTimeout must be a positive integer, got ${connectTimeoutSeconds}`);
     }
     return [
         '-T',
         '-o', 'BatchMode=yes',
         '-o', 'StrictHostKeyChecking=yes',
-        '-o', 'ConnectTimeout=10',
+        '-o', `ConnectTimeout=${connectTimeoutSeconds}`,
         '-o', 'ServerAliveInterval=15',
         '-o', 'ServerAliveCountMax=4',
         '-p', String(host.port),
@@ -222,8 +225,8 @@ export function spawnTransport(command, args, env) {
         },
     };
 }
-export function sshTransport(host, agentPath, env, sshPath) {
-    return spawnTransport(sshPath ?? sshPathOverride() ?? 'ssh', sshArgs(host, agentPath), env === undefined ? process.env : { ...process.env, ...env });
+export function sshTransport(host, agentPath, env, sshPath, connectTimeoutSeconds = 10) {
+    return spawnTransport(sshPath ?? sshPathOverride() ?? 'ssh', sshArgs(host, agentPath, connectTimeoutSeconds), env === undefined ? process.env : { ...process.env, ...env });
 }
 export function irohTransport(transport, helperPath, keyPath, env) {
     return spawnTransport(helperPath, irohArgs(transport, keyPath), env === undefined ? process.env : { ...process.env, ...env });
@@ -235,7 +238,7 @@ export function openTransport(transport, options) {
             if (options.agentPath === undefined || options.agentPath.length === 0) {
                 throw new Error('ssh transport needs an agent path');
             }
-            return sshTransport(transport, options.agentPath, options.env, options.sshPath);
+            return sshTransport(transport, options.agentPath, options.env, options.sshPath, options.connectTimeoutSeconds ?? 10);
         }
         case 'iroh': {
             const helperPath = options.helperPath ?? irohHelperPath();

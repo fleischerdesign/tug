@@ -6,14 +6,14 @@ import { hostAllows, createProjectFromRegistry, loadHostsOnlyConfig, loadSession
 import { parseDurationMs } from '../duration.js';
 import { agentPathOverride, assertNoRemovedEnvironment } from '../env.js';
 import { TugError, friendlyErrorMessage } from '../errors.js';
-import { hostViews, selectHost } from '../hosts.js';
+import { HostUnreachableError, hostViews, probeHost, resolveHost, selectHost, withProbes } from '../hosts.js';
 import { assertRelativePath } from '../paths.js';
 import { inspectProcesses, unavailableProcessReport } from '../processes.js';
 import { configuredStateRoot } from '../jobs/paths.js';
 import { createFileScanCacheStore } from '../protocol/scan-cache.js';
 import { emptyScanStats } from '../protocol/workspace.js';
 import { commandLabelOf, exitLabelOf, stateLabelOf, targetLabelOf } from '../labels.js';
-import { prepareBackgroundRun, runWorkspace, syncOnlyState } from '../run.js';
+import { prepareBackgroundRun, prepareRunSelection, runWorkspace, syncOnlyState } from '../run.js';
 import { MODEL_TEXT_MAX_CHARS } from '../remote-text.js';
 import { scratchConfig } from '../scratch.js';
 import { attachedState, poolSummary, replicaState } from '../status.js';
@@ -40,6 +40,26 @@ function schema(properties, required = []) {
 function output(properties, required = []) {
     return schema(properties, required);
 }
+const PROBED_HOST_FIELDS = {
+    reachable: { type: 'boolean' },
+    reason: { type: ['string', 'null'] },
+    agent: {
+        type: ['object', 'null'],
+        properties: { version: string, os: string, arch: string },
+        required: ['version', 'os', 'arch'],
+    },
+    state: {
+        type: ['object', 'null'],
+        properties: { fsType: string, network: { type: 'boolean' } },
+        required: ['fsType', 'network'],
+    },
+    space: {
+        type: ['object', 'null'],
+        properties: { freeBytes: { type: 'number' }, totalBytes: { type: 'number' } },
+        required: ['freeBytes', 'totalBytes'],
+    },
+};
+const PROBED_HOST_REQUIRED = ['reachable', 'reason', 'agent', 'state', 'space'];
 function jsonResult(value, metadata) {
     return { content: JSON.stringify(value), output: value, metadata };
 }
@@ -562,6 +582,7 @@ export default {
                 ...hostPolicy(host),
                 timings,
                 ...scanOptions,
+                ...(options.prepared === undefined ? {} : { prepared: options.prepared }),
                 signal: context?.signal,
                 onSyncProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                 argv: exec.argv,
@@ -586,6 +607,7 @@ export default {
                     ...hostPolicy(host),
                     timings,
                     ...scanOptions,
+                    ...(options.prepared === undefined ? {} : { prepared: options.prepared }),
                     signal: context?.signal,
                     onSyncProgress: (update) => progress({ ...update, workspace: workspaceLabel(config), host: host.alias }),
                     argv: exec.argv,
@@ -1202,11 +1224,6 @@ export default {
                 async execute(input, context) {
                     const selected = targetOf(input) ?? 'workspace';
                     const config = await workspaceOfTarget(ctx, context, targetOf(input), 'tug_run');
-                    const host = selectHost(config, {
-                        ...(typeof input.host === 'string' ? { host: input.host } : {}),
-                        ...(Array.isArray(input.tags) ? { tags: input.tags.map(String) } : {}),
-                        operation: selected === 'scratch' ? 'scratch' : 'workspace',
-                    });
                     const runRoot = selected === 'scratch' ? 'scratch' : config.attached ? 'attached' : 'managed';
                     assertSurface('tug_run', {
                         rootKind: runRoot,
@@ -1214,7 +1231,6 @@ export default {
                         hostAllow: 'allowed',
                         capability: surfaceCapabilityOf(runRoot),
                     });
-                    const exec = validateExec(config, host, input);
                     const extra = Array.isArray(input.excludes) ? input.excludes.map(String) : [];
                     const excludes = selected === 'scratch' ? [] : [...new Set([...config.excludes, ...extra])];
                     const only = selected === 'scratch' ? [] : [...(config.only ?? [])];
@@ -1227,6 +1243,54 @@ export default {
                     if (selected === 'scratch' && (syncMode === 'plan' || syncMode === 'apply')) {
                         throw new AgentError('INVALID_REQUEST', 'scratch has no source tree; sync=plan/apply requires target="workspace"');
                     }
+                    const argvInput = input.argv;
+                    if (!Array.isArray(argvInput) || argvInput.length === 0) {
+                        throw new AgentError('INVALID_REQUEST', 'argv must contain at least one command');
+                    }
+                    const argvValues = argvInput.map(String);
+                    const hostValue = typeof input.host === 'string' ? input.host : undefined;
+                    const auto = hostValue === undefined || hostValue === '' || hostValue === 'auto';
+                    const query = {
+                        ...(hostValue === undefined ? {} : { host: hostValue }),
+                        ...(Array.isArray(input.tags) ? { tags: input.tags.map(String) } : {}),
+                        operation: selected === 'scratch' ? 'scratch' : 'workspace',
+                    };
+                    const probe = (candidate, digest) => probeHost(candidate, {
+                        workspaceId: config.name,
+                        agentPath: agentPath(),
+                        ...(digest === undefined ? {} : { desiredManifestDigest: digest }),
+                        ...(options.connect === undefined ? {} : { connect: options.connect }),
+                    });
+                    let host;
+                    let prepared;
+                    try {
+                        if (auto && selected === 'workspace' && config.attached === undefined && syncMode !== 'never' && syncMode !== 'plan') {
+                            const preliminary = await resolveHost(config, query, { probe });
+                            prepared = await withClient(preliminary, context, (client) => prepareRunSelection(client, config, {
+                                argv: argvValues,
+                                sync: syncMode,
+                                excludes: extra,
+                                ...scanOptions,
+                            }), { closeOnAbort: false });
+                            host = await resolveHost(config, query, {
+                                probe,
+                                desiredManifestDigest: prepared.scanned.digest,
+                            });
+                        }
+                        else if (config.attached !== undefined) {
+                            host = selectHost(config, query);
+                        }
+                        else {
+                            host = await resolveHost(config, query, { probe });
+                        }
+                    }
+                    catch (error) {
+                        if (error instanceof HostUnreachableError) {
+                            throw new AgentError('INVALID_FRAME', error.message, true, { candidates: error.probes.map((entry) => `${entry.alias}: ${entry.reason ?? 'unreachable'}`) });
+                        }
+                        throw error;
+                    }
+                    const exec = validateExec(config, host, input);
                     const background = input.background === true;
                     const metadata = {
                         ...exec.metadata,
@@ -1301,11 +1365,11 @@ export default {
                     }
                     if (background) {
                         await assertShellPermission(ctx, context, exec, { target: selected, background: true, sync: syncMode, excludes, only });
-                        const started = await startBackground(context, config, host, exec, selected, { sync: syncMode, extra });
+                        const started = await startBackground(context, config, host, exec, selected, { sync: syncMode, extra, ...(prepared === undefined ? {} : { prepared }) });
                         return started.result;
                     }
                     await assertShellPermission(ctx, context, exec, { target: selected, background: false, sync: syncMode, excludes, only });
-                    const { result, timings } = await runForeground(context, config, host, exec, selected, { sync: syncMode, extra });
+                    const { result, timings } = await runForeground(context, config, host, exec, selected, { sync: syncMode, extra, ...(prepared === undefined ? {} : { prepared }) });
                     return jsonResult(runOutput(config, host, exec.argv, false, result.state, result.sync, result.exec, result.exec?.jobId ?? '', false, selected), {
                         host: host.alias,
                         target: selected,
@@ -1328,8 +1392,14 @@ export default {
                 output: output({
                     workspace: string,
                     target: string,
-                    hosts: { type: 'array', items: schema({ alias: string, tags: stringArray, tagsLabel: string, operations: stringArray, operationsLabel: string }, ['alias', 'tags', 'tagsLabel', 'operations', 'operationsLabel']) },
-                    items: { type: 'array', items: schema({ alias: string, tags: stringArray, tagsLabel: string, operations: stringArray, operationsLabel: string }, ['alias', 'tags', 'tagsLabel', 'operations', 'operationsLabel']) },
+                    hosts: {
+                        type: 'array',
+                        items: schema({ alias: string, tags: stringArray, tagsLabel: string, operations: stringArray, operationsLabel: string, ...PROBED_HOST_FIELDS }, ['alias', 'tags', 'tagsLabel', 'operations', 'operationsLabel', ...PROBED_HOST_REQUIRED]),
+                    },
+                    items: {
+                        type: 'array',
+                        items: schema({ alias: string, tags: stringArray, tagsLabel: string, operations: stringArray, operationsLabel: string, ...PROBED_HOST_FIELDS }, ['alias', 'tags', 'tagsLabel', 'operations', 'operationsLabel', ...PROBED_HOST_REQUIRED]),
+                    },
                     selected: { type: ['string', 'null'] },
                 }, ['workspace', 'target', 'hosts', 'items', 'selected']),
                 async execute(input, context) {
@@ -1345,19 +1415,30 @@ export default {
                                 ? 'workspace'
                                 : undefined;
                     const views = hostViews(config).filter((view) => operation === undefined || view.operations.includes(operation));
+                    const probeOptions = {
+                        workspaceId: config.name,
+                        agentPath: agentPath(),
+                        ...(options.connect === undefined ? {} : { connect: options.connect }),
+                    };
+                    const probes = await Promise.all(views.map((view) => probeHost(config.hosts[view.alias], probeOptions)));
+                    const rows = withProbes(views, probes);
+                    const cached = new Map(probes.map((probe) => [probe.alias, probe]));
+                    const probe = async (candidate, digest) => digest === undefined
+                        ? cached.get(candidate.alias) ?? probeHost(candidate, { ...probeOptions, workspaceId: config.name })
+                        : probeHost(candidate, { ...probeOptions, workspaceId: config.name, desiredManifestDigest: digest });
                     let selected = null;
                     if (Array.isArray(input.tags) && input.tags.length > 0) {
                         try {
-                            selected = selectHost(config, {
+                            selected = (await resolveHost(config, {
                                 tags: input.tags.map(String),
                                 ...(operation === undefined ? {} : { operation }),
-                            }).alias;
+                            }, { probe })).alias;
                         }
                         catch {
                             selected = null;
                         }
                     }
-                    return jsonResult({ workspace: workspaceLabel(config), target: selectedTarget ?? 'workspace', hosts: views, items: views, selected });
+                    return jsonResult({ workspace: workspaceLabel(config), target: selectedTarget ?? 'workspace', hosts: rows, items: rows, selected });
                 },
             });
             addTool({

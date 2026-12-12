@@ -339,8 +339,12 @@ fn attached_entry(
     sizes: bool,
     budget: &mut SizeBudget,
 ) -> Result<Value, String> {
-    let attached = workspace::read_attached_any(state_dir)?
-        .ok_or_else(|| format!("STORE_CORRUPT {} has no attached marker", state_dir.display()))?;
+    let attached = workspace::read_attached_any(state_dir)?.ok_or_else(|| {
+        format!(
+            "STORE_CORRUPT {} has no attached marker",
+            state_dir.display()
+        )
+    })?;
     let mut entry = json!({
         "workspaceId": id,
         "root": attached.root,

@@ -7,6 +7,7 @@ mod admin;
 mod exec;
 mod frame;
 mod fsat;
+mod fsinfo;
 mod identity;
 mod migrate;
 mod model;
@@ -71,16 +72,13 @@ fn doctor() -> ExitCode {
             return ExitCode::from(1);
         }
     }
-    let request = serde_json::json!({
-        "jsonrpc": "2.0", "id": "doctor", "method": "doctor", "params": {}
+    let response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": "doctor",
+        "result": session.doctor_result(),
     });
-    match session.handle(&request.to_string()) {
-        session::Action::Reply(reply) => {
-            println!("{reply}");
-            ExitCode::SUCCESS
-        }
-        _ => ExitCode::from(1),
-    }
+    println!("{response}");
+    ExitCode::SUCCESS
 }
 
 fn run() -> ExitCode {

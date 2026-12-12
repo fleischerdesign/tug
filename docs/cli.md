@@ -8,8 +8,8 @@ tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--e
 tug init [--host <existing alias>] --subtree <repo-path> [--id <32hex>] [--excludes pat,pat] [--only /prefix,/prefix]
 tug init --id <32hex> [--host <existing alias>]
 tug default [<project-dir>] [--clear] [--json]
-tug doctor [--host <alias>] [--agent-path PATH]
-tug hosts [--tag a,b] [--json]
+tug doctor [--host <alias>] [--agent-path PATH] [--json]
+tug hosts [--tag a,b] [--probe] [--json]
 tug status --host <alias> [--processes] [--json]
 tug recover --host <alias> [--abort] [--accept-root sha256:...] [--json]
 tug sync --host <alias> (--plan | --apply) [--exclude pat,pat] [--adopt] [--replica N] [--accept-root N:sha256:...] [--plan-token TOKEN]
@@ -180,8 +180,15 @@ cache for every command that scans the local tree: `tug run`, `tug sync` (`--pla
 `tug workspaces own` and the matching tools; `verify` adds the per-file audit; any other value
 behaves like `on`. `--sync never` and `tug exec` do not scan and therefore ignore it.
 
-`tug run --host auto --tag linux -- cargo test` selects the first configured host carrying every
-requested tag. The selection is an agent decision; there is no UI sync switch.
+`tug run --host auto --tag linux -- cargo test` keeps every configured host carrying the requested
+tags and every other filter, then probes those candidates in parallel with a 5 s budget. It prefers
+a reachable host with a replica at the desired manifest digest, then the most free state-root
+space, then registry order. An unreachable candidate is skipped; when every candidate is
+unreachable the error names each alias and reason. For a run that scans, the one normal scan is
+prepared first and reused, so selection adds no second scan; `sync=never`/`sync=plan` select by
+reachability and space. Explicit `--host <alias>` is unchanged and performs no probe. Other
+commands keep explicit hosts; `--host auto` there is a usage error. The tool `tug_run` follows the
+same rule when its `host` is absent or `auto`.
 
 `--scratch` selects a private remote-only space for the current directory and shared config; the
 OpenCode plugin keys scratch by session instead. It has no source and no sync; `run`, `exec`,
@@ -414,6 +421,31 @@ fetched ./out/app (4.1 MB) sha256:…
 The digest is verified against the agent's report before the file is written. The destination
 parent directory must already exist; this lets the permission bind the directory that is actually
 used.
+
+## Doctor
+
+```sh
+tug doctor --host workstation
+tug doctor --host workstation --json
+```
+
+`tug doctor` prints the protocol, agent version, os/arch, the identity and workspace state paths,
+their `fsType`, `network` and `writable` flags, free/total bytes and every warning. A network state
+root (`nfs`, `nfs4`, `cifs`, `smb`, `9p`, `fuse.sshfs`, `afpfs`) produces a
+`STATE_FS_NETWORK` warning; the command then exits 8. Without a warning it exits 0. `--json` prints
+`{node, hosts:[{alias, …full doctor result}]}`. The standalone `tug-agent doctor` prints the same
+result object from the same agent function. These fields are additive under protocol 1.4; a client
+that does not know them ignores them.
+
+## Hosts
+
+`tug hosts` without flags is still the registry-only view and performs no network operation.
+`--probe` adds one read-only doctor probe per listed host, in parallel and bounded by the same 5 s
+per-host budget. The text output adds reachability, agent version/os/arch, state-root filesystem
+and free/total bytes; `--json` carries `reachable`, `reason`, `agent`, `state`, `space` and
+`selected`. A failed probe leaves the row in place. `selected` uses the `host=auto` rule without a
+desired digest. `--tag` still filters and reports the selected alias; without `--probe` selection
+remains registry order.
 
 ## Status
 

@@ -6,6 +6,7 @@ import { describe, test } from 'node:test';
 import { hostViews, selectHost } from '../../dist/hosts.js';
 import { runWorkspace, syncForRun, syncOnlyState } from '../../dist/run.js';
 import { AgentError } from '../../dist/protocol/errors.js';
+import { emptyScanStats } from '../../dist/protocol/workspace.js';
 
 function workspace() {
   return {
@@ -80,6 +81,48 @@ describe('host selection', () => {
       ['a', 'linux, gpu'],
       ['b', 'linux'],
     ]);
+  });
+});
+
+describe('prepared host-selection scan', () => {
+  test('a prepared scan is reused and policy.compile is not called twice', async () => {
+    const config = workspace();
+    const calls = [];
+    const client = fakeClient();
+    client.request = async (method) => {
+      calls.push(method);
+      if (method === 'policy.compile') throw new Error('a prepared scan must not compile again');
+      if (method === 'workspace.open') return { generation: 0, manifestDigest: 'sha256:x', recovery: false };
+      if (method === 'replica.claim') return {
+        claimId: 'claim-run', replicaId: 0, root: '/replica/a', generation: 0,
+        manifestDigest: 'sha256:x', matcherDigest: `sha256:${'0'.repeat(64)}`,
+      };
+      if (method === 'replica.release') return { released: true };
+      throw new Error(`unexpected ${method}`);
+    };
+    const prepared = {
+      source: config.dir,
+      excludes: config.excludes,
+      only: [],
+      matcherDigest: `sha256:${'0'.repeat(64)}`,
+      ast: { version: 1, patterns: [] },
+      scanned: { digest: 'sha256:prepared', stats: emptyScanStats() },
+    };
+    const seen = [];
+    const result = await runWorkspace(client, config, config.hosts.a, {
+      argv: ['true'],
+      prepared,
+      sync: 'auto',
+    }, {
+      sync: async (_client, options) => {
+        seen.push(options.scan?.scanned.digest);
+        return syncSummary(0);
+      },
+      exec: async () => execResult(),
+    });
+    assert.deepEqual(seen, ['sha256:prepared']);
+    assert.equal(result.scan.scans, 0);
+    assert.equal(calls.includes('policy.compile'), false);
   });
 });
 

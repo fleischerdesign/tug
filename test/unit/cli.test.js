@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
-import { scanCacheOptionsFor, statusKind } from '../../dist/cli.js';
+import { doctorExitCode, scanCacheOptionsFor, statusKind } from '../../dist/cli.js';
 import { configPaths, defaultWorkspaceName, loadConfig } from '../../dist/config.js';
 import { attachedState } from '../../dist/status.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
@@ -61,6 +61,13 @@ describe('scan cache adapter policy', () => {
     const verify = scanCacheOptionsFor(envFor('verify', verifyState));
     assert.ok(verify.scanCache, 'verify uses the cache');
     assert.equal(verify.scanVerify, true);
+  });
+});
+
+describe('doctor exit code', () => {
+  test('is 8 exactly when the doctor answer carries a warning', () => {
+    assert.equal(doctorExitCode([]), 0);
+    assert.equal(doctorExitCode([{ code: 'STATE_FS_NETWORK' }]), 8);
   });
 });
 
@@ -438,6 +445,37 @@ describe('tug init', () => {
   });
 });
 
+describe('host facts and auto selection', () => {
+  test('tug hosts --probe adds live facts and keeps an unreachable row', { timeout: 30_000 }, async () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'hosts-probe-'));
+    const configDir = path.join(root, 'config');
+    fs.mkdirSync(configDir);
+    writeHosts(configDir, { dead: { ssh: 'u@127.0.0.1', port: 1 } });
+    writeProject(root, configDir, { name: 'hosts-probe', roots: { dead: path.join(root, 'remote') } });
+    const plain = spawnSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.equal(Object.hasOwn(JSON.parse(plain.stdout).hosts[0], 'reachable'), false);
+
+    const probed = spawnSync(process.execPath, [cli, 'hosts', '--probe', '--json', '--config-dir', configDir], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
+    assert.equal(probed.status, 0, probed.stderr);
+    const rows = JSON.parse(probed.stdout).hosts;
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].alias, 'dead');
+    assert.equal(rows[0].reachable, false);
+    assert.equal(typeof rows[0].reason, 'string');
+    assert.equal(rows[0].agent, null);
+    assert.equal(rows[0].state, null);
+    assert.equal(rows[0].space, null);
+  });
+});
+
 const agentBinary = path.resolve(process.env.TUG_AGENT_BIN ?? 'agent/target/debug/tug-agent');
 
 describe('CLI attached status through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
@@ -584,6 +622,139 @@ describe('CLI scratch transfer through a local transport', { skip: !fs.existsSyn
     ], { cwd: root, encoding: 'utf8', env });
     assert.equal(fetched.status, 0, fetched.stderr);
     assert.equal(fs.readFileSync(path.join(destination, 'input.txt'), 'utf8'), 'scratch through the CLI\n');
+  });
+});
+
+describe('CLI doctor and host=auto through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  function localSetup(name) {
+    const root = fs.mkdtempSync(path.join(tmp, name));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const project = path.join(root, 'project');
+    for (const dir of [home, configDir, stateDir, project]) fs.mkdirSync(dir);
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      TUG_CONFIG_DIR: configDir,
+      TUG_STATE_DIR: stateDir,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
+    };
+    return { root, home, configDir, stateDir, project, env };
+  }
+
+  test('tug doctor reports state-root facts and the standalone agent uses the same payload', { timeout: 60_000 }, () => {
+    const setup = localSetup('doctor-facts-');
+    writeHosts(setup.configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(setup.project, setup.configDir, { name: 'doctor-facts', roots: { local: path.join(setup.root, 'remote') } });
+    const run = (args, cwd = setup.project) => spawnSync(process.execPath, [cli, ...args], {
+      cwd, encoding: 'utf8', env: setup.env, timeout: 30_000,
+    });
+    const json = run(['doctor', '--host', 'local', '--json', '--config-dir', setup.configDir]);
+    assert.equal(json.status, 0, json.stderr);
+    const report = JSON.parse(json.stdout).hosts[0];
+    assert.equal(report.alias, 'local');
+    assert.equal(report.protocol.major, 1);
+    assert.equal(typeof report.agent.version, 'string');
+    for (const key of ['state', 'workspaceState']) {
+      assert.equal(typeof report[key].path, 'string');
+      assert.equal(typeof report[key].fsType, 'string');
+      assert.equal(typeof report[key].network, 'boolean');
+      assert.equal(typeof report[key].writable, 'boolean');
+      assert.equal(typeof report[key].freeBytes, 'number');
+      assert.equal(typeof report[key].totalBytes, 'number');
+    }
+    assert.ok(Array.isArray(report.warnings));
+
+    const text = run(['doctor', '--host', 'local', '--config-dir', setup.configDir]);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /state /);
+    assert.match(text.stdout, /workspaceState /);
+    assert.match(text.stdout, /fsType|ext4|tmpfs|overlay|unknown/);
+
+    const standalone = spawnSync(agentBinary, ['doctor'], {
+      cwd: setup.root,
+      encoding: 'utf8',
+      env: { ...setup.env },
+      timeout: 30_000,
+    });
+    assert.equal(standalone.status, 0, standalone.stderr);
+    const direct = JSON.parse(standalone.stdout).result;
+    for (const key of ['state', 'workspaceState']) {
+      for (const field of ['path', 'fsType', 'network', 'writable', 'totalBytes']) {
+        assert.deepEqual(direct[key][field], report[key][field], `${key}.${field}`);
+      }
+      assert.equal(typeof direct[key].freeBytes, 'number');
+      assert.equal(typeof report[key].freeBytes, 'number');
+    }
+    assert.deepEqual(direct.warnings, report.warnings);
+  });
+
+  test('host=auto reuses the selection scan for a managed run', { timeout: 60_000 }, () => {
+    const setup = localSetup('auto-managed-');
+    writeHosts(setup.configDir, { local: { ssh: 'u@local', port: 22 } });
+    const remoteRoot = path.join(setup.root, 'remote');
+    writeProject(setup.project, setup.configDir, {
+      name: 'auto-managed',
+      roots: { local: remoteRoot },
+      excludes: [],
+    });
+    fs.writeFileSync(path.join(setup.project, 'file.txt'), 'selected once\n');
+    const run = spawnSync(process.execPath, [
+      cli, 'run', '--host', 'auto', '--json', '--config-dir', setup.configDir, '--', 'sh', '-c', 'cat file.txt',
+    ], { cwd: setup.project, encoding: 'utf8', env: setup.env, timeout: 30_000 });
+    assert.equal(run.status, 0, run.stderr);
+    const value = JSON.parse(run.stdout);
+    assert.equal(value.host, 'local');
+    assert.equal(value.exitCode, 0);
+    assert.equal(value.scan.scans, 1, 'selection and sync share one local scan');
+  });
+
+  test('host=auto skips an unreachable candidate and reports every dead candidate', { timeout: 60_000 }, () => {
+    const setup = localSetup('auto-run-');
+    writeHosts(setup.configDir, {
+      dead: { ssh: 'u@127.0.0.1', port: 1 },
+      local: { ssh: 'u@local', port: 22 },
+    });
+    const run = (args) => spawnSync(process.execPath, [cli, ...args], {
+      cwd: setup.root, encoding: 'utf8', env: setup.env, timeout: 30_000,
+    });
+    const executed = run(['run', '--scratch', '--host', 'auto', '--config-dir', setup.configDir, '--', 'sh', '-c', 'echo auto-ok']);
+    assert.equal(executed.status, 0, executed.stderr);
+    assert.equal(executed.stdout, 'auto-ok\n');
+
+    const deadConfig = path.join(setup.root, 'dead-config');
+    fs.mkdirSync(deadConfig);
+    writeHosts(deadConfig, {
+      first: { ssh: 'u@127.0.0.1', port: 1 },
+      second: { ssh: 'u@127.0.0.1', port: 2 },
+    });
+    const failing = path.join(setup.root, 'ssh-fail');
+    fs.writeFileSync(failing, '#!/bin/sh\nexit 255\n');
+    fs.chmodSync(failing, 0o755);
+    const refused = spawnSync(process.execPath, [
+      cli, 'run', '--scratch', '--host', 'auto', '--config-dir', deadConfig, '--', 'true',
+    ], { cwd: setup.root, encoding: 'utf8', env: { ...setup.env, TUG_SSH_PATH: failing }, timeout: 30_000 });
+    assert.equal(refused.status, 4, refused.stderr);
+    assert.match(refused.stderr, /node-unreachable/);
+    assert.match(refused.stderr, /first \(/);
+    assert.match(refused.stderr, /second \(/);
+  });
+
+  test('other commands keep auto as a usage error', () => {
+    const setup = localSetup('auto-usage-');
+    writeHosts(setup.configDir, { local: { ssh: 'u@local', port: 22 } });
+    writeProject(setup.project, setup.configDir, { name: 'auto-usage', roots: { local: path.join(setup.root, 'remote') } });
+    const status = spawnSync(process.execPath, [cli, 'status', '--host', 'auto', '--config-dir', setup.configDir], {
+      cwd: setup.project, encoding: 'utf8', env: setup.env, timeout: 30_000,
+    });
+    assert.notEqual(status.status, 0);
+    assert.match(status.stderr, /unknown host/);
   });
 });
 

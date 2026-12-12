@@ -37,7 +37,11 @@ export async function connectHost(host, options = {}) {
         ...(options.sshPath === undefined ? {} : { sshPath: options.sshPath }),
         ...(options.helperPath === undefined ? {} : { helperPath: options.helperPath }),
         ...(options.keyPath === undefined ? {} : { keyPath: options.keyPath }),
-    }), { capabilities: [...REQUIRED_CAPABILITIES] });
+        ...(options.connectTimeoutSeconds === undefined ? {} : { connectTimeoutSeconds: options.connectTimeoutSeconds }),
+    }), {
+        capabilities: [...REQUIRED_CAPABILITIES],
+        ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    });
 }
 /** The SSH adapter kept as a public alias; the seam itself is `connectHost`. */
 export const connectSsh = connectHost;
@@ -61,6 +65,62 @@ export async function compileAgentMatcher(client, excludes, only = []) {
         throw new AgentError('INVALID_REQUEST', 'policy.compile returned no matcher digest');
     }
     return { ast: parseMatcherAst(compiled.ast), matcherDigest: compiled.matcherDigest };
+}
+function doctorFacts(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value))
+        return undefined;
+    const entry = value;
+    const number = (field) => typeof field === 'number' && Number.isFinite(field) && field >= 0 ? field : 0;
+    return {
+        path: typeof entry.path === 'string' ? entry.path : '',
+        fsType: typeof entry.fsType === 'string' && entry.fsType.length > 0 ? entry.fsType : 'unknown',
+        network: entry.network === true,
+        writable: entry.writable === true,
+        freeBytes: number(entry.freeBytes),
+        totalBytes: number(entry.totalBytes),
+    };
+}
+/** Read the diagnostic facts. Additive fields are optional so a 1.4 peer without them still answers. */
+export async function doctor(client, timeoutMs = 15_000) {
+    const raw = (await client.request('doctor', {}, timeoutMs));
+    const protocol = raw.protocol && typeof raw.protocol === 'object' ? raw.protocol : {};
+    const agent = raw.agent && typeof raw.agent === 'object' ? raw.agent : {};
+    const capabilities = raw.capabilities && typeof raw.capabilities === 'object' && !Array.isArray(raw.capabilities)
+        ? Object.fromEntries(Object.entries(raw.capabilities).filter((entry) => typeof entry[1] === 'number'))
+        : {};
+    const warnings = Array.isArray(raw.warnings)
+        ? raw.warnings.flatMap((entry) => {
+            if (entry === null || typeof entry !== 'object' || Array.isArray(entry))
+                return [];
+            const warning = entry;
+            return [{
+                    code: typeof warning.code === 'string' ? warning.code : 'UNKNOWN',
+                    path: typeof warning.path === 'string' ? warning.path : '',
+                    fsType: typeof warning.fsType === 'string' ? warning.fsType : 'unknown',
+                    message: typeof warning.message === 'string' ? warning.message : '',
+                }];
+        })
+        : [];
+    const state = doctorFacts(raw.state);
+    const workspaceState = doctorFacts(raw.workspaceState);
+    return {
+        protocol: {
+            major: typeof protocol.major === 'number' ? protocol.major : 0,
+            minor: typeof protocol.minor === 'number' ? protocol.minor : 0,
+        },
+        agent: {
+            version: typeof agent.version === 'string' ? agent.version : 'unknown',
+            ...(typeof agent.installationId === 'string' ? { installationId: agent.installationId } : {}),
+        },
+        os: typeof raw.os === 'string' ? raw.os : 'unknown',
+        arch: typeof raw.arch === 'string' ? raw.arch : 'unknown',
+        stateDir: typeof raw.stateDir === 'string' ? raw.stateDir : '',
+        workspaceStateDir: typeof raw.workspaceStateDir === 'string' ? raw.workspaceStateDir : '',
+        ...(state === undefined ? {} : { state }),
+        ...(workspaceState === undefined ? {} : { workspaceState }),
+        warnings,
+        capabilities,
+    };
 }
 function operationId() {
     return crypto.randomBytes(6).toString('hex');
