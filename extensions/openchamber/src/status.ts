@@ -363,6 +363,7 @@ host.onReady((ready) => {
   applyHostReady(ready, document.documentElement);
   directory = ready.directory;
   sessionId = ready.session?.id ?? null;
+  lastHeight = null;
   schedule();
   void refresh();
 });

@@ -45,11 +45,13 @@ import { readRoutingStatus } from '../../../src/plugin/routing-status.js';
 import { marksFromRecords } from '../../../src/jobs/marks.js';
 import { jobViewsForSessions, readJobRecords } from '../../../src/jobs/records.js';
 import {
+  changedHostKey,
   hostKeyFingerprint,
   isHostKeyFingerprint,
-  knownHostKeyForHost,
+  pinnedHostKeysForHost,
   matchHostKeyFingerprint,
   preferredHostKey,
+  revokedHostKeyForHost,
 } from '../../../src/host-key.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
@@ -343,7 +345,7 @@ async function scanHostKeys(ssh: string, port: number): Promise<HostKey[]> {
   return keys;
 }
 
-/** The keys already pinned for any host; a hashed entry still carries its readable key blob. */
+/** The user's known_hosts document; host/port matching is done by the pure host-key helper. */
 function knownHostsText(): string {
   try {
     return fs.readFileSync(path.join(os.homedir(), '.ssh', 'known_hosts'), 'utf8');
@@ -384,7 +386,12 @@ async function probeHost(ssh: string, port: number): Promise<Record<string, unkn
   const keys = await scanHostKeys(ssh, port);
   const key = preferredHostKey(keys);
   const fingerprint = key === null ? null : await fingerprintOf(key);
-  const known = key !== null && knownHostKeyForHost(knownHostsText(), keyscanHost(ssh), port, key.key);
+  const knownHosts = knownHostsText();
+  const host = keyscanHost(ssh);
+  const pinned = key === null ? [] : pinnedHostKeysForHost(knownHosts, host, port);
+  const known = key !== null && pinned.some((entry) => entry.type === key.type && entry.key === key.key);
+  const changed = key === null ? null : changedHostKey(pinned, key.type, key.key);
+  const revoked = key === null ? null : revokedHostKeyForHost(knownHosts, host, port, key.type, key.key);
   const check = await runCommand('ssh', sshCommandArgs(ssh, port, 'tug-agent --version'), 10000);
   let agentVersion: string | null = null;
   let doctor: unknown = null;
@@ -405,6 +412,10 @@ async function probeHost(ssh: string, port: number): Promise<Record<string, unkn
     ...(key === null
       ? { hostKey: null }
       : { hostKey: { type: key.type, fingerprint, line: key.line, known } }),
+    ...(changed === null
+      ? {}
+      : { hostKeyChanged: { type: changed.type, fingerprint: changed.fingerprint } }),
+    ...(revoked === null ? {} : { hostKeyRevoked: true }),
     reachable: check.ok,
     ...(hostKeyUntrusted ? { hostKeyUntrusted: true } : {}),
     agentVersion,
@@ -424,12 +435,29 @@ async function trustHost(ssh: string, port: number, expectedFingerprint: unknown
   const match = matchHostKeyFingerprint(scanned, expectedFingerprint);
   if (!match.ok) throw new AgentError('HOST_KEY_MISMATCH', match.error);
   const key = match.key;
+  const host = keyscanHost(ssh);
+  const spec = port === 22 ? host : `[${host}]:${port}`;
   const directory = path.join(os.homedir(), '.ssh');
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, 'known_hosts');
   const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const known = knownHostKeyForHost(existing, keyscanHost(ssh), port, key.key);
+  const revoked = revokedHostKeyForHost(existing, host, port, key.type, key.key);
+  if (revoked !== null) {
+    throw new AgentError(
+      'HOST_KEY_REVOKED',
+      `the host key is marked @revoked in known_hosts (${revoked.host}); it cannot be trusted until that revocation is removed`,
+    );
+  }
+  const pinned = pinnedHostKeysForHost(existing, host, port);
+  const known = pinned.some((entry) => entry.type === key.type && entry.key === key.key);
   if (!known) {
+    const changed = changedHostKey(pinned, key.type, key.key);
+    if (changed !== null) {
+      throw new AgentError(
+        'HOST_KEY_CHANGED',
+        `the host key for ${spec} changed: the pinned ${changed.type} fingerprint is ${changed.fingerprint}, but the host now offers ${key.type} ${match.fingerprint}; run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again`,
+      );
+    }
     const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
     fs.appendFileSync(file, `${separator}${key.line}\n`, { mode: 0o600 });
     try {

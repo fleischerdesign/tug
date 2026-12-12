@@ -42,15 +42,37 @@ function hostCandidates(host: string, port: number): string[] {
   return [...candidates];
 }
 
-/** An OpenSSH host pattern: `*` any run, `?` one character, all other characters literal. */
+/**
+ * An OpenSSH host pattern: `*` any run, `?` one character, all other characters literal.
+ * The two-pointer form has at most one backtrack point, so a hostile pattern cannot make the
+ * service backtrack exponentially.
+ */
 function globMatches(pattern: string, value: string): boolean {
-  let source = '^';
-  for (const character of pattern) {
-    if (character === '*') source += '.*';
-    else if (character === '?') source += '.';
-    else source += character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const needle = pattern.toLowerCase();
+  const text = value.toLowerCase();
+  let patternIndex = 0;
+  let textIndex = 0;
+  let starIndex = -1;
+  let starTextIndex = 0;
+  while (textIndex < text.length) {
+    const character = needle[patternIndex];
+    if (patternIndex < needle.length && (character === '?' || character === text[textIndex])) {
+      patternIndex += 1;
+      textIndex += 1;
+    } else if (patternIndex < needle.length && character === '*') {
+      starIndex = patternIndex;
+      starTextIndex = textIndex;
+      patternIndex += 1;
+    } else if (starIndex !== -1) {
+      patternIndex = starIndex + 1;
+      starTextIndex += 1;
+      textIndex = starTextIndex;
+    } else {
+      return false;
+    }
   }
-  return new RegExp(`${source}$`, 'i').test(value);
+  while (patternIndex < needle.length && needle[patternIndex] === '*') patternIndex += 1;
+  return patternIndex === needle.length;
 }
 
 function decodeBase64(value: string): Buffer | null {
@@ -92,24 +114,97 @@ function hostFieldMatches(field: string, host: string, port: number): boolean {
   return field.startsWith('|') ? hashedHostMatches(field, candidates) : plainHostMatches(field, candidates);
 }
 
+/** A line longer than this is treated as malformed, so no pattern can stall the host matcher. */
+const KNOWN_HOSTS_LINE_MAX = 8 * 1024;
+const KEY_BLOB = /^[A-Za-z0-9+/]+={0,2}$/;
+
+interface KnownHostEntry {
+  readonly hostField: string;
+  readonly type: string;
+  readonly key: string;
+}
+
+function knownHostEntry(raw: string): KnownHostEntry | null {
+  if (raw.length > KNOWN_HOSTS_LINE_MAX) return null;
+  const line = raw.trim();
+  if (line === '' || line.startsWith('#')) return null;
+  const fields = line.split(/\s+/);
+  if (fields.length < 3) return null;
+  const hostField = fields[0];
+  const type = fields[1];
+  const key = fields[2];
+  if (!hostField || !type || !key || hostField.startsWith('@') || !KEY_BLOB.test(key)) return null;
+  return { hostField, type, key };
+}
+
+export interface PinnedHostKey {
+  readonly type: string;
+  readonly key: string;
+  readonly fingerprint: string;
+}
+
+/** The keys `known_hosts` pins for this host and port; matching covers plain and hashed hosts. */
+export function pinnedHostKeysForHost(knownHosts: string, host: string, port: number): PinnedHostKey[] {
+  const pinned: PinnedHostKey[] = [];
+  for (const raw of knownHosts.split(/\r?\n/)) {
+    const entry = knownHostEntry(raw);
+    if (entry === null || !hostFieldMatches(entry.hostField, host, port)) continue;
+    pinned.push({ type: entry.type, key: entry.key, fingerprint: hostKeyFingerprint(entry.key) });
+  }
+  return pinned;
+}
+
 /**
  * Whether `known_hosts` pins this key for this host and port. Plain entries match with the
  * OpenSSH pattern rules; hashed entries match the HMAC-SHA1 of the host spec. The key blob is
  * readable in both forms, so a line counts only when its host field and its key field agree.
  */
 export function knownHostKeyForHost(knownHosts: string, host: string, port: number, key: string): boolean {
+  return pinnedHostKeysForHost(knownHosts, host, port).some((entry) => entry.key === key);
+}
+
+/** The first pinned key of the same type with a different blob: a changed host key. */
+export function changedHostKey(
+  pinned: readonly PinnedHostKey[],
+  type: string,
+  key: string,
+): PinnedHostKey | null {
+  return pinned.find((entry) => entry.type === type && entry.key !== key) ?? null;
+}
+
+export interface RevokedHostKey {
+  readonly host: string;
+  readonly type: string;
+  readonly key: string;
+}
+
+/**
+ * A scanned key is revoked when a matching `@revoked` line names its type and blob. The host
+ * field is a pattern list (`*` allowed), so one revocation can cover a whole domain.
+ */
+export function revokedHostKeyForHost(
+  knownHosts: string,
+  host: string,
+  port: number,
+  type: string,
+  key: string,
+): RevokedHostKey | null {
   for (const raw of knownHosts.split(/\r?\n/)) {
+    if (raw.length > KNOWN_HOSTS_LINE_MAX) continue;
     const line = raw.trim();
     if (line === '' || line.startsWith('#')) continue;
     const fields = line.split(/\s+/);
-    if (fields.length < 3) continue;
-    const hostField = fields[0];
-    const keyBlob = fields[2];
-    if (!hostField || !keyBlob || hostField.startsWith('@')) continue;
-    if (keyBlob !== key) continue;
-    if (hostFieldMatches(hostField, host, port)) return true;
+    if (fields.length < 4 || fields[0] !== '@revoked') continue;
+    const hostField = fields[1];
+    const revokedType = fields[2];
+    const revokedKey = fields[3];
+    if (!hostField || !revokedType || !revokedKey || !KEY_BLOB.test(revokedKey)) continue;
+    if (revokedType !== type || revokedKey !== key) continue;
+    if (hostFieldMatches(hostField, host, port)) {
+      return { host: hostField, type: revokedType, key: revokedKey };
+    }
   }
-  return false;
+  return null;
 }
 
 export interface FingerprintedKey<T> {

@@ -59,6 +59,8 @@ interface ConfigDocuments {
 
 interface ProbeResult {
   hostKey?: { type?: string; fingerprint?: string; line?: string; known?: boolean } | null;
+  hostKeyChanged?: { type?: string; fingerprint?: string } | null;
+  hostKeyRevoked?: boolean;
   reachable?: boolean;
   hostKeyUntrusted?: boolean;
   agentVersion?: string | null;
@@ -132,9 +134,12 @@ interface ArmedConfirm {
   readonly button: HTMLButtonElement;
   readonly originalText: string;
   readonly originalLabel: string | null;
+  readonly armedAt: number;
   readonly timer: number;
   readonly guard?: () => boolean;
 }
+
+type ArmedClick = 'none' | 'early' | 'ready';
 
 let armedConfirm: ArmedConfirm | null = null;
 
@@ -163,19 +168,30 @@ function armConfirm(button: HTMLButtonElement, text: string, guard?: () => boole
   const timer = window.setTimeout(() => {
     if (armedConfirm?.button === button) disarmConfirm();
   }, 5000);
-  armedConfirm = { button, originalText, originalLabel, timer, ...(guard === undefined ? {} : { guard }) };
+  armedConfirm = {
+    button,
+    originalText,
+    originalLabel,
+    armedAt: Date.now(),
+    timer,
+    ...(guard === undefined ? {} : { guard }),
+  };
 }
 
-/** True only for the second click on the armed button, and only while its guard still holds. */
-function takeArmed(button: HTMLButtonElement): boolean {
+/**
+ * Only the confirming click on the armed button, and only after 350 ms so a double-click cannot
+ * arm and confirm in one gesture. An early click keeps the button armed for a deliberate third.
+ */
+function takeArmed(button: HTMLButtonElement): ArmedClick {
   const armed = armedConfirm;
-  if (armed === null || armed.button !== button) return false;
+  if (armed === null || armed.button !== button) return 'none';
+  if (Date.now() - armed.armedAt < 350) return 'early';
   if (armed.guard !== undefined && !armed.guard()) {
     disarmConfirm();
-    return false;
+    return 'none';
   }
   disarmConfirm();
-  return true;
+  return 'ready';
 }
 
 document.addEventListener('click', (event) => {
@@ -578,17 +594,41 @@ async function probeAndShow(ssh: string, port: number): Promise<void> {
   showProbe(value, ssh, port);
 }
 
+/** The spelling `ssh-keygen -R` expects: `host` for 22, `[host]:port` otherwise. */
+function hostSpecOf(ssh: string, port: number): string {
+  const at = ssh.lastIndexOf('@');
+  const name = at === -1 ? ssh : ssh.slice(at + 1);
+  return port === 22 ? name : `[${name}]:${port}`;
+}
+
+function appendProbeWarning(message: string): void {
+  const warning = document.createElement('p');
+  warning.className = 'probe-warning';
+  warning.textContent = message;
+  hostTrustRow.append(warning);
+}
+
 function showProbe(value: ProbeResult, ssh: string, port: number): void {
   const lines: string[] = [];
   const known = value.hostKey?.known === true;
+  const changed = value.hostKeyChanged ?? null;
+  const revoked = value.hostKeyRevoked === true;
+  const spec = hostSpecOf(ssh, port);
   if (value.hostKey?.fingerprint) {
-    lines.push(
-      `Host key  ${value.hostKey.type ?? 'key'} ${value.hostKey.fingerprint}${known ? ' · already in known_hosts' : ' · not trusted yet'}`,
-    );
+    const state = known
+      ? ' · already in known_hosts'
+      : changed
+        ? ' · changed'
+        : revoked
+          ? ' · revoked'
+          : ' · not trusted yet';
+    lines.push(`Host key  ${value.hostKey.type ?? 'key'} ${value.hostKey.fingerprint}${state}`);
   } else {
     lines.push('Host key  not scanned');
   }
   if (value.reachable) lines.push('SSH       reachable');
+  else if (changed) lines.push('SSH       host key changed; not trusted');
+  else if (revoked) lines.push('SSH       host key revoked');
   else if (value.hostKeyUntrusted) lines.push('SSH       host key not trusted yet');
   else lines.push('SSH       not reachable from the service');
   if (value.agentVersion) lines.push(`Agent     ${value.agentVersion}`);
@@ -597,7 +637,20 @@ function showProbe(value: ProbeResult, ssh: string, port: number): void {
   hostProbe.hidden = false;
   hostProbe.textContent = lines.join('\n');
   hostTrustRow.replaceChildren();
-  if (value.hostKey?.line && !known) {
+  let blocked = false;
+  if (changed) {
+    blocked = true;
+    appendProbeWarning(
+      `Host key changed: the pinned ${changed.type ?? 'key'} fingerprint is ${changed.fingerprint ?? '(unknown)'}, but the host now offers ${value.hostKey?.fingerprint ?? '(unknown)'}. Run ssh-keygen -R '${spec}' on the machine that runs the service, then Check again.`,
+    );
+  }
+  if (revoked) {
+    blocked = true;
+    appendProbeWarning(
+      'This host key is marked @revoked in known_hosts; it cannot be trusted until that revocation is removed.',
+    );
+  }
+  if (!blocked && value.hostKey?.line && !known) {
     const trust = document.createElement('button');
     trust.textContent = 'Trust this host';
     trust.addEventListener('click', () => {
@@ -680,7 +733,11 @@ host.onReady((ready) => {
   directoryLabel.textContent = currentDirectory ?? 'Open a project to configure Tug.';
   void loadDefault(repeated).then(() => {
     if (currentDirectory === null) {
-      const fallback = defaultDirectory.value.trim();
+      const typed = defaultDirectory.value.trim();
+      // A half-typed default is a draft, not a workspace; keep the already-effective directory.
+      const fallback = typed === loadedDefault.trim() || typed === effectiveDirectory
+        ? typed
+        : (effectiveDirectory ?? '');
       if (fallback !== '') {
         currentDirectory = fallback;
         directoryLabel.textContent = `Default workspace: ${fallback}`;
@@ -751,7 +808,9 @@ hostCheck.addEventListener('click', () => {
 });
 
 hostSave.addEventListener('click', () => {
-  if (!takeArmed(hostSave)) {
+  const click = takeArmed(hostSave);
+  if (click === 'early') return;
+  if (click === 'none') {
     const alias = hostAlias.value.trim();
     if (editingAlias !== null && alias !== editingAlias) {
       armConfirm(hostSave, `Rename ${editingAlias} → ${alias}`, () => hostAlias.value.trim() === alias);
@@ -793,7 +852,9 @@ hostsView.addEventListener('click', (event) => {
     return;
   }
   if (action === 'remove') {
-    if (!takeArmed(button)) {
+    const click = takeArmed(button);
+    if (click === 'early') return;
+    if (click === 'none') {
       armConfirm(button, `Remove ${alias}?`);
       return;
     }

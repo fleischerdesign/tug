@@ -40,10 +40,16 @@ same files as `tug init` and never the repository. The host form scans the SSH h
 SHA-256 fingerprint and whether that key is already pinned for this host and port in
 `known_hosts`, and offers *Trust this host* only for a key that is not pinned yet. Trust sends the exact fingerprint that was displayed; the
 service rescans and refuses with a clear error if the host no longer offers it, so it cannot pin a
-key the user did not see. *Trust this host* appends that key to `~/.ssh/known_hosts` only after the
-in-page confirmation. Removing a host and renaming an alias also use an in-page two-step
-confirmation: the first click arms the action and names the host (or `old → new` alias), the second
-click within five seconds performs it, and any other click cancels. The frame is sandboxed without
+key the user did not see. A changed host key is refused: when a different key of the same type is
+already pinned for this host and port, the panel names the old fingerprint and offers no *Trust*,
+and the service rejects the write. Proceed by removing the old entry with
+`ssh-keygen -R '<host>'` (or `'[<host>]:<port>'` for a non-default port) on the machine that runs
+the service, then Check again. Keys marked `@revoked` in `known_hosts` are refused too; a rekey
+therefore needs the old entry removed before the new key can be pinned. *Trust this host* appends
+that key to `~/.ssh/known_hosts` only after the in-page confirmation. Removing a host and renaming
+an alias also use an in-page two-step confirmation: the first click arms the action and names the
+host (or `old → new` alias), a second click after a short delay and within five seconds performs
+it, and any other click cancels. The frame is sandboxed without
 `allow-modals`, so it uses no native dialog such as `confirm()`. Raw JSON remains under
 *Advanced*. `tug_init` can create the project file from the existing registry without a new target.
 The panel refuses a stale save and a host removal that another project still selects. The agent
@@ -117,7 +123,9 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
 - The host-key flow never accepts a key silently: the panel shows the scanned SHA-256 fingerprint,
   offers no *Trust* button for a key already pinned for this host and port, and only the *Trust this
   host* click appends it to `known_hosts`. The service rescans before writing and refuses when the
-  fingerprint differs from the one the user saw.
+  fingerprint differs from the one the user saw. It also refuses a different key of the same type
+  for the same host (a changed key) and any key listed as `@revoked`; removing the old entry is
+  required before a rekey can be pinned.
 - A panel or Work Status service does not inherit `SSH_AUTH_SOCK`. An SSH probe can therefore fail
   while an agent job, whose request carries the socket, succeeds. The panel reports the probe
   separately and does not block the host on it.

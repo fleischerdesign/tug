@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { describe, test } from 'node:test';
 import {
+  changedHostKey,
   hostKeyFingerprint,
   isHostKeyFingerprint,
   knownHostKeyForHost,
   matchHostKeyFingerprint,
+  pinnedHostKeysForHost,
   preferredHostKey,
+  revokedHostKeyForHost,
 } from '../../dist/host-key.js';
 
 // Two fixed blobs, so the expected fingerprints below do not come from the implementation.
@@ -120,6 +124,73 @@ describe('known_hosts matching', () => {
     const appended = `${pinnedElsewhere}\n${entry('b.example.com')}\n`;
     assert.equal(knownHostKeyForHost(appended, 'b.example.com', 22, KEY_A), true);
     assert.equal(knownHostKeyForHost(appended, 'c.example.com', 22, KEY_A), false);
+  });
+
+  test('a line longer than 8 KiB is ignored as malformed', () => {
+    const huge = `${'a'.repeat(9 * 1024)} ${entry('a', KEY_A)}`;
+    assert.equal(knownHostKeyForHost(huge, 'a', 22, KEY_A), false);
+  });
+
+  test('a hostile star pattern returns immediately instead of backtracking', async () => {
+    const moduleUrl = new URL('../../dist/host-key.js', import.meta.url).href;
+    const pattern = `${'*a'.repeat(30)}*Q`;
+    const script = `
+      import { knownHostKeyForHost } from ${JSON.stringify(moduleUrl)};
+      const pattern = ${JSON.stringify(pattern)};
+      const host = 'a'.repeat(60) + '.example.com';
+      const key = ${JSON.stringify(KEY_A)};
+      process.stdout.write(String(knownHostKeyForHost(pattern + ' ssh-ed25519 ' + key, host, 22, key)));
+    `;
+    const output = await new Promise((resolve, reject) => {
+      execFile(process.execPath, ['--input-type=module', '-e', script], { timeout: 5000 }, (error, stdout, stderr) => {
+        if (error) reject(new Error(`matcher child failed: ${error.message}${stderr ? `: ${stderr}` : ''}`));
+        else resolve(stdout.trim());
+      });
+    });
+    assert.equal(output, 'false');
+  });
+});
+
+describe('changed and revoked host keys', () => {
+  const entry = (host, type, key) => `${host} ${type} ${key}`;
+  const file = (...lines) => lines.join('\n');
+
+  test('a different key of the same type for this host is a change', () => {
+    const pinned = pinnedHostKeysForHost(
+      file(entry('h.example.com', 'ssh-ed25519', KEY_B), entry('h.example.com', 'ssh-rsa', KEY_A)),
+      'h.example.com',
+      22,
+    );
+    assert.deepEqual(changedHostKey(pinned, 'ssh-ed25519', KEY_A), {
+      type: 'ssh-ed25519',
+      key: KEY_B,
+      fingerprint: FINGERPRINT_B,
+    });
+    assert.equal(changedHostKey(pinned, 'ssh-ed25519', KEY_B), null);
+    assert.equal(changedHostKey(pinned, 'ecdsa-sha2-nistp256', KEY_A), null);
+  });
+
+  test('a key pinned for another host is not a change for this host', () => {
+    const pinned = pinnedHostKeysForHost(entry('other.example.com', 'ssh-ed25519', KEY_B), 'this.example.com', 22);
+    assert.deepEqual(pinned, []);
+    assert.equal(changedHostKey(pinned, 'ssh-ed25519', KEY_A), null);
+    const otherPort = pinnedHostKeysForHost(entry('[h.example.com]:2222', 'ssh-ed25519', KEY_B), 'h.example.com', 22);
+    assert.deepEqual(otherPort, []);
+  });
+
+  test('a revoked scanned key is detected for a wildcard or matching host', () => {
+    const wildcard = file(`@revoked * ssh-ed25519 ${KEY_B}`);
+    assert.deepEqual(revokedHostKeyForHost(wildcard, 'a.example.com', 22, 'ssh-ed25519', KEY_B), {
+      host: '*',
+      type: 'ssh-ed25519',
+      key: KEY_B,
+    });
+    assert.equal(revokedHostKeyForHost(wildcard, 'a.example.com', 22, 'ssh-ed25519', KEY_A), null);
+    assert.equal(revokedHostKeyForHost(wildcard, 'a.example.com', 22, 'ssh-rsa', KEY_B), null);
+    const scoped = file(`@revoked bad.example.com ssh-ed25519 ${KEY_B}`);
+    assert.notEqual(revokedHostKeyForHost(scoped, 'bad.example.com', 22, 'ssh-ed25519', KEY_B), null);
+    assert.equal(revokedHostKeyForHost(scoped, 'good.example.com', 22, 'ssh-ed25519', KEY_B), null);
+    assert.equal(revokedHostKeyForHost('@revoked * ssh-ed25519 not-a-key', 'a.example.com', 22, 'ssh-ed25519', KEY_B), null);
   });
 });
 
