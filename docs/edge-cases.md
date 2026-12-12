@@ -277,6 +277,12 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | PROJ-12 | A legacy `tug.json`/`fleet.json` is refused with `config-legacy`, and an OpenChamber internal chat directory is refused | `test/unit/config.test.js` |
 | PROJ-13 | Invalid excludes and a denied `tug.init` leave no file; `hosts.json` is byte-identical; mode is 0600 | `test/unit/config.test.js`, `test/unit/plugin.test.js` |
 | PROJ-14 | Parallel creates have one winner; a worktree shares the project file with another workspace id; an origin rename recovers from the previous URL | `test/unit/config.test.js` |
+| PROJ-15 | A subtree project roots the workspace at `<toplevel>/<path>`; its id is `H(normalized remote NUL canonical subpath)` or `H(realpath)` without a remote, and a literal `.git` path segment stays in the hashed subpath; scan, excludes, `only` and sync read that root | `test/unit/config.test.js` (`a subtree project roots…`, `the subtree identity…`), `test/integration/subtree.test.js` |
+| PROJ-16 | Lookup ascends from the session directory to the git toplevel and the nearest existing project file wins; a sibling subtree and a session without a project keep the root identity, and without git only the exact path is searched | `test/unit/config.test.js` (`the nearest project file wins…`) |
+| PROJ-17 | A binding at `<configDir>/bindings/<sha256(realpath)>` is consulted before the computed id at that directory; `--id` writes it, and a different existing binding or computed project is a clear conflict | `test/unit/config.test.js` (`explicit bindings…`), `test/unit/cli.test.js` (`init --id…`) |
+| PROJ-18 | Worktrees share a subtree project file but keep distinct checkout ids and roots; `scope:"name"` shares the workspace id | `test/unit/config.test.js` (`worktrees share…`) |
+| PROJ-19 | Subtree source validation refuses unknown kinds, combined attached keys, empty/`.`/`..`/absolute/trailing/backslash paths, files, missing directories, symlinks escaping the repository and non-git checkouts | `test/unit/config.test.js` (`subtree source validation…`), `test/unit/cli.test.js` (`init --subtree…`) |
+| PROJ-20 | `tug init --subtree` writes the subtree project; `tug_init` carries `subtree` but no `id`; the descriptor/result and `tug status`/`tug hosts` expose the source path and effective root | `test/unit/config.test.js` (`the creation descriptor…`), `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
 
 ## Detached jobs
 

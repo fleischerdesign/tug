@@ -314,11 +314,13 @@ is the explicit opt-in to one shared replica id across checkouts. An existing ex
 preserved; a later panel save cannot silently switch it. The panel's save path creates the project
 file when it is missing.
 
-`tug init --host <existing-alias>` (without `--ssh`/`--node`), `--requires`, `--from` and
-`--excludes` are the self-init form. It selects from the existing host registry, writes no
-`hosts.json` and never adopts a replica. The `tug_init` tool exposes the same selection as
-`requires`, `hosts`, `excludes` and `from`; it has no `ssh`/`node`/`root`/`name`/`scope`/`force`/
-`directory` property.
+`tug init --host <existing-alias>` (without `--ssh`/`--node`), `--requires`, `--from`,
+`--excludes`, `--only`, `--subtree` and `--id` are the self-init form. It selects from the existing
+host registry, writes no `hosts.json` and never adopts a replica. `--subtree` roots the project at a
+repository-relative directory; `--id` binds an explicit 32-hex project identity (both are described
+below). The `tug_init` tool exposes the same selection as `requires`, `hosts`, `excludes`, `only`,
+`from` and `subtree`; it has no `ssh`/`node`/`root`/`name`/`scope`/`force`/`directory`/`id`
+property.
 
 ```json
 {
@@ -341,9 +343,11 @@ file when it is missing.
 | `hosts` | string[] | optional allowlist; omitted means every host in the registry |
 | `requires` | string[] | optional capabilities; a host must carry every listed tag |
 | `roots` | object | optional per-host replica roots; under `checkout` scope each value is a **base** and the checkout workspace id is appended |
-| `excludes` | string[] | baseline rsync-compatible patterns |
+| `excludes` | string[] | baseline rsync-compatible patterns, relative to the workspace root |
+| `only` | string[] | optional anchored include prefixes, relative to the workspace root |
 | `env` | object | environment variables passed to remote commands |
 | `shell` | string | `bash`, `sh`, `dash` or `zsh` |
+| `source` | object | optional `{kind:"attached",…}` or `{kind:"subtree",path}` source; absent means the repository root |
 
 Host selection is the intersection of the two optional filters:
 
@@ -384,11 +388,69 @@ the same repository do not share settings, and identical relative URLs can colli
 `origin` changes the settings identity; a move with the same `origin` keeps the settings but not the
 checkout-scoped workspace id.
 
+### Repository subtree sources
+
+A project may select a subtree of its repository instead of the toplevel:
+
+```json
+{
+  "version": 1,
+  "name": "api",
+  "scope": "checkout",
+  "source": { "kind": "subtree", "path": "services/api" },
+  "excludes": ["target/"],
+  "env": {},
+  "shell": "bash"
+}
+```
+
+The effective workspace root, `dir`, is `<toplevel>/<path>`; excludes, `only`, scanning, status,
+sync and relative tool paths are all relative to that root. `source.path` must be relative to the
+git toplevel, non-empty, and use canonical POSIX spelling: no leading or trailing `/`, no `.`, `..`
+or empty segment, no backslash. It must name an existing directory when the project is loaded, and its real path must stay inside
+the repository; a symlink that escapes the toplevel is refused.
+`source.kind` is a discriminator: `subtree` and `attached` cannot be combined, and an unknown kind,
+an empty path or a file is `config-invalid`. A subtree project requires a git checkout; without one
+`tug init --subtree` is refused and loading such a project is `config-invalid`.
+
+The identity is `H(remote || "\0" || subpath)`, where `remote` is the normalized origin URL
+without `.git` and `subpath` is the canonical POSIX path below the toplevel. Without a git remote it
+is `H(realpath(<toplevel>/<path>))`. A project without `source` keeps the previous identity
+`H(remote)` or `H(realpath)`; existing project files and ids are unchanged. The workspace id still
+adds the canonical root, so two worktrees of the same repository share the project file but get
+different checkout-scoped ids and replica pools. `scope: "name"` shares the workspace id as before.
+
+Lookup walks upward from the session directory to the git toplevel, inclusive. At each directory it
+checks, in order:
+
+1. an explicit human binding at `<configDir>/bindings/<sha256(realpath)>` with content
+   `{"version":1,"projectId":"<32hex>"}`;
+2. the computed id for that directory (`H(remote)` at the toplevel, `H(remote || "\0" || subpath)`
+   below it, or `H(realpath)` without a remote).
+
+The nearest directory with an existing project file wins. A session in the repository root therefore
+finds the root project, a session in `services/api/src` finds a project rooted at `services/api`, and
+a session in a sibling subtree does not find it. Without git there is no upward search: only the
+exact directory is checked, first with its binding and then with `H(realpath)`.
+
+`tug init --subtree <path>` resolves the path against the git toplevel (not the current directory)
+and creates the subtree project. `tug init --id <32hex>` writes the binding and uses that identity
+instead of the computed one; it is the only writer of `bindings/` and never writes into the
+repository. An explicit id that would shadow an existing computed project or a different binding is
+refused with `config-invalid`; no file is overwritten silently. `--subtree` and `--id` cannot be
+combined with `--attach`, `--from` or the host-registration form (`--ssh`/`--node` and related
+flags); the CLI reports `usage`. The `tug_init` tool has `subtree` but no `id`, so binding an
+arbitrary identity stays a human decision.
+
+Subtree and `only` are different tools: a subtree **re-roots** the tree, so `../shared` outside it is
+not reachable, while `only` keeps the repository layout and hides prefixes inside the managed root.
+
 ### Self-init and recovery
 
-`tug_init` (and `tug init` with an existing alias, or `--from`/`--requires`/`--excludes`) creates
-the missing project file from the local host registry. It never writes the repository, never
-changes `hosts.json` and never adopts an unmanaged replica. The sources are, in order:
+`tug_init` (and `tug init` with an existing alias, or
+`--from`/`--requires`/`--excludes`/`--subtree`) creates the missing project file from the local
+host registry. It never writes the repository, never changes `hosts.json` and never adopts an
+unmanaged replica. The sources are, in order:
 
 1. `from`: a previous remote URL or a 32-hex project id. Its settings are copied to the new project
    id; the source is never moved or deleted. A name-scoped source is refused by the tool; the CLI
@@ -399,8 +461,12 @@ changes `hosts.json` and never adopts an unmanaged replica. The sources are, in 
 3. A fresh project. It is created only with an explicit `excludes` list (`[]` is allowed); Tug
    never invents a default.
 
-The new file is always `scope: "checkout"`, named from the checkout directory, and carries no
-`roots` or `rootBase`. A copied project keeps its requirements, host filter, excludes, environment
+A `--subtree` creation follows the fresh path and additionally writes `source:{kind:"subtree",
+path}` and roots the project at that subtree. `--id` is the CLI-only explicit identity for the same
+directory; the tool never sets it.
+
+The new file is always `scope: "checkout"`, named from the effective workspace directory, and
+carries no `roots` or `rootBase`. A copied project keeps its requirements, host filter, excludes, environment
 and shell; per-host replica roots belong to the old identity and are not inherited. The host list
 is the explicit `hosts`/`requires` selection when given, otherwise the project follows the whole
 registry. An unknown alias or tag is an error. The create is exclusive: mode `0600`, a temporary

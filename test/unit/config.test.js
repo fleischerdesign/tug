@@ -1129,6 +1129,337 @@ function projectFileOf(workspace, configDir) {
   return configPaths(workspace, { configDir }).projectFile;
 }
 
+function subtreeIdentity(remote, subpath) {
+  return crypto
+    .createHash('sha256')
+    .update(`${remote.trim().replace(/\.git$/, '')}\0${subpath}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function bindingPathOf(configDir, directory) {
+  const digest = crypto.createHash('sha256').update(fs.realpathSync(directory)).digest('hex');
+  return path.join(configDir, 'bindings', digest);
+}
+
+function gitRepositoryWithoutRemote() {
+  const root = fs.mkdtempSync(path.join(tmp, 'init-no-remote-'));
+  execFileSync('git', ['init', '-q', root]);
+  return root;
+}
+
+function rawProject(directory, configDir, overrides) {
+  const paths = configPaths(directory, { configDir });
+  const value = {
+    version: 1,
+    name: 'raw-project',
+    scope: 'checkout',
+    roots: {},
+    excludes: [],
+    env: {},
+    shell: 'bash',
+    ...overrides,
+  };
+  writeJson(paths.projectFile, value);
+  return { paths, value };
+}
+
+describe('project subtree sources (PROJ-15…PROJ-20)', () => {
+  test('a subtree project roots the workspace, excludes and only prefixes at the subtree', async () => {
+    const remote = 'https://example.invalid/team/subtree.git';
+    const repo = gitRepository(remote);
+    const api = path.join(repo, 'services', 'api');
+    fs.mkdirSync(path.join(api, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'services', 'web'), { recursive: true });
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-config-'));
+    registryFor(configDir);
+
+    const created = await createProjectFromRegistry(repo, {
+      configDir,
+      subtree: 'services/api',
+      excludes: ['target/'],
+      only: ['/src'],
+    });
+    const expected = subtreeIdentity(remote, 'services/api');
+    assert.equal(created.created, true);
+    assert.equal(created.projectId, expected);
+    assert.equal(created.projectFile, path.join(configDir, 'workspaces', `${expected}.json`));
+    assert.equal(created.workspaceRoot, fs.realpathSync(api));
+    assert.equal(created.config.dir, fs.realpathSync(api));
+    assert.equal(created.config.subtree, 'services/api');
+    assert.equal(created.config.projectId, expected);
+    assert.match(created.config.name, /^api-[0-9a-f]{10}$/);
+    assert.deepEqual(created.project.source, { kind: 'subtree', path: 'services/api' });
+    assert.deepEqual(created.config.excludes, ['target/']);
+    assert.deepEqual(created.config.only, ['/src']);
+
+    const loaded = loadConfig(path.join(api, 'src'), { configDir });
+    assert.equal(loaded.projectId, expected);
+    assert.equal(loaded.file, created.projectFile);
+    assert.equal(loaded.dir, fs.realpathSync(api));
+    assert.equal(loaded.subtree, 'services/api');
+    assert.deepEqual(loaded.excludes, ['target/']);
+    assert.deepEqual(loaded.only, ['/src']);
+    assert.notEqual(configPaths(path.join(repo, 'services', 'web'), { configDir }).projectId, expected);
+    assert.notEqual(configPaths(repo, { configDir }).projectId, expected);
+  });
+
+  test('the subtree identity hashes the normalized remote and the canonical POSIX subpath', async () => {
+    const remote = 'git@example.invalid:team/資料.git';
+    const repo = gitRepository(remote);
+    fs.mkdirSync(path.join(repo, '資料', 'ログ'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'bundle.git'), { recursive: true });
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-unicode-config-'));
+    registryFor(configDir);
+
+    const unicode = await createProjectFromRegistry(repo, {
+      configDir,
+      subtree: '資料/ログ',
+      excludes: [],
+    });
+    assert.equal(unicode.projectId, subtreeIdentity(remote, '資料/ログ'));
+    const literalGit = await createProjectFromRegistry(repo, {
+      configDir,
+      subtree: 'bundle.git',
+      excludes: [],
+    });
+    assert.equal(literalGit.projectId, subtreeIdentity(remote, 'bundle.git'));
+    assert.notEqual(literalGit.projectId, subtreeIdentity(remote, 'bundle'));
+
+    const noRemote = gitRepositoryWithoutRemote();
+    const nested = path.join(noRemote, 'nested');
+    fs.mkdirSync(nested);
+    const plain = await createProjectFromRegistry(noRemote, {
+      configDir,
+      subtree: 'nested',
+      excludes: [],
+    });
+    assert.equal(
+      plain.projectId,
+      crypto.createHash('sha256').update(fs.realpathSync(nested)).digest('hex').slice(0, 32),
+    );
+
+    // Without git there is no upward search: the exact directory is the only project.
+    const exact = fs.mkdtempSync(path.join(tmp, 'subtree-exact-'));
+    fs.mkdirSync(path.join(exact, 'child'));
+    const exactProject = await createProjectFromRegistry(exact, { configDir, excludes: [] });
+    assert.equal(
+      exactProject.projectId,
+      crypto.createHash('sha256').update(fs.realpathSync(exact)).digest('hex').slice(0, 32),
+    );
+    assert.equal(loadConfig(exact, { configDir }).projectId, exactProject.projectId);
+    assert.throws(
+      () => loadConfig(path.join(exact, 'child'), { configDir }),
+      (error) => error.code === 'config-missing',
+    );
+  });
+
+  test('the nearest project file wins from a directory up to the repository root', async () => {
+    const remote = 'https://example.invalid/team/search.git';
+    const repo = gitRepository(remote);
+    const api = path.join(repo, 'services', 'api');
+    const deep = path.join(api, 'src');
+    fs.mkdirSync(path.join(deep, 'nested'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'services', 'web'), { recursive: true });
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-search-config-'));
+    registryFor(configDir);
+
+    const root = await createProjectFromRegistry(repo, { configDir, excludes: [] });
+    const apiProject = await createProjectFromRegistry(repo, { configDir, subtree: 'services/api', excludes: [] });
+    const deepProject = await createProjectFromRegistry(repo, { configDir, subtree: 'services/api/src', excludes: [] });
+
+    assert.equal(loadConfig(repo, { configDir }).projectId, root.projectId);
+    assert.equal(loadConfig(api, { configDir }).projectId, apiProject.projectId);
+    assert.equal(loadConfig(deep, { configDir }).projectId, deepProject.projectId);
+    assert.equal(loadConfig(path.join(deep, 'nested'), { configDir }).projectId, deepProject.projectId);
+    assert.equal(loadConfig(path.join(repo, 'services', 'web'), { configDir }).projectId, root.projectId);
+
+    const emptyRepo = gitRepository('https://example.invalid/team/empty.git');
+    fs.mkdirSync(path.join(emptyRepo, 'child'));
+    const paths = configPaths(path.join(emptyRepo, 'child'), { configDir });
+    assert.equal(
+      paths.projectId,
+      crypto.createHash('sha256').update('https://example.invalid/team/empty').digest('hex').slice(0, 32),
+    );
+    assert.throws(
+      () => loadConfig(path.join(emptyRepo, 'child'), { configDir }),
+      (error) => error.code === 'config-missing' && error.details?.file === paths.projectFile,
+    );
+    assert.equal(fs.existsSync(paths.projectFile), false);
+    // Without a subtree project, `tug init` still targets the repository root identity.
+    const rootPaths = configPaths(emptyRepo, { configDir });
+    assert.equal(
+      rootPaths.projectId,
+      crypto.createHash('sha256').update('https://example.invalid/team/empty').digest('hex').slice(0, 32),
+    );
+    assert.equal(paths.projectId, rootPaths.projectId);
+  });
+
+  test('explicit bindings are per directory, win over the computed id and refuse a conflict', async () => {
+    const repo = gitRepository('https://example.invalid/team/bound.git');
+    const nested = path.join(repo, 'nested');
+    fs.mkdirSync(nested);
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-binding-config-'));
+    registryFor(configDir);
+    const id = '0123456789abcdef0123456789abcdef';
+
+    const created = await createProjectFromRegistry(repo, { configDir, id, excludes: [] });
+    assert.equal(created.projectId, id);
+    const binding = bindingPathOf(configDir, repo);
+    assert.deepEqual(JSON.parse(fs.readFileSync(binding, 'utf8')), { version: 1, projectId: id });
+    assert.equal(loadConfig(nested, { configDir }).projectId, id);
+    assert.equal(loadConfig(nested, { configDir }).dir, fs.realpathSync(repo));
+
+    await assert.rejects(
+      createProjectFromRegistry(repo, { configDir, id: 'fedcba9876543210fedcba9876543210', excludes: [] }),
+      (error) => error.code === 'config-invalid' && /bound/.test(error.message),
+    );
+
+    const computedRepo = gitRepository('https://example.invalid/team/computed.git');
+    const computed = await createProjectFromRegistry(computedRepo, { configDir, excludes: [] });
+    await assert.rejects(
+      createProjectFromRegistry(computedRepo, { configDir, id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', excludes: [] }),
+      (error) => error.code === 'config-invalid' && /computed id/.test(error.message),
+    );
+    assert.equal(loadConfig(computedRepo, { configDir }).projectId, computed.projectId);
+
+    // A human binding is consulted before the computed subtree id at the same directory.
+    const rootProject = await createProjectFromRegistry(repo, { configDir, excludes: [] });
+    const apiProject = await createProjectFromRegistry(repo, { configDir, subtree: 'nested', excludes: [] });
+    writeJson(bindingPathOf(configDir, nested), { version: 1, projectId: rootProject.projectId });
+    const bound = loadConfig(nested, { configDir });
+    assert.equal(bound.projectId, rootProject.projectId);
+    assert.equal(bound.subtree, undefined);
+    assert.notEqual(bound.projectId, apiProject.projectId);
+  });
+
+  test('worktrees share a subtree project file and keep checkout or name workspace identities', async () => {
+    const remote = 'https://example.invalid/team/worktree-subtree.git';
+    const main = gitRepository(remote);
+    fs.mkdirSync(path.join(main, 'services', 'api'), { recursive: true });
+    fs.writeFileSync(path.join(main, 'services', 'api', 'keep.txt'), 'keep\n');
+    execFileSync('git', ['-C', main, 'config', 'user.email', 'test@example.invalid']);
+    execFileSync('git', ['-C', main, 'config', 'user.name', 'Test']);
+    execFileSync('git', ['-C', main, 'add', '.']);
+    execFileSync('git', ['-C', main, 'commit', '-q', '-m', 'init']);
+    const checkout = path.join(tmp, 'subtree-worktree-checkout');
+    execFileSync('git', ['-C', main, 'worktree', 'add', '-q', '-b', 'w1', checkout]);
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-worktree-config-'));
+    registryFor(configDir);
+
+    const created = await createProjectFromRegistry(main, {
+      configDir,
+      subtree: 'services/api',
+      excludes: [],
+    });
+    const mainConfig = loadConfig(path.join(main, 'services', 'api'), { configDir });
+    const checkoutConfig = loadConfig(path.join(checkout, 'services', 'api'), { configDir });
+    assert.equal(checkoutConfig.file, created.projectFile);
+    assert.equal(checkoutConfig.projectId, created.projectId);
+    assert.equal(checkoutConfig.dir, fs.realpathSync(path.join(checkout, 'services', 'api')));
+    assert.notEqual(checkoutConfig.name, mainConfig.name);
+
+    const project = JSON.parse(fs.readFileSync(created.projectFile, 'utf8'));
+    writeJson(created.projectFile, { ...project, scope: 'name' });
+    const namedMain = loadConfig(path.join(main, 'services', 'api'), { configDir });
+    const namedCheckout = loadConfig(path.join(checkout, 'services', 'api'), { configDir });
+    assert.equal(namedMain.name, namedCheckout.name);
+    assert.equal(namedMain.name, project.name);
+    assert.equal(namedMain.hosts.node.root, namedCheckout.hosts.node.root);
+  });
+
+  test('subtree source validation refuses bad paths, files, unknown kinds and non-git checkouts', async () => {
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-invalid-config-'));
+    registryFor(configDir);
+    const plain = fs.mkdtempSync(path.join(tmp, 'subtree-no-git-'));
+    fs.mkdirSync(path.join(plain, 'sub'));
+    fs.writeFileSync(path.join(plain, 'plain.txt'), 'x\n');
+    await assert.rejects(
+      createProjectFromRegistry(plain, { configDir, subtree: 'sub', excludes: [] }),
+      (error) => error.code === 'config-invalid' && /git checkout/.test(error.message),
+    );
+
+    const repo = gitRepository('https://example.invalid/team/invalid.git');
+    fs.mkdirSync(path.join(repo, 'services', 'api'), { recursive: true });
+    fs.mkdirSync(path.join(repo, 'services', 'other'), { recursive: true });
+    fs.writeFileSync(path.join(repo, 'services', 'file'), 'x\n');
+    for (const bad of ['', '.', '..', '../api', '/abs', 'services/api/', 'services//api', 'services/./api', 'services/../api', 'services\\api']) {
+      await assert.rejects(
+        createProjectFromRegistry(repo, { configDir, subtree: bad, excludes: [] }),
+        (error) => error.code === 'config-invalid',
+        `subtree ${JSON.stringify(bad)} must be refused`,
+      );
+    }
+    await assert.rejects(
+      createProjectFromRegistry(repo, { configDir, subtree: 'services/file', excludes: [] }),
+      (error) => error.code === 'config-invalid' && /not a directory/.test(error.message),
+    );
+    await assert.rejects(
+      createProjectFromRegistry(repo, { configDir, subtree: 'services/missing', excludes: [] }),
+      (error) => error.code === 'config-invalid' && /does not exist/.test(error.message),
+    );
+    const outside = fs.mkdtempSync(path.join(tmp, 'subtree-outside-'));
+    fs.mkdirSync(path.join(outside, 'tree'));
+    fs.symlinkSync(path.join(outside, 'tree'), path.join(repo, 'services', 'escape'));
+    await assert.rejects(
+      createProjectFromRegistry(repo, { configDir, subtree: 'services/escape', excludes: [] }),
+      (error) => error.code === 'config-invalid' && /outside the repository/.test(error.message),
+    );
+    await assert.rejects(
+      createProjectFromRegistry(repo, { configDir, subtree: 'services/api', from: 'https://example.invalid/x', excludes: [] }),
+      (error) => error.code === 'usage' && /--from/.test(error.message),
+    );
+
+    for (const source of [
+      { kind: 'other', path: 'services/api' },
+      { kind: 'subtree', path: 'services/api', host: 'node', attachment: 'aosp' },
+      { kind: 'subtree', path: '' },
+      { kind: 'subtree', path: '../api' },
+    ]) {
+      const rawDir = fs.mkdtempSync(path.join(tmp, 'subtree-raw-'));
+      rawProject(rawDir, configDir, { source });
+      assert.throws(
+        () => loadConfig(rawDir, { configDir }),
+        (error) => error.code === 'config-invalid',
+        `source ${JSON.stringify(source)} must be refused`,
+      );
+    }
+
+    // A parsed path that points at a file, or was replaced after creation, fails on load.
+    const fileProject = await createProjectFromRegistry(repo, { configDir, subtree: 'services/api', excludes: [] });
+    const binding = bindingPathOf(configDir, repo);
+    writeJson(binding, { version: 1, projectId: fileProject.projectId });
+    fs.rmSync(path.join(repo, 'services', 'api'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(repo, 'services', 'api'), 'x\n');
+    assert.throws(
+      () => loadConfig(repo, { configDir }),
+      (error) => error.code === 'config-invalid' && /not a directory/.test(error.message),
+    );
+  });
+
+  test('the creation descriptor names the subtree source and the effective root', async () => {
+    const remote = 'https://example.invalid/team/descriptor.git';
+    const repo = gitRepository(remote);
+    const api = path.join(repo, 'services', 'api');
+    fs.mkdirSync(api, { recursive: true });
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-descriptor-config-'));
+    registryFor(configDir);
+    let seen;
+    const created = await createProjectFromRegistry(repo, {
+      configDir,
+      subtree: 'services/api',
+      excludes: [],
+      authorize: (descriptor) => { seen = descriptor; },
+    });
+    assert.ok(seen);
+    assert.equal(seen.source, 'fresh');
+    assert.equal(seen.subtree, 'services/api');
+    assert.deepEqual(seen.projectSource, { kind: 'subtree', path: 'services/api' });
+    assert.equal(seen.workspaceRoot, fs.realpathSync(api));
+    assert.equal(seen.projectFile, created.projectFile);
+  });
+});
+
 describe('project self-init (tug_init, PROJ-05…PROJ-14)', () => {
   test('a fresh project needs an explicit excludes list and writes nothing without one', async () => {
     const workspace = gitRepository('https://example.invalid/team/fresh');

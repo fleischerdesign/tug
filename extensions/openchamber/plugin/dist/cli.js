@@ -262,6 +262,11 @@ function tagsOf(flags) {
 }
 async function cmdInit(parsed) {
     const attachValue = parsed.flags.get('attach');
+    const subtreeValue = parsed.flags.get('subtree');
+    const idValue = parsed.flags.get('id');
+    if (attachValue !== undefined && (subtreeValue !== undefined || idValue !== undefined)) {
+        throw new TugError('usage', '--attach cannot be combined with --subtree or --id');
+    }
     if (typeof attachValue === 'string') {
         const separator = attachValue.indexOf(':');
         if (separator <= 0 || separator === attachValue.length - 1) {
@@ -285,7 +290,12 @@ async function cmdInit(parsed) {
     const requiresValue = parsed.flags.get('requires');
     const excludesValue = parsed.flags.get('excludes');
     const onlyValue = parsed.flags.get('only');
-    const selfInit = fromValue !== undefined || requiresValue !== undefined || excludesValue !== undefined || onlyValue !== undefined;
+    const selfInit = fromValue !== undefined
+        || requiresValue !== undefined
+        || excludesValue !== undefined
+        || onlyValue !== undefined
+        || subtreeValue !== undefined
+        || idValue !== undefined;
     if (host !== undefined && (typeof host !== 'string' || host.length === 0)) {
         throw new TugError('usage', '--host needs an alias');
     }
@@ -301,6 +311,17 @@ async function cmdInit(parsed) {
     if (onlyValue !== undefined && typeof onlyValue !== 'string') {
         throw new TugError('usage', '--only needs a comma-separated prefix list; use --only "" for no include restriction');
     }
+    if (subtreeValue !== undefined && (typeof subtreeValue !== 'string' || subtreeValue.length === 0)) {
+        throw new TugError('usage', '--subtree needs a repository-relative directory');
+    }
+    if (idValue !== undefined) {
+        if (typeof idValue !== 'string' || !/^[0-9a-fA-F]{32}$/.test(idValue)) {
+            throw new TugError('usage', '--id needs exactly 32 hexadecimal characters');
+        }
+    }
+    if ((subtreeValue !== undefined || idValue !== undefined) && fromValue !== undefined) {
+        throw new TugError('usage', '--subtree and --id cannot be combined with --from');
+    }
     const requires = typeof requiresValue === 'string'
         ? [...new Set(requiresValue.split(',').map((value) => value.trim()).filter(Boolean))]
         : undefined;
@@ -314,14 +335,14 @@ async function cmdInit(parsed) {
     // registry. Registering or retargeting a host keeps the original --ssh/--node forms.
     if (!(ssh !== undefined || node !== undefined) || selfInit) {
         if (ssh !== undefined || node !== undefined) {
-            throw new TugError('usage', '--from, --requires, --excludes and --only create the project from the existing registry; they cannot be combined with --ssh or --node');
+            throw new TugError('usage', '--from, --requires, --excludes, --only, --subtree and --id create the project from the existing registry; they cannot be combined with --ssh or --node');
         }
         const unsupported = ['port', 'root', 'name', 'scope', 'tag', 'relay', 'addr'].filter((flag) => parsed.flags.has(flag));
         if (unsupported.length > 0) {
             throw new TugError('usage', `--${unsupported[0]} belongs to the host-registration form; use --host/--requires/--from/--excludes/--only for self-init`);
         }
         if (typeof host !== 'string' && !selfInit) {
-            throw new TugError('usage', 'init needs --host <alias>; add --ssh/--node to register a host, or --from/--requires/--excludes/--only to create the project from the existing registry');
+            throw new TugError('usage', 'init needs --host <alias>; add --ssh/--node to register a host, or --from/--requires/--excludes/--only/--subtree to create the project from the existing registry');
         }
         const documents = await createProjectFromRegistry(process.cwd(), {
             ...(typeof host === 'string' ? { hosts: [host] } : {}),
@@ -329,6 +350,8 @@ async function cmdInit(parsed) {
             ...(excludes === undefined ? {} : { excludes }),
             ...(only === undefined ? {} : { only }),
             ...(typeof fromValue === 'string' ? { from: fromValue } : {}),
+            ...(typeof subtreeValue === 'string' ? { subtree: subtreeValue } : {}),
+            ...(typeof idValue === 'string' ? { id: idValue.toLowerCase() } : {}),
             allowNameScope: flagSet(parsed.flags, 'force'),
             ...(typeof configDir === 'string' ? { configDir } : {}),
         });
@@ -339,6 +362,9 @@ async function cmdInit(parsed) {
     }
     if (typeof host !== 'string' || host.length === 0) {
         throw new TugError('usage', 'init needs --host <alias>');
+    }
+    if (subtreeValue !== undefined || idValue !== undefined) {
+        throw new TugError('usage', '--subtree and --id create the project from the existing registry; they cannot be combined with --ssh or --node');
     }
     if (ssh !== undefined && node !== undefined) {
         throw new TugError('usage', 'init accepts either --ssh or --node, not both');
@@ -599,12 +625,17 @@ async function cmdStatus(parsed) {
                 idleMs: summary.idleMs,
                 replicas: summary.replicas,
                 store: summary.store,
+                root: config.dir,
+                ...(config.subtree === undefined ? {} : { subtree: config.subtree }),
                 surface: surfaceStatus(),
                 ...(processes === null ? {} : { processes }),
             }, null, 2) + '\n');
         }
         else {
             process.stdout.write(`${workspaceLabel(config)}: generation ${info.generation} ${info.manifestDigest}${info.recovery ? ' RECOVERY' : ''}\n`);
+            if (config.subtree !== undefined) {
+                process.stdout.write(`subtree: ${config.subtree} (root ${config.dir})\n`);
+            }
             if (summary.supported && summary.label !== '')
                 process.stdout.write(`pool: ${summary.label}\n`);
             if (processes !== null)
@@ -1033,11 +1064,20 @@ function cmdHosts(parsed) {
         }
     }
     if (flagSet(parsed.flags, 'json')) {
-        process.stdout.write(`${JSON.stringify({ workspace: workspaceLabel(config), hosts: views, selected }, null, 2)}\n`);
+        process.stdout.write(`${JSON.stringify({
+            workspace: workspaceLabel(config),
+            root: config.dir,
+            ...(config.subtree === undefined ? {} : { subtree: config.subtree }),
+            hosts: views,
+            selected,
+        }, null, 2)}\n`);
         return;
     }
     for (const view of views) {
         process.stdout.write(`${view.alias}\t${view.tagsLabel}\n`);
+    }
+    if (config.subtree !== undefined) {
+        process.stdout.write(`subtree\t${config.subtree}\t${config.dir}\n`);
     }
     if (selected)
         process.stdout.write(`selected\t${selected}\n`);
@@ -1474,6 +1514,8 @@ function printHelp() {
         '  tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...',
         '             [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]',
         '  tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--only /prefix,/prefix] [--force]',
+        '  tug init [--host <existing alias>] --subtree <repo-path> [--id <32hex>] [--excludes pat,pat] [--only /prefix,/prefix]',
+        '  tug init --id <32hex> [--host <existing alias>]  bind this directory to an explicit project id',
         '  tug init --attach <host>:<attachment> [--force]  bind this empty directory to an attached tree',
         '               selects from the existing host registry; a fresh project needs --excludes (or --from); --only narrows the managed tree',
         '               writes $XDG_CONFIG_HOME/tug/',

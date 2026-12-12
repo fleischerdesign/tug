@@ -870,7 +870,7 @@ export default {
             });
             addTool({
                 name: 'tug_init',
-                description: 'Create the local project configuration for this session directory from the existing shared host registry. It never writes into the repository, never changes the host registry and never adopts another checkout. It also recovers settings from an equivalent remote spelling or from a previous remote URL / 32-hex project id. A fresh project must name its excludes explicitly.',
+                description: 'Create the local project configuration for this session directory from the existing shared host registry. It never writes into the repository, never changes the host registry and never adopts another checkout. It also recovers settings from an equivalent remote spelling or from a previous remote URL / 32-hex project id. A fresh project must name its excludes explicitly. Set subtree to a repository-relative directory to root the project at that subtree; the tool never sets an explicit project id.',
                 options: { codemode: false },
                 input: schema({
                     requires: stringArray,
@@ -878,6 +878,7 @@ export default {
                     excludes: stringArray,
                     only: stringArray,
                     from: string,
+                    subtree: string,
                 }),
                 output: output({
                     workspace: string,
@@ -887,13 +888,15 @@ export default {
                     created: boolean,
                     projectFile: string,
                     source: string,
+                    projectSource: string,
+                    subtree: string,
                     followsRegistry: boolean,
                     hosts: stringArray,
                     requires: stringArray,
                     excludes: stringArray,
                     only: stringArray,
                     nextStep: string,
-                }, ['workspace', 'label', 'workspaceId', 'projectId', 'created', 'projectFile', 'source', 'followsRegistry', 'hosts', 'requires', 'excludes', 'only', 'nextStep']),
+                }, ['workspace', 'label', 'workspaceId', 'projectId', 'created', 'projectFile', 'source', 'projectSource', 'subtree', 'followsRegistry', 'hosts', 'requires', 'excludes', 'only', 'nextStep']),
                 async execute(input, context) {
                     const directory = await sessionDirectoryOf(ctx, context);
                     const strings = (value, name) => {
@@ -915,6 +918,13 @@ export default {
                         }
                         from = input.from;
                     }
+                    let subtree;
+                    if (input.subtree !== undefined) {
+                        if (typeof input.subtree !== 'string' || input.subtree.length === 0) {
+                            throw new AgentError('INVALID_REQUEST', 'subtree must be a repository-relative directory');
+                        }
+                        subtree = input.subtree;
+                    }
                     try {
                         const result = await createProjectFromRegistry(directory, {
                             ...(requires === undefined ? {} : { requires }),
@@ -922,6 +932,7 @@ export default {
                             ...(excludes === undefined ? {} : { excludes }),
                             ...(only === undefined ? {} : { only }),
                             ...(from === undefined ? {} : { from }),
+                            ...(subtree === undefined ? {} : { subtree }),
                             authorize: async (descriptor) => {
                                 const text = JSON.stringify(descriptor);
                                 await assertPermission(ctx, context, 'tug.init', [text], {
@@ -929,6 +940,8 @@ export default {
                                     workspaceRoot: descriptor.workspaceRoot,
                                     projectFile: descriptor.projectFile,
                                     source: descriptor.source,
+                                    projectSource: descriptor.projectSource ?? null,
+                                    ...(descriptor.subtree === undefined ? {} : { subtree: descriptor.subtree }),
                                     ...(descriptor.sourceId === undefined ? {} : { sourceId: descriptor.sourceId }),
                                     scope: descriptor.scope,
                                     followsRegistry: descriptor.followsRegistry,
@@ -950,6 +963,8 @@ export default {
                             created: result.created,
                             projectFile: result.projectFile,
                             source: result.descriptor?.source ?? 'existing',
+                            projectSource: result.descriptor?.projectSource?.kind ?? 'root',
+                            subtree: result.descriptor?.subtree ?? '',
                             followsRegistry: result.followsRegistry,
                             hosts: result.hosts.map((entry) => entry.alias),
                             requires: [...result.requires],

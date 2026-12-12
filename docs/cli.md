@@ -5,6 +5,8 @@ tug init --host <alias> --ssh <user@host> [--port N] [--root PATH] [--name NAME]
 tug init --host <alias> --node <hex64> [--relay n0|disabled|https://...] [--addr ip:port]...
            [--root PATH] [--name NAME] [--scope name|checkout] [--tag a,b] [--force]
 tug init [--host <existing alias>] [--requires a,b] [--from URL|project-id] [--excludes pat,pat] [--only /prefix,/prefix] [--force]
+tug init [--host <existing alias>] --subtree <repo-path> [--id <32hex>] [--excludes pat,pat] [--only /prefix,/prefix]
+tug init --id <32hex> [--host <existing alias>]
 tug default [<project-dir>] [--clear] [--json]
 tug doctor [--host <alias>] [--agent-path PATH]
 tug hosts [--tag a,b] [--json]
@@ -40,17 +42,37 @@ denies all. Tags remain suitability, not authorization. Selecting an alias that 
 keeps its SSH target and its policy; `--force` replaces the target but preserves the policy.
 
 The self-init form needs no target: `tug init --host <existing-alias>` selects an alias that is
-already in the registry, and `--requires`/`--excludes`/`--only`/`--from` may be used without `--host`. It
-writes only the project file, never `hosts.json`, and never adopts a replica. `--from` copies a
-previous remote URL or 32-hex project id; the source remains in place. A fresh project needs
-`--excludes` (use `--excludes ""` for an empty list); Tug never invents a default. `--only`
-narrows the managed tree to anchored literal prefixes (use `--only ""` for the unrestricted tree). An equivalent
-remote spelling of the current `origin` is found automatically and its settings copied. The written
-file is always `scope: "checkout"` and carries no per-host roots. A name-scoped `from` source is
-refused unless `--force` is given. `tug init` creates the split project beside a stray legacy
-`tug.json`/`fleet.json`; loading configuration refuses that file until the project exists. An
-OpenChamber internal chat directory is refused; use scratch or open a project. The tool form (`tug_init`) has the same selection but no `--ssh`, `--node`, `--root`,
-`--name`, `--scope`, `--force` or directory argument.
+already in the registry, and `--requires`/`--excludes`/`--only`/`--from`/`--subtree`/`--id` may be
+used without `--host`. It writes only the project file, never `hosts.json`, and never adopts a
+replica. `--from` copies a previous remote URL or 32-hex project id; the source remains in place. A
+fresh project needs `--excludes` (use `--excludes ""` for an empty list); Tug never invents a
+default. `--only` narrows the managed tree to anchored literal prefixes (use `--only ""` for the
+unrestricted tree). An equivalent remote spelling of the current `origin` is found automatically and
+its settings copied. The written file is always `scope: "checkout"` and carries no per-host roots. A
+name-scoped `from` source is refused unless `--force` is given. `tug init` creates the split project
+beside a stray legacy `tug.json`/`fleet.json`; loading configuration refuses that file until the
+project exists. An OpenChamber internal chat directory is refused; use scratch or open a project.
+The tool form (`tug_init`) has the same selection but no `--ssh`, `--node`, `--root`,
+`--name`, `--scope`, `--force`, `--id` or directory argument.
+
+`tug init --subtree <path>` roots the project at `<toplevel>/<path>`: the path is resolved against
+the git toplevel, not the current directory, and the written project carries
+`source:{kind:"subtree",path}`. The identity is `H(remote without .git || NUL || subpath)` (or
+`H(realpath)` without a remote), and lookup walks from the session directory up to the git toplevel
+so the nearest project file wins. A subtree path that resolves outside the repository is refused.
+Without git, `--subtree` is refused. `--subtree` cannot be
+combined with `--attach`, `--from` or `--ssh`/`--node`; the CLI reports `usage`.
+
+`tug init --id <32hex>` binds an explicit project identity for this directory:
+`<configDir>/bindings/<sha256(realpath)>` contains `{"version":1,"projectId":"<32hex>"}`. Lookup
+consults that binding before the computed id and finds it in the bound directory and below. It is a
+human-only operation and cannot be combined with `--attach`, `--from` or host registration. A
+different existing binding or a project already using the computed id is a clear `config-invalid`
+conflict; nothing is silently overwritten. `--id` may be combined with `--subtree` to bind the
+subtree root. `tug_init` never sets an explicit id.
+
+A subtree and `only` are not interchangeable: a subtree re-roots the tree (so `../shared` is not
+reachable), while `only` keeps the layout and hides prefixes inside the managed root.
 `--scope name` creates one shared replica identity; the default for a project initialized over an
 existing host registry is `checkout`, and a fresh project with no existing host registry uses its
 `name` unless `--scope checkout` is passed. `checkout` keeps the historical workspace identity
@@ -60,7 +82,8 @@ is found again. A former derived project no longer excludes `.git/` or `.direnv/
 existing project's recorded `name` or `scope` is refused with `config-invalid` unless `--force` is
 passed; adding or selecting hosts stays allowed. `--workspace-file` was removed in 0.19 and fails
 with `config-legacy`. `--tag` adds host capabilities such as `linux,gpu`; `tug hosts` lists them
-and `tug run` can select a host by tags.
+and `tug run` can select a host by tags. For a subtree project `tug hosts --json` includes
+`subtree` and the effective `root`; the human output adds `subtree<TAB><path><TAB><root>`.
 
 `tug default <project-dir>` sets the project that Tug uses when OpenChamber opens a chat without
 a project. The value lives in `defaults.json`; it is not written into the repository and is not a
@@ -277,7 +300,9 @@ my-project@workstation: deleted 12 blob(s), 34816000 byte(s), 3 manifest(s)
 
 `tug status --json` includes `poolSupported`, `maxReplicas`, `idleMs`, `replicas` and `store` for
 a pool agent; the human line prints a `pool:` detail row. An old agent reports no pool rather than
-failing status.
+failing status. It also reports the effective workspace root as `root` and, for a subtree project,
+the repository-relative path as `subtree`; the human output prints
+`subtree: <path> (root <absolute root>)`.
 
 In an attached project `tug status` does not probe a managed root. It reports `kind: "attached"`,
 `state: "ATTACHED"`, the remote root, `rootIdentity`, the identity comparison and the free/total

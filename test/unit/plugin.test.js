@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { after, describe, test } from 'node:test';
 import plugin, { runOutput, scanCacheOptionsFor, storedJobOutput } from '../../dist/plugin/index.js';
 import { surfaceStatus } from '../../dist/plugin/surface.js';
-import { configPaths } from '../../dist/config.js';
+import { configPaths, loadConfig } from '../../dist/config.js';
 import { writeHosts, writeProject } from '../helpers/config.js';
 import { AgentError } from '../../dist/protocol/errors.js';
 import fs from 'node:fs';
@@ -149,7 +150,7 @@ describe('OpenCode plugin surface', () => {
       }
       assert.ok(statusTool.output.required.includes('surface'), 'tug_status surface is required');
       const initTool = tool(tools, 'tug_init');
-      assert.deepEqual(Object.keys(initTool.input.properties).sort(), ['excludes', 'from', 'hosts', 'only', 'requires']);
+      assert.deepEqual(Object.keys(initTool.input.properties).sort(), ['excludes', 'from', 'hosts', 'only', 'requires', 'subtree']);
       assert.deepEqual(initTool.input.required, []);
       for (const name of ['tug_download', 'tug_fetch']) {
         assert.ok(tool(tools, name).input.properties.replicaId, `${name} lacks replicaId`);
@@ -364,6 +365,38 @@ describe('OpenCode plugin surface', () => {
       const again = await tool(tools, 'tug_init').execute({ excludes: [] }, context);
       assert.equal(again.output.created, false);
       assert.equal(permissions.length, 1, 'an existing project asks for no permission');
+    } finally {
+      await cleanup();
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
+  test('tug_init --subtree roots the descriptor and result at the repository subtree', async () => {
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'tug-init-subtree-'));
+    execFileSync('git', ['init', '-q', project]);
+    execFileSync('git', ['-C', project, 'remote', 'add', 'origin', 'https://example.invalid/team/plugin-subtree.git']);
+    const api = path.join(project, 'services', 'api');
+    fs.mkdirSync(api, { recursive: true });
+    const { tools, cleanup, permissions } = await register(project);
+    try {
+      const result = await tool(tools, 'tug_init').execute({ excludes: [], subtree: 'services/api' }, context);
+      assert.equal(result.output.created, true);
+      assert.equal(result.output.source, 'fresh');
+      assert.equal(result.output.projectSource, 'subtree');
+      assert.equal(result.output.subtree, 'services/api');
+      assert.equal(result.output.workspaceId, loadConfig(api).name);
+      assert.equal(permissions.length, 1);
+      const descriptor = JSON.parse(permissions[0].resources[0]);
+      assert.deepEqual(descriptor.projectSource, { kind: 'subtree', path: 'services/api' });
+      assert.equal(descriptor.subtree, 'services/api');
+      assert.equal(descriptor.workspaceRoot, fs.realpathSync(api));
+      assert.equal(descriptor.projectFile, result.output.projectFile);
+      const saved = JSON.parse(fs.readFileSync(result.output.projectFile, 'utf8'));
+      assert.deepEqual(saved.source, { kind: 'subtree', path: 'services/api' });
+
+      const again = await tool(tools, 'tug_init').execute({ excludes: [], subtree: 'services/api' }, context);
+      assert.equal(again.output.created, false);
+      assert.equal(permissions.length, 1, 'an existing subtree project asks for no permission');
     } finally {
       await cleanup();
       fs.rmSync(project, { recursive: true, force: true });

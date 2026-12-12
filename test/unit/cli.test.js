@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, describe, test } from 'node:test';
 import { scanCacheOptionsFor, statusKind } from '../../dist/cli.js';
-import { configPaths, defaultWorkspaceName } from '../../dist/config.js';
+import { configPaths, defaultWorkspaceName, loadConfig } from '../../dist/config.js';
 import { attachedState } from '../../dist/status.js';
 import { acquireClaim } from '../../dist/protocol/claim.js';
 import { compileMatcherDigest, connectProcess, syncWorkspace } from '../../dist/protocol/operations.js';
-import { writeHosts, writeProject } from '../helpers/config.js';
+import { writeHosts, writeJson, writeProject } from '../helpers/config.js';
 import { canonicalPath } from '../helpers/paths.js';
 
 const tmp = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), 'tug-cli-')));
@@ -328,6 +329,89 @@ describe('tug init', () => {
     assert.equal(fs.existsSync(path.join(configDir, 'workspaces')), false);
   });
 
+  test('init --subtree writes the subtree project and reports its effective root', () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'subtree-init-'));
+    execFileSync('git', ['init', '-q', root]);
+    execFileSync('git', ['-C', root, 'remote', 'add', 'origin', 'https://example.invalid/team/cli-subtree.git']);
+    const api = path.join(root, 'services', 'api');
+    fs.mkdirSync(api, { recursive: true });
+    fs.mkdirSync(path.join(root, 'services', 'web'));
+    const configDir = fs.mkdtempSync(path.join(tmp, 'subtree-init-config-'));
+    writeHosts(configDir, { mob: { ssh: 'u@h' } });
+
+    const result = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--subtree', 'services/api', '--excludes', '', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    const paths = configPaths(api, { configDir });
+    assert.match(result.stdout, new RegExp(paths.projectFile.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+    const saved = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));
+    assert.deepEqual(saved.source, { kind: 'subtree', path: 'services/api' });
+    assert.equal(saved.scope, 'checkout');
+    assert.deepEqual(saved.excludes, []);
+    assert.equal(loadConfig(api, { configDir }).dir, fs.realpathSync(api));
+
+    const hosts = spawnSync(process.execPath, [cli, 'hosts', '--json', '--config-dir', configDir], {
+      cwd: api,
+      encoding: 'utf8',
+    });
+    assert.equal(hosts.status, 0, hosts.stderr);
+    const value = JSON.parse(hosts.stdout);
+    assert.equal(value.subtree, 'services/api');
+    assert.equal(value.root, fs.realpathSync(api));
+    assert.equal(value.workspace, 'api');
+
+    const sibling = configPaths(path.join(root, 'services', 'web'), { configDir });
+    assert.notEqual(sibling.projectId, paths.projectId);
+
+    const refused = spawnSync(process.execPath, [
+      cli, 'init', '--subtree', 'services/api', '--from', 'https://example.invalid/old', '--config-dir', configDir,
+    ], { cwd: root, encoding: 'utf8' });
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /cannot be combined/);
+  });
+
+  test('init --id binds an explicit project identity and refuses a computed conflict', () => {
+    const first = fs.mkdtempSync(path.join(tmp, 'id-init-first-'));
+    execFileSync('git', ['init', '-q', first]);
+    execFileSync('git', ['-C', first, 'remote', 'add', 'origin', 'https://example.invalid/team/id-cli.git']);
+    fs.mkdirSync(path.join(first, 'nested'));
+    const second = fs.mkdtempSync(path.join(tmp, 'id-init-second-'));
+    execFileSync('git', ['init', '-q', second]);
+    execFileSync('git', ['-C', second, 'remote', 'add', 'origin', 'https://example.invalid/team/id-cli.git']);
+    const configDir = fs.mkdtempSync(path.join(tmp, 'id-init-config-'));
+    writeHosts(configDir, { mob: { ssh: 'u@h' } });
+    const id = '0123456789abcdef0123456789abcdef';
+
+    const bound = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--id', id, '--excludes', '', '--config-dir', configDir,
+    ], { cwd: first, encoding: 'utf8' });
+    assert.equal(bound.status, 0, bound.stderr);
+    assert.equal(configPaths(path.join(first, 'nested'), { configDir }).projectId, id);
+    const binding = path.join(
+      configDir,
+      'bindings',
+      crypto.createHash('sha256').update(fs.realpathSync(first)).digest('hex'),
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(binding, 'utf8')), { version: 1, projectId: id });
+
+    const conflict = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--id', 'fedcba9876543210fedcba9876543210', '--excludes', '', '--config-dir', configDir,
+    ], { cwd: first, encoding: 'utf8' });
+    assert.notEqual(conflict.status, 0);
+    assert.match(conflict.stderr, /already bound/);
+
+    const computed = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--excludes', '', '--config-dir', configDir,
+    ], { cwd: second, encoding: 'utf8' });
+    assert.equal(computed.status, 0, computed.stderr);
+    const conflicting = spawnSync(process.execPath, [
+      cli, 'init', '--host', 'mob', '--id', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '--excludes', '', '--config-dir', configDir,
+    ], { cwd: second, encoding: 'utf8' });
+    assert.notEqual(conflicting.status, 0);
+    assert.match(conflicting.stderr, /computed id/);
+  });
+
   test('--from copies a previous project and --force allows a name-scoped source', () => {
     const source = fs.mkdtempSync(path.join(tmp, 'self-init-source-'));
     const configDir = fs.mkdtempSync(path.join(tmp, 'self-init-from-config-'));
@@ -500,6 +584,54 @@ describe('CLI scratch transfer through a local transport', { skip: !fs.existsSyn
     ], { cwd: root, encoding: 'utf8', env });
     assert.equal(fetched.status, 0, fetched.stderr);
     assert.equal(fs.readFileSync(path.join(destination, 'input.txt'), 'utf8'), 'scratch through the CLI\n');
+  });
+});
+
+describe('CLI subtree status through a local transport', { skip: !fs.existsSync(agentBinary) && `agent binary not built at ${agentBinary}` }, () => {
+  test('reports the subtree path and effective root', { timeout: 60_000 }, () => {
+    const root = fs.mkdtempSync(path.join(tmp, 'subtree-status-'));
+    const home = path.join(root, 'home');
+    const configDir = path.join(root, 'config');
+    const stateDir = path.join(root, 'state');
+    const repository = path.join(root, 'repository');
+    const remoteRoot = path.join(root, 'remote');
+    for (const dir of [home, configDir, stateDir, repository, remoteRoot]) fs.mkdirSync(dir);
+    execFileSync('git', ['init', '-q', repository]);
+    execFileSync('git', ['-C', repository, 'remote', 'add', 'origin', 'https://example.invalid/team/status-subtree.git']);
+    const api = path.join(repository, 'services', 'api');
+    fs.mkdirSync(api, { recursive: true });
+    writeHosts(configDir, { local: { ssh: 'u@local', port: 22 } });
+    const wrapper = path.join(root, 'ssh-local');
+    fs.writeFileSync(wrapper, '#!/bin/sh\nexec "$TUG_AGENT_BIN" stdio\n');
+    fs.chmodSync(wrapper, 0o755);
+    const env = {
+      ...process.env,
+      HOME: home,
+      TUG_CONFIG_DIR: configDir,
+      TUG_STATE_DIR: stateDir,
+      TUG_AGENT_BIN: agentBinary,
+      TUG_AGENT_STATE_DIR: stateDir,
+      TUG_SSH_PATH: wrapper,
+    };
+    const run = (args, cwd) => spawnSync(process.execPath, [cli, ...args], {
+      cwd, encoding: 'utf8', env, timeout: 30_000,
+    });
+
+    const init = run(['init', '--host', 'local', '--subtree', 'services/api', '--excludes', '', '--config-dir', configDir], repository);
+    assert.equal(init.status, 0, init.stderr);
+    const paths = configPaths(api, { configDir });
+    const project = JSON.parse(fs.readFileSync(paths.projectFile, 'utf8'));
+    writeJson(paths.projectFile, { ...project, roots: { local: remoteRoot } });
+
+    const json = run(['status', '--host', 'local', '--json', '--config-dir', configDir], api);
+    assert.equal(json.status, 0, json.stderr);
+    const value = JSON.parse(json.stdout);
+    assert.equal(value.subtree, 'services/api');
+    assert.equal(value.root, fs.realpathSync(api));
+
+    const text = run(['status', '--host', 'local', '--config-dir', configDir], api);
+    assert.equal(text.status, 0, text.stderr);
+    assert.match(text.stdout, /subtree: services\/api \(root /);
   });
 });
 

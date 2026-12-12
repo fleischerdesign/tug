@@ -68,6 +68,44 @@ A rename is a new identity. If the previous project is still needed, `from` name
 the fresh path requires the excludes. Team-wide identity sharing remains the explicit
 `scope: "name"` opt-in on the CLI.
 
+### Repository subtrees (0.20.0)
+
+A project can point at a repository subtree instead of its toplevel:
+`source: { "kind": "subtree", "path": "services/api" }`. The effective workspace root is
+`<toplevel>/<path>`; excludes, `only`, the source scan, status, sync and every relative tool path
+are relative to that root. `scope` remains the separate name/checkout axis.
+
+The identity is `H(remote || "\0" || subpath)` where `remote` is the normalized origin URL without
+`.git` and `subpath` is the canonical POSIX path below the toplevel, with no leading or trailing
+slash and no `.`, `..` or empty segment. Without a git remote it is `H(realpath(<toplevel>/<path>))`.
+A project without `source` keeps the old identity `H(remote)` or `H(realpath)`; existing project
+files, ids and pools are unchanged. The workspace id still adds the canonical root, so two
+checkouts of the same subtree share settings but never a replica.
+
+Lookup walks upward from the session directory to the git toplevel, inclusive. For each directory
+it first reads a human binding at `<configDir>/bindings/<sha256(realpath)>`
+(`{"version":1,"projectId":"<32hex>"}`), then the computed id for that directory; the nearest
+existing project file wins. Without git there is no upward search: only the exact directory, first
+with its binding and then with `H(realpath)`. A binding is written only by `tug init --id <32hex>`,
+never by the tool and never into the repository. An explicit id that would shadow an existing
+computed project or a different binding is refused.
+
+`tug init --subtree <path>` resolves `<path>` against the git toplevel (not the current directory)
+and creates the project file for that subtree; outside a git checkout it is refused. Both
+`--subtree` and `--id` are incompatible with `--attach`, `--from` and the host-registration form
+(`--ssh`/`--node`/related flags) and fail with a `usage` error. The `tug_init` tool gains `subtree`
+but no `id`: a model can create a subtree project, while binding an arbitrary identity remains a
+human CLI decision. The creation descriptor carries the written `source` as `projectSource` and
+the path as `subtree`; the project file is still the only artifact.
+
+Worktrees of the same repository share the project file because they share remote and relative
+subpath; the local root is each worktree's subtree and the checkout-scoped workspace id follows the
+canonical root. `scope: "name"` remains the explicit opt-in to a shared workspace id.
+
+A subtree **re-roots** the tree: `../shared` outside the subtree is not addressable at all. `only`
+keeps the repository layout and merely hides prefixes inside the managed root. The two are not
+interchangeable.
+
 ### Permission line
 
 `tug_init` asks for the dedicated `tug.init` action with a descriptor containing `projectId`, the

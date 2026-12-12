@@ -45,6 +45,15 @@ derived configuration view and no default `result*` exclusion. A checkout-scoped
 its workspace id from `projectId + root` so existing checkout state remains addressable, but the
 scope itself is stored in the project file.
 
+A project may be rooted at a repository subtree
+(`source:{kind:"subtree",path:"services/api"}`). The project id hashes the normalized remote and the
+canonical relative path; the effective root is `<toplevel>/<path>`, and excludes, `only`, scan and
+sync use that root. Lookup ascends from the session directory to the git toplevel and takes the
+nearest project file, consulting a human-written binding before the computed identity at each
+directory. The binding is the only way to name an identity that the remote+path rule would not
+produce, and only `tug init --id` writes it. Rooting at a subtree is deliberately different from
+`only`: it moves the managed tree's boundary instead of hiding paths inside the repository root.
+
 ## 3. Invariants
 
 | # | Invariant | Where it is enforced |
