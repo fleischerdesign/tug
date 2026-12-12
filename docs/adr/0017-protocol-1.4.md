@@ -136,9 +136,9 @@ not a silent downgrade.
 
 - A mixed 0.19/0.20 pair fails immediately and visibly, in both directions, before any workspace
   is opened.
-- No version bump happens in this slice: `TUG_VERSION`, `package.json`, `Cargo.toml` and the
-  transport stay at 0.19.0 until the release slice. The handshake fixture and the spec show the
-  0.19.0 client version because that is the package version currently built.
+- The release slice completed at 0.20.0: `TUG_VERSION`, `package.json`, the agent, transport and
+  extension manifests and their lockfiles are 0.20.0. The handshake fixture and the spec show the
+  0.20.0 client version because that is the package version now built.
 - Excludes-only projects, existing ownership grants and attached registrations are untouched.
   There is no state migration in this slice.
 - A future breaking change must take the same shape: a minor bump, an explicit refusal on both

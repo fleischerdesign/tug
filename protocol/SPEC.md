@@ -134,7 +134,7 @@ The first control message MUST be `session.initialize`:
 ```json
 {"jsonrpc":"2.0","id":"1","method":"session.initialize","params":{
   "protocol":{"major":1,"minor":4},
-  "client":{"name":"tug","version":"0.19.0","instance":"8d1f…"},
+  "client":{"name":"tug","version":"0.20.0","instance":"8d1f…"},
   "capabilities":["workspace.sync@1","workspace.replicas@1","workspace.policy@2",
                   "workspace.invariant@1","exec@1","artifact@1","transfer@1"]
 }}
@@ -144,7 +144,7 @@ The result:
 
 ```json
 {"protocol":{"major":1,"minor":4},
- "agent":{"version":"0.19.0","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
+ "agent":{"version":"0.20.0","build":"2026-12-01","installationId":"…","os":"linux","arch":"x86_64"},
  "capabilities":{"workspace.sync":1,"workspace.probe":1,"workspace.preview":1,
                  "workspace.replicas":1,"workspace.policy":2,"workspace.invariant":1,
                  "workspace.attach":2,"exec":1,"artifact":1,"transfer":1},

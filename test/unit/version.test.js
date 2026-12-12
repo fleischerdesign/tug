@@ -15,6 +15,13 @@ function tomlVersionOf(relative) {
   return match[1];
 }
 
+function cargoLockVersionOf(relative, packageName) {
+  const text = fs.readFileSync(new URL(relative, import.meta.url), 'utf8');
+  const match = new RegExp(`\\[\\[package\\]\\]\nname = "${packageName}"\nversion = "([^"]+)"`).exec(text);
+  assert.ok(match, `no ${packageName} package in ${relative}`);
+  return match[1];
+}
+
 test('the handshake version matches the package and the extension manifest', () => {
   const rootPackage = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
   const extensionPackage = JSON.parse(fs.readFileSync(new URL('../../extensions/openchamber/package.json', import.meta.url), 'utf8'));
@@ -27,6 +34,8 @@ test('the handshake version matches the package and the extension manifest', () 
 test('every shipped manifest and the protocol example carry the same version', () => {
   assert.equal(TUG_VERSION, tomlVersionOf('../../agent/Cargo.toml'));
   assert.equal(TUG_VERSION, tomlVersionOf('../../transport/Cargo.toml'));
+  assert.equal(TUG_VERSION, cargoLockVersionOf('../../agent/Cargo.lock', 'tug-agent'));
+  assert.equal(TUG_VERSION, cargoLockVersionOf('../../transport/Cargo.lock', 'tug-transport'));
 
   const lock = JSON.parse(fs.readFileSync(new URL('../../package-lock.json', import.meta.url), 'utf8'));
   assert.equal(lock.name, '@fleischerdesign/tug');
@@ -39,11 +48,16 @@ test('every shipped manifest and the protocol example carry the same version', (
     spec.includes(`"agent":{"version":"${TUG_VERSION}"`),
     `protocol/SPEC.md does not show agent version ${TUG_VERSION}`,
   );
+  assert.ok(
+    spec.includes(`"client":{"name":"tug","version":"${TUG_VERSION}"`),
+    `protocol/SPEC.md does not show client version ${TUG_VERSION}`,
+  );
 
   const handshake = JSON.parse(
     fs.readFileSync(new URL('../../protocol/fixtures/handshake.json', import.meta.url), 'utf8'),
   );
-  const client = handshake.cases[0].frames[0].send.params.client;
-  assert.equal(client.name, 'tug');
-  assert.equal(client.version, TUG_VERSION);
+  const versions = handshake.cases.flatMap((entry) => entry.frames.flatMap((frame) =>
+    frame.send?.params?.client?.version === undefined ? [] : [frame.send.params.client.version]));
+  assert.deepEqual(versions, [TUG_VERSION, TUG_VERSION, TUG_VERSION]);
+  assert.equal(handshake.cases[0].frames[0].send.params.client.name, 'tug');
 });
