@@ -182,8 +182,9 @@ behaves like `on`. `--sync never` and `tug exec` do not scan and therefore ignor
 
 `tug run --host auto --tag linux -- cargo test` keeps every configured host carrying the requested
 tags and every other filter, then probes those candidates in parallel with a 5 s budget. It prefers
-a reachable host with a replica at the desired manifest digest, then the most free state-root
-space, then registry order. An unreachable candidate is skipped; when every candidate is
+a reachable host with a replica at the desired manifest digest, then the largest
+`replica.rootFreeBytes` at the workspace root (doctor state-root facts as fallback), then registry
+order. An unreachable candidate is skipped; when every candidate is
 unreachable the error names each alias and reason. For a run that scans, the one normal scan is
 prepared first and reused, so selection adds no second scan; `sync=never`/`sync=plan` select by
 reachability and space. Explicit `--host <alias>` is unchanged and performs no probe. Other

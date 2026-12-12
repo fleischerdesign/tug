@@ -490,8 +490,25 @@ describe('OpenCode plugin surface', () => {
       capabilities: { 'workspace.sync': 1 },
     };
     const client = { request: async (method) => {
-      assert.equal(method, 'doctor');
-      return doctor;
+      if (method === 'doctor') return doctor;
+      if (method === 'replica.list') {
+        return {
+          replicas: [{
+            replicaId: 0,
+            root: '/remote',
+            state: 'FREE',
+            generation: 1,
+            manifestDigest: 'sha256:x',
+            lastUsedAt: 1,
+            entries: 0,
+            capacity: { storeFreeBytes: 999, rootFreeBytes: 321 },
+          }],
+          store: { blobs: 0, bytes: 0, manifests: 0 },
+          maxReplicas: 4,
+          idleMs: 1000,
+        };
+      }
+      throw new Error(`unexpected ${method}`);
     }, close: () => {} };
     {
       const { tools, cleanup } = await register(workspace, { connect: async () => client });
@@ -503,7 +520,7 @@ describe('OpenCode plugin surface', () => {
         assert.equal(row.reason, null);
         assert.deepEqual(row.agent, { version: '0.20.0', os: 'linux', arch: 'x86_64' });
         assert.deepEqual(row.state, { fsType: 'ext4', network: false });
-        assert.deepEqual(row.space, { freeBytes: 123, totalBytes: 456 });
+        assert.deepEqual(row.space, { freeBytes: 321, totalBytes: 0 });
         assert.equal(result.output.selected, null);
       } finally {
         await cleanup();

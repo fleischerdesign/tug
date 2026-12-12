@@ -776,6 +776,8 @@ export interface ReplicaInfo {
   readonly capacity?: {
     readonly storeFreeBytes: number;
     readonly rootFreeBytes: number;
+    /** Present only when the agent reports a total for the replica root. */
+    readonly rootTotalBytes?: number;
     readonly estimatedRuns?: number;
   };
 }

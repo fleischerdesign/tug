@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
-import { HostUnreachableError, candidateHosts, resolveHost } from '../../dist/hosts.js';
+import { HostUnreachableError, candidateHosts, probeHost, resolveHost } from '../../dist/hosts.js';
 
 function host(alias, overrides = {}) {
   return {
@@ -48,6 +48,85 @@ function reachable(alias, freeBytes, warm) {
 function offline(alias, reason) {
   return { alias, reachable: false, reason, agent: null, state: null, space: null };
 }
+
+function doctorPayload(workspaceFree = 999_999) {
+  return {
+    protocol: { major: 1, minor: 4 },
+    agent: { version: '0.20.0' },
+    os: 'linux',
+    arch: 'x86_64',
+    stateDir: '/state',
+    workspaceStateDir: '/workspaces',
+    state: { path: '/state', fsType: 'ext4', network: false, writable: true, freeBytes: workspaceFree, totalBytes: 1_000_000 },
+    workspaceState: { path: '/workspaces', fsType: 'ext4', network: false, writable: true, freeBytes: workspaceFree, totalBytes: 1_000_000 },
+    warnings: [],
+    capabilities: {},
+  };
+}
+
+function poolOf(replicas) {
+  return { replicas, store: { blobs: 0, bytes: 0, manifests: 0 }, maxReplicas: 4, idleMs: 1000 };
+}
+
+function replica(id, rootFreeBytes, manifestDigest = 'sha256:x', capacity = true) {
+  return {
+    replicaId: id,
+    root: `/replica/${id}`,
+    state: 'FREE',
+    generation: 1,
+    manifestDigest,
+    lastUsedAt: 1,
+    entries: 0,
+    ...(capacity ? { capacity: { storeFreeBytes: 77, rootFreeBytes } } : {}),
+  };
+}
+
+function probeClient(pool) {
+  return {
+    request: async (method) => {
+      if (method === 'doctor') return doctorPayload();
+      if (method === 'replica.list') {
+        if (pool instanceof Error) throw pool;
+        return pool;
+      }
+      throw new Error(`unexpected ${method}`);
+    },
+    close: () => {},
+  };
+}
+
+describe('replica-root capacity probe', () => {
+  test('the largest replica rootFreeBytes wins over the state-root free space', async () => {
+    const probe = await probeHost(host('a'), {
+      workspaceId: 'workspace',
+      connect: async () => probeClient(poolOf([replica(0, 100), replica(1, 500)])),
+    });
+    assert.equal(probe.reachable, true);
+    assert.deepEqual(probe.space, { freeBytes: 500, totalBytes: 0 });
+    assert.deepEqual(probe.state, { fsType: 'ext4', network: false });
+  });
+
+  test('a digest match is warm while the space still comes from replica capacity', async () => {
+    const probe = await probeHost(host('a'), {
+      workspaceId: 'workspace',
+      desiredManifestDigest: 'sha256:desired',
+      connect: async () => probeClient(poolOf([replica(0, 10, 'sha256:desired'), replica(1, 20)])),
+    });
+    assert.equal(probe.warm, true);
+    assert.equal(probe.space.freeBytes, 20);
+  });
+
+  test('no replicas, no capacity or a failed replica.list fall back to doctor facts', async () => {
+    for (const pool of [poolOf([]), poolOf([replica(0, 0, 'sha256:x', false)]), new Error('replica.list unavailable')]) {
+      const probe = await probeHost(host('a'), {
+        workspaceId: 'workspace',
+        connect: async () => probeClient(pool),
+      });
+      assert.equal(probe.reachable, true);
+      assert.deepEqual(probe.space, { freeBytes: 999_999, totalBytes: 1_000_000 });
+    }
+  });
+});
 
 describe('host=auto derives from facts', () => {
   test('an explicit alias is returned unchanged without a probe', async () => {

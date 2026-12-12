@@ -41,7 +41,8 @@ host, and `--host auto` there remains a usage error. Candidates are still filter
    parameterized for the probe; normal connections keep the previous value.
 2. **Warm replica.** When the caller already knows the desired manifest digest, a reachable host
    with any replica at that digest wins.
-3. **Free space.** Otherwise the host with the most free bytes at the workspace state root wins.
+3. **Free space.** Otherwise the host with the largest `replica.rootFreeBytes` wins; without a
+   replica or capacity, the doctor state-root facts are the fallback.
 4. **Registry order.** Ties and missing facts fall back to registry order.
 
 The selection is deterministic. There is no load balancer, no scheduling queue and no host-wide

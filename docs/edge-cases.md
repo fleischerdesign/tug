@@ -267,7 +267,7 @@ Every row is a statement the implementation must satisfy. Coverage is tracked in
 | SEL-08 | A new project registered by `tug init` omits the allowlist and uses the registry | `test/unit/config.test.js` |
 | SEL-09 | Panel read and save routes use the default project for a projectless chat | `test/unit/service.test.js` |
 | SEL-10 | `host=auto` skips unreachable candidates, keeps registry order, and names every candidate and reason when none are reachable | `test/unit/hosts-resolve.test.js` |
-| SEL-11 | A reachable warm replica for the desired digest wins before free space; otherwise the most free state-root space wins; ties keep registry order | `test/unit/hosts-resolve.test.js` |
+| SEL-11 | A reachable warm replica for the desired digest wins before free space; otherwise the largest `replica.rootFreeBytes` wins (doctor state-root facts as fallback); ties keep registry order | `test/unit/hosts-resolve.test.js` |
 | SEL-12 | Probes run in parallel under one per-host timeout; an explicit alias returns without a probe | `test/unit/hosts-resolve.test.js` |
 | SEL-13 | `tug_hosts` adds live `reachable`/`reason`/`agent`/`state`/`space` and a `selected` using the same rule without dropping a failed host; `tug hosts` adds the same only with `--probe` | `test/unit/plugin.test.js`, `test/unit/cli.test.js` |
 

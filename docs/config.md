@@ -40,7 +40,8 @@ root. Nothing is written to the repository.
 Tags are how an agent selects a machine without a UI choice: `tug_hosts` lists them, and
 `tug_run` accepts `host: "auto"` plus required tags. `auto` first keeps only hosts that pass
 `requires`/`allow`/`tags`, then probes them in parallel (5 s each), prefers a reachable host with a
-replica at the desired manifest digest, then the most free state-root space, then registry order.
+replica at the desired manifest digest, then the largest `replica.rootFreeBytes` at the workspace
+root (doctor state-root facts as fallback), then registry order.
 `tug_hosts` reports the live `reachable`/`reason`/`agent`/`state`/`space` facts and the same
 `selected` rule; `tug hosts --probe` shows the same values without changing the registry-only
 default. A state root on `nfs`, `nfs4`, `cifs`, `smb`, `9p`, `fuse.sshfs` or `afpfs` produces a

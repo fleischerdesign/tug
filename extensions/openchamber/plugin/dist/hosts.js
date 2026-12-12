@@ -50,6 +50,18 @@ function probeReason(error) {
     }
     return message;
 }
+/** The largest replica-root capacity; the next replica needs the most room. */
+function largestRootCapacity(replicas) {
+    let best;
+    for (const replica of replicas) {
+        if (replica.capacity === undefined)
+            continue;
+        if (best === undefined || replica.capacity.rootFreeBytes > best.rootFreeBytes) {
+            best = replica.capacity;
+        }
+    }
+    return best;
+}
 /** A read-only doctor probe; it never opens a workspace, claims a replica or writes state. */
 export async function probeHost(host, options = {}) {
     const connect = options.connect ?? connectHost;
@@ -67,16 +79,18 @@ export async function probeHost(host, options = {}) {
             && (report.workspaceState.fsType !== 'unknown' || report.workspaceState.freeBytes > 0)
             ? report.workspaceState
             : report.state ?? report.workspaceState;
+        const pool = options.workspaceId === undefined
+            ? null
+            : await timed(poolStatus(client, options.workspaceId, host.root), options.timeoutMs ?? PROBE_TIMEOUT_MS)
+                .catch(() => null);
+        const capacity = pool === null ? undefined : largestRootCapacity(pool.replicas);
         let warm;
-        if (options.desiredManifestDigest !== undefined && options.workspaceId !== undefined) {
-            try {
-                const pool = await poolStatus(client, options.workspaceId, host.root);
-                warm = pool?.replicas.some((replica) => replica.manifestDigest === options.desiredManifestDigest) === true;
-            }
-            catch {
-                warm = false;
-            }
+        if (options.desiredManifestDigest !== undefined) {
+            warm = pool?.replicas.some((replica) => replica.manifestDigest === options.desiredManifestDigest) === true;
         }
+        const space = capacity === undefined
+            ? preferred === undefined ? null : { freeBytes: preferred.freeBytes, totalBytes: preferred.totalBytes }
+            : { freeBytes: capacity.rootFreeBytes, totalBytes: capacity.rootTotalBytes ?? 0 };
         return {
             alias: host.alias,
             reachable: true,
@@ -87,7 +101,7 @@ export async function probeHost(host, options = {}) {
                 arch: report.arch,
             },
             state: preferred === undefined ? null : { fsType: preferred.fsType, network: preferred.network },
-            space: preferred === undefined ? null : { freeBytes: preferred.freeBytes, totalBytes: preferred.totalBytes },
+            space,
             ...(warm === undefined ? {} : { warm }),
         };
     }

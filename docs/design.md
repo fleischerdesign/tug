@@ -47,7 +47,8 @@ scope itself is stored in the project file.
 
 Host selection is a diagnostic decision, not a scheduler. `host=auto` keeps the hosts that pass
 the project filters, probes them in parallel, and prefers a reachable host with a replica at the
-desired manifest digest, then the most free state-root space, then registry order. The one normal
+desired manifest digest, then the largest `replica.rootFreeBytes` (doctor state roots as the
+fallback), then registry order. The one normal
 run scan produces that digest; selection never adds a scan. `doctor` exposes the same filesystem
 facts (`fsType`, `network`, `writable`, free/total) and warns when a state root is on a network
 filesystem where `flock`, `(dev,ino)` identity and the stat cache are unreliable. The warning is
