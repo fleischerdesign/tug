@@ -36,12 +36,43 @@ $XDG_CONFIG_HOME/tug/
 ```
 
 Use the panel's host form (SSH or iroh, tags, `allow`, pool limits) and project form; it writes the
-same files as `tug init` and never the repository. The host form can scan the SSH host key and show
-its SHA-256 fingerprint; *Trust this host* appends that key to `~/.ssh/known_hosts` only after the
-confirmation. Raw JSON remains under *Advanced*. `tug_init` can create the project file from the
-existing registry without a new target. The panel refuses a stale save and a host removal that
-another project still selects. The agent runs work through the tools; `tug_run` synchronizes first
-when needed, so there is no user-facing sync toggle. A chat without a project uses OpenChamber's
+same files as `tug init` and never the repository. The host form scans the SSH host key, shows its
+SHA-256 fingerprint and whether that key is already pinned for this host and port in any
+`known_hosts` file ssh reports, and offers *Trust this host* only for a key that is not pinned or
+revoked. Trust pins on a single click once the fingerprint is shown; the service rescans and
+refuses with a clear error if the host no longer offers that fingerprint, so it cannot pin a key
+the user did not see. The service reads every `userknownhostsfile` and `globalknownhostsfile` path
+that `ssh -G` reports (including `~/.ssh/known_hosts2` and `/etc/ssh/ssh_known_hosts`), and writes
+only to the first user file. The scan uses the `HostName` that `ssh -G` resolves (the name ssh
+connects to), while the known_hosts check, the pinned line and the `ssh-keygen -R` hint use
+`HostKeyAlias` when set, the name ssh looks the key up under. A `HostKeyAlias` is stored without a
+port, so the alias alone is used even on a non-default port. Without an alias the spec is the host
+for port 22 and `[host]:port` otherwise. Canonical `[host]:port` pins win; on a non-default port
+OpenSSH consults a bare host pin only when that canonical lookup has no entry, and Tug resolves the
+same effective pin. CA and revoked markers also apply to the bare host on a non-default port.
+
+A changed host key is refused: when the effective pin for this host and port is not one of the
+offered keys, including a different key type, the panel names the pinned type, fingerprint and
+known_hosts host field and offers no *Trust*, and the service rejects the write. Pinning a new key
+type is therefore refused while any key is pinned; a rekey or type change needs the old entry
+removed first. When the pinned field is literal, remove it with `ssh-keygen -R '<that field>'` on
+the machine that runs the service, then Check again; wildcard, negated, quoted and hashed fields
+need a manual edit of the known_hosts file. A conflict that came from the bare-host fallback is
+reported separately: that pin applies to the default port, Tug will not add a second pin, and the
+entry must be edited or removed by hand only if it really is the same service. Keys marked
+`@revoked` are refused as well. A host whose trust comes from `@cert-authority` or
+`KnownHostsCommand`, whose ssh config sets `ProxyJump`/`ProxyCommand`, or whose `HostName`/
+`HostKeyAlias` is not a usable known_hosts name cannot be verified by Tug: Check names the reason
+and Trust is refused. After a write Tug re-reads all reported known_hosts files and only reports
+success when the key is actually pinned for the lookup host.
+Removing a host and renaming an alias use an in-page two-step confirmation: the first click arms
+the action and names the host (or `old → new` alias), a second click after a short delay and within
+five seconds performs it, and any other click cancels. The frame is sandboxed without
+`allow-modals`, so it uses no native dialog such as `confirm()`. Raw JSON remains under
+*Advanced*. `tug_init` can create the project file from the existing registry without a new target.
+The panel refuses a stale save and a host removal that another project still selects. The agent
+runs work through the tools; `tug_run` synchronizes first when needed, so there is no user-facing
+sync toggle. A chat without a project uses OpenChamber's
 internal chat-data directory; the status section then uses the configured default workspace
 (`tug default <project-dir>`) and names it, or shows “no project selected” when none is set. A real
 unconfigured project gets a short hint that the legacy `tug.json` is not required.
@@ -107,8 +138,22 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
 - 0.21.0 adds the `sessions` capability, sidebar `marks`, the packaged `skills`, and
   `ssh-keyscan`/`ssh-keygen` to the service's declared `exec` scope. That is one re-approval; until
   it is granted the extension is inactive and the plugin stays out of the managed OpenCode config.
-- The host-key flow never accepts a key silently: the panel shows the scanned SHA-256 fingerprint
-  and only the *Trust this host* click appends it to `known_hosts`.
+- The host-key flow never accepts a key silently: the panel shows the scanned SHA-256 fingerprint,
+  offers no *Trust* button for a key already pinned for this host and port, and only the *Trust this
+  host* click appends it to the first user `known_hosts` file. The service rescans before writing
+  and refuses when the fingerprint differs from the one the user saw. It reads every
+  `known_hosts` file ssh reports, so a pin in a system file counts. It resolves canonical
+  `[host]:port` pins before the bare-host fallback, refuses any different effective pin including
+  a different key type, any key listed as `@revoked` (also bare on non-default ports), and any host
+  whose trust is CA-managed (`@cert-authority`, also bare) or command-managed
+  (`KnownHostsCommand`). `ProxyJump`/`ProxyCommand` configurations and unusable
+  `HostName`/`HostKeyAlias` values are refused because Tug cannot tell which name or machine ssh
+  will use. A bare-pin conflict is not given an `ssh-keygen -R` hint because that entry belongs to
+  the default port. After appending, it re-reads every reported file and fails unless the key is
+  pinned for the lookup host. Removing the old entry is required before a rekey or type change can
+  be pinned.
+- Known follow-ups: `known_hosts` writes are append-only rather than symlink-aware/atomic rewrites,
+  and hashed-vs-plain line normalisation is not attempted.
 - A panel or Work Status service does not inherit `SSH_AUTH_SOCK`. An SSH probe can therefore fail
   while an agent job, whose request carries the socket, succeeds. The panel reports the probe
   separately and does not block the host on it.
@@ -121,6 +166,9 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
   lives in plugin storage and has no mark.
 - The panel is a convenience over the CLI. `--id` binding, `scope:"name"`, `--adopt`,
   `--accept-root`, workspace removal and agent installation stay CLI-only.
+- Both guest surfaces inherit the host's light/dark theme tokens (`--oc-*`) and rem type scale;
+  they set no fixed pixel text sizes. The panel and Work Status frame scroll when the host clamps
+  their height.
 
 ## Build
 

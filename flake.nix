@@ -75,7 +75,7 @@
           pname = "tug";
           version = packageVersion;
           src = self;
-          npmDepsHash = "sha256-nanawxSQDJR+0Ug1Szx8l5IM9RhxCASwSK5TvcHDslw=";
+          npmDepsHash = "sha256-mdfjEJQ4QDolWweH8V8C2BQ18/dK+toPy+9uQIeD3F0=";
           buildPhase = ''
             npm run build
           '';
