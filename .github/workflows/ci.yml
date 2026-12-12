@@ -102,7 +102,7 @@ jobs:
           TUG_AGENT_PREV_BIN: ${{ runner.temp }}/previous-release/tug-agent-x86_64-unknown-linux-gnu
         run: node --test test/integration/migration.test.js
 
-  protocol-1.4:
+  protocol-1-4:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
