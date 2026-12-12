@@ -8,6 +8,7 @@
 
 import { connectHost } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
+import { stateLabelOf } from '../../../src/labels.js';
 
 interface JobView {
   readonly jobId: string;
@@ -32,6 +33,7 @@ interface StatusRow {
   readonly text?: string;
   readonly tone?: string;
   readonly dot?: string;
+  readonly tooltip?: string;
 }
 
 interface StatusView {
@@ -69,6 +71,12 @@ let directory: string | null = null;
 let refreshing = false;
 let again = false;
 let timer: number | null = null;
+let lastHeight: number | null = null;
+let lastStatusDirectory: string | null = null;
+let lastJobsSession: string | null = null;
+let lastConfig: ConfigDocuments | null = null;
+let lastView: StatusView | null = null;
+let lastJobs: readonly JobView[] | null = null;
 
 const element = <K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -93,6 +101,8 @@ const toneClass = (tone: string | undefined): string => {
       return '';
   }
 };
+
+const messageOf = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 async function serviceGet<T>(path: string): Promise<T> {
   const response = await host.serviceRequest({ method: 'GET', path, body: '' });
@@ -140,63 +150,90 @@ async function sessionTree(path: string): Promise<{ sessions: SessionRecord[]; i
   return { sessions, ids };
 }
 
-function renderStatus(view: StatusView | null): void {
+function renderStatus(target: ParentNode, view: StatusView | null): void {
   if (view === null) return;
   for (const row of view.rows.slice(0, 8)) {
     if (row.kind === 'note') {
-      body.append(element('div', `note ${row.tone ?? ''}`, row.text ?? ''));
+      target.append(element('div', `note ${row.tone ?? ''}`, row.text ?? ''));
       continue;
     }
     const line = element('div', 'row');
+    if (row.tooltip) line.title = row.tooltip;
     const dot = element('span', `dot ${toneClass(row.dot)}`);
     line.append(dot, element('span', 'label', row.label ?? ''));
     if (row.value) line.append(element('span', 'value', row.value));
-    body.append(line);
+    target.append(line);
   }
 }
 
-function renderJobs(jobs: readonly JobView[], currentSession: string | null): void {
-  const head = element('div', 'head', 'Jobs');
-  body.append(head);
+/** The manifest's job tones: live is info, the terminal states keep their declared tone. */
+function jobTone(job: JobView): string {
+  if (job.live) return 'info';
+  switch (job.state) {
+    case 'succeeded':
+      return 'success';
+    case 'failed':
+    case 'interrupted':
+    case 'unknown':
+      return 'error';
+    case 'cancelled':
+    case 'cancel-requested':
+      return 'warning';
+    default:
+      return 'info';
+  }
+}
+
+function renderJobs(
+  target: ParentNode,
+  jobs: readonly JobView[],
+  currentSession: string | null,
+  unavailable: boolean,
+): void {
+  target.append(element('div', 'head', 'Jobs'));
   if (jobs.length === 0) {
-    body.append(element('div', 'note', 'No Tug jobs in this session.'));
+    // A failed request must never look like a tidy "no jobs" answer.
+    if (!unavailable) target.append(element('div', 'note', 'No Tug jobs in this session.'));
     return;
   }
   const shown = [...jobs.filter((job) => job.live), ...jobs.filter((job) => !job.live)].slice(0, 6);
   for (const job of shown) {
     const row = element('div', 'job');
-    const dot = element('span', `dot ${job.live ? 'info' : job.state === 'succeeded' ? 'success' : 'error'}`);
+    const dot = element('span', `dot ${jobTone(job)}`);
     dot.style.marginTop = '4px';
     const command = element('span', 'command', job.command);
     command.title = job.command;
-    const state = element('span', 'state', job.state);
-    const meta = element('div', 'meta', `${job.host}${job.replicaId === undefined ? '' : ` · replica ${job.replicaId}`}`);
+    const state = element('span', 'state', stateLabelOf(job.state));
+    const meta = element('div', 'meta');
+    const metaText = element('span', 'meta-text', `${job.host}${job.replicaId === undefined ? '' : ` · replica ${job.replicaId}`}`);
+    meta.append(metaText);
     row.append(dot, command, state, meta);
     if (currentSession !== null && job.sessionID !== currentSession) {
-      const open = element('button', '', 'Open');
+      const open = element('button', 'open', 'Open');
       open.title = 'Open the session that owns this job';
+      open.setAttribute('aria-label', `Open the session that owns ${job.command}`);
       open.addEventListener('click', () => {
         void host.openSession(job.sessionID).catch(() => {});
       });
-      state.replaceWith(open);
+      meta.append(open);
     }
-    body.append(row);
+    target.append(row);
   }
 }
 
-function renderEmpty(config: ConfigDocuments): void {
+function renderEmpty(target: ParentNode, config: ConfigDocuments): void {
   const hosts = Object.keys(config.hosts?.hosts ?? {}).length;
   const text = hosts === 0
     ? 'No Tug host yet. Add one in Tug settings; after that the agent can run everything.'
     : 'Tug is not initialized for this project. The agent creates it with tug_init; you can also save the form in Tug settings.';
-  body.append(element('div', `note ${hosts === 0 ? 'warning' : ''}`, text));
+  target.append(element('div', `note ${hosts === 0 ? 'warning' : ''}`, text));
   const actions = element('div', 'actions');
   const open = element('button', '', 'Open Tug settings');
   open.addEventListener('click', () => {
     void host.openSurface('plugin:tug').catch(() => {});
   });
   actions.append(open);
-  body.append(actions);
+  target.append(actions);
 }
 
 async function refresh(): Promise<void> {
@@ -206,32 +243,98 @@ async function refresh(): Promise<void> {
   }
   refreshing = true;
   try {
-    body.replaceChildren();
     if (directory === null) {
-      body.append(element('div', 'note', 'Open a project to inspect its Tug hosts.'));
+      lastStatusDirectory = null;
+      lastConfig = null;
+      lastView = null;
+      lastJobs = null;
+      const next = document.createDocumentFragment();
+      next.append(element('div', 'note', 'Open a project to inspect its Tug hosts.'));
+      body.replaceChildren(next);
       return;
     }
-    if (sessionId === null) {
-      body.append(element('div', 'note', 'Open a chat to inspect its Tug jobs.'));
+    if (directory !== lastStatusDirectory) {
+      lastStatusDirectory = directory;
+      lastConfig = null;
+      lastView = null;
+      lastJobs = null;
     }
-    const [config, view, tree] = await Promise.all([
-      serviceGet<ConfigDocuments>(`/config?directory=${encodeURIComponent(directory)}`).catch(() => null),
-      serviceGet<StatusView>(`/status-view?directory=${encodeURIComponent(directory)}`).catch(() => null),
-      sessionId === null ? Promise.resolve({ sessions: [], ids: [] }) : sessionTree(directory).catch(() => ({ sessions: [], ids: [] })),
+    if (sessionId !== lastJobsSession) {
+      lastJobsSession = sessionId;
+      lastJobs = null;
+    }
+    const directoryAtStart = directory;
+    const sessionAtStart = sessionId;
+
+    const [configResult, viewResult, treeResult] = await Promise.allSettled([
+      serviceGet<ConfigDocuments>(`/config?directory=${encodeURIComponent(directory)}`),
+      serviceGet<StatusView>(`/status-view?directory=${encodeURIComponent(directory)}`),
+      sessionId === null
+        ? Promise.resolve<{ sessions: SessionRecord[]; ids: string[] }>({ sessions: [], ids: [] })
+        : sessionTree(directory),
     ]);
-    if (config?.configMissing) {
-      renderEmpty(config);
-      renderStatus(view);
+
+    const warnings: string[] = [];
+    let config = lastConfig;
+    if (configResult.status === 'fulfilled') {
+      config = configResult.value;
+      lastConfig = config;
+    } else {
+      warnings.push(
+        `Tug configuration could not be read: ${messageOf(configResult.reason)}${lastConfig === null ? '' : ' Showing the last result.'}`,
+      );
+    }
+    let view = lastView;
+    if (viewResult.status === 'fulfilled') {
+      view = viewResult.value;
+      lastView = view;
+    } else {
+      warnings.push(
+        `Tug status could not be read: ${messageOf(viewResult.reason)}${lastView === null ? '' : ' Showing the last result.'}`,
+      );
+    }
+    let childIds: string[] = [];
+    if (treeResult.status === 'fulfilled') {
+      childIds = treeResult.value.ids;
+    } else {
+      warnings.push(`Child sessions could not be read: ${messageOf(treeResult.reason)}. Showing this session's jobs only.`);
+    }
+
+    let jobs: readonly JobView[] | null = lastJobs;
+    let jobsUnavailable = false;
+    if (config?.configMissing !== true && sessionId !== null) {
+      const ids = [sessionId, ...childIds.filter((id) => id !== sessionId)];
+      try {
+        const result = await serviceGet<{ jobs?: JobView[] }>(`/session-jobs?session=${encodeURIComponent(ids.join(','))}`);
+        jobs = result.jobs ?? [];
+        lastJobs = jobs;
+      } catch (error) {
+        jobsUnavailable = true;
+        warnings.push(
+          `Tug jobs could not be read: ${messageOf(error)}${jobs === null ? '' : ' Showing the last result.'}`,
+        );
+      }
+    }
+
+    if (directory !== directoryAtStart || sessionId !== sessionAtStart) {
+      again = true;
       return;
     }
-    renderStatus(view);
-    const ids = sessionId === null ? [] : [sessionId, ...tree.ids.filter((id) => id !== sessionId)];
-    const jobs = ids.length === 0
-      ? []
-      : await serviceGet<{ jobs?: JobView[] }>(`/session-jobs?session=${encodeURIComponent(ids.join(','))}`)
-        .then((result) => result.jobs ?? [])
-        .catch(() => []);
-    renderJobs(jobs, sessionId);
+
+    const next = document.createDocumentFragment();
+    for (const warning of warnings) next.append(element('div', 'note warning', warning));
+    if (config?.configMissing) {
+      renderEmpty(next, config);
+      renderStatus(next, view);
+    } else {
+      renderStatus(next, view);
+      if (sessionId === null) {
+        next.append(element('div', 'note', 'Open a chat to inspect its Tug jobs.'));
+      } else {
+        renderJobs(next, jobs ?? [], sessionId, jobsUnavailable);
+      }
+    }
+    body.replaceChildren(next);
   } finally {
     refreshing = false;
     if (again) {
@@ -243,7 +346,9 @@ async function refresh(): Promise<void> {
 }
 
 function size(): void {
-  const height = Math.max(70, Math.min(480, body.scrollHeight + 12));
+  const height = Math.max(140, Math.min(480, body.scrollHeight + 12));
+  if (height === lastHeight) return;
+  lastHeight = height;
   void host.setHeight(height).catch(() => {});
 }
 

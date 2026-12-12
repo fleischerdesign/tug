@@ -36,12 +36,19 @@ $XDG_CONFIG_HOME/tug/
 ```
 
 Use the panel's host form (SSH or iroh, tags, `allow`, pool limits) and project form; it writes the
-same files as `tug init` and never the repository. The host form can scan the SSH host key and show
-its SHA-256 fingerprint; *Trust this host* appends that key to `~/.ssh/known_hosts` only after the
-confirmation. Raw JSON remains under *Advanced*. `tug_init` can create the project file from the
-existing registry without a new target. The panel refuses a stale save and a host removal that
-another project still selects. The agent runs work through the tools; `tug_run` synchronizes first
-when needed, so there is no user-facing sync toggle. A chat without a project uses OpenChamber's
+same files as `tug init` and never the repository. The host form scans the SSH host key, shows its
+SHA-256 fingerprint and whether that key is already in `known_hosts`, and offers *Trust this host*
+only for a key that is not pinned yet. Trust sends the exact fingerprint that was displayed; the
+service rescans and refuses with a clear error if the host no longer offers it, so it cannot pin a
+key the user did not see. *Trust this host* appends that key to `~/.ssh/known_hosts` only after the
+in-page confirmation. Removing a host and renaming an alias also use an in-page two-step
+confirmation: the first click arms the action and names the host (or `old → new` alias), the second
+click within five seconds performs it, and any other click cancels. The frame is sandboxed without
+`allow-modals`, so it uses no native dialog such as `confirm()`. Raw JSON remains under
+*Advanced*. `tug_init` can create the project file from the existing registry without a new target.
+The panel refuses a stale save and a host removal that another project still selects. The agent
+runs work through the tools; `tug_run` synchronizes first when needed, so there is no user-facing
+sync toggle. A chat without a project uses OpenChamber's
 internal chat-data directory; the status section then uses the configured default workspace
 (`tug default <project-dir>`) and names it, or shows “no project selected” when none is set. A real
 unconfigured project gets a short hint that the legacy `tug.json` is not required.
@@ -107,8 +114,10 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
 - 0.21.0 adds the `sessions` capability, sidebar `marks`, the packaged `skills`, and
   `ssh-keyscan`/`ssh-keygen` to the service's declared `exec` scope. That is one re-approval; until
   it is granted the extension is inactive and the plugin stays out of the managed OpenCode config.
-- The host-key flow never accepts a key silently: the panel shows the scanned SHA-256 fingerprint
-  and only the *Trust this host* click appends it to `known_hosts`.
+- The host-key flow never accepts a key silently: the panel shows the scanned SHA-256 fingerprint,
+  offers no *Trust* button for a key that is already pinned, and only the *Trust this host* click
+  appends it to `known_hosts`. The service rescans before writing and refuses when the fingerprint
+  differs from the one the user saw.
 - A panel or Work Status service does not inherit `SSH_AUTH_SOCK`. An SSH probe can therefore fail
   while an agent job, whose request carries the socket, succeeds. The panel reports the probe
   separately and does not block the host on it.
@@ -121,6 +130,9 @@ until the supervisor claims them. `TUG_SUPERVISOR=off` disables the detached pat
   lives in plugin storage and has no mark.
 - The panel is a convenience over the CLI. `--id` binding, `scope:"name"`, `--adopt`,
   `--accept-root`, workspace removal and agent installation stay CLI-only.
+- Both guest surfaces inherit the host's light/dark theme tokens (`--oc-*`) and rem type scale;
+  they set no fixed pixel text sizes. The panel and Work Status frame scroll when the host clamps
+  their height.
 
 ## Build
 

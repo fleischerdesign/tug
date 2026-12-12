@@ -58,8 +58,9 @@ interface ConfigDocuments {
 }
 
 interface ProbeResult {
-  hostKey?: { type?: string; fingerprint?: string; line?: string } | null;
+  hostKey?: { type?: string; fingerprint?: string; line?: string; known?: boolean } | null;
   reachable?: boolean;
+  hostKeyUntrusted?: boolean;
   agentVersion?: string | null;
   doctor?: unknown;
   error?: string;
@@ -72,15 +73,17 @@ const hostsView = document.querySelector<HTMLDivElement>('#hosts')!;
 const attachmentsView = document.querySelector<HTMLDivElement>('#attachments')!;
 const hostsConfig = document.querySelector<HTMLTextAreaElement>('#hosts-config')!;
 const projectConfig = document.querySelector<HTMLTextAreaElement>('#project-config')!;
-const result = document.querySelector<HTMLPreElement>('#result')!;
 const reload = document.querySelector<HTMLButtonElement>('#project-reload')!;
 const saveJson = document.querySelector<HTMLButtonElement>('#save-json')!;
+const jsonError = document.querySelector<HTMLParagraphElement>('#json-error')!;
 const defaultDirectory = document.querySelector<HTMLInputElement>('#default-directory')!;
 const defaultStatus = document.querySelector<HTMLParagraphElement>('#default-status')!;
+const defaultError = document.querySelector<HTMLParagraphElement>('#default-error')!;
 const setDefault = document.querySelector<HTMLButtonElement>('#set-default')!;
 const useProjectDefault = document.querySelector<HTMLButtonElement>('#use-project-default')!;
 const clearDefault = document.querySelector<HTMLButtonElement>('#clear-default')!;
 
+const hostEditing = document.querySelector<HTMLParagraphElement>('#host-editing')!;
 const hostAlias = document.querySelector<HTMLInputElement>('#host-alias')!;
 const hostTransport = document.querySelector<HTMLSelectElement>('#host-transport')!;
 const hostTags = document.querySelector<HTMLInputElement>('#host-tags')!;
@@ -116,20 +119,82 @@ const projectSave = document.querySelector<HTMLButtonElement>('#project-save')!;
 const projectResult = document.querySelector<HTMLPreElement>('#project-result')!;
 
 let currentDirectory: string | null = null;
+let effectiveDirectory: string | null = null;
 let loadVersion = 0;
 let revision: string | null = null;
 let documents: ConfigDocuments | null = null;
 let editingAlias: string | null = null;
 const drafts = new Map<string, { hosts: string; project: string }>();
 
+interface ArmedConfirm {
+  readonly button: HTMLButtonElement;
+  readonly originalText: string;
+  readonly originalLabel: string | null;
+  readonly timer: number;
+  readonly guard?: () => boolean;
+}
+
+let armedConfirm: ArmedConfirm | null = null;
+
+/** Restore the text of an armed button; safe when a re-render already detached it. */
+function disarmConfirm(): void {
+  const armed = armedConfirm;
+  if (armed === null) return;
+  armedConfirm = null;
+  window.clearTimeout(armed.timer);
+  if (armed.button.isConnected) {
+    armed.button.textContent = armed.originalText;
+    if (armed.originalLabel === null) armed.button.removeAttribute('aria-label');
+    else armed.button.setAttribute('aria-label', armed.originalLabel);
+    delete armed.button.dataset.armed;
+  }
+}
+
+/** The in-page two-step confirm: the first click arms, the second click within five seconds acts. */
+function armConfirm(button: HTMLButtonElement, text: string, guard?: () => boolean): void {
+  const originalText = button.textContent ?? '';
+  const originalLabel = button.getAttribute('aria-label');
+  disarmConfirm();
+  button.dataset.armed = 'true';
+  button.textContent = text;
+  button.setAttribute('aria-label', text);
+  const timer = window.setTimeout(() => {
+    if (armedConfirm?.button === button) disarmConfirm();
+  }, 5000);
+  armedConfirm = { button, originalText, originalLabel, timer, ...(guard === undefined ? {} : { guard }) };
+}
+
+/** True only for the second click on the armed button, and only while its guard still holds. */
+function takeArmed(button: HTMLButtonElement): boolean {
+  const armed = armedConfirm;
+  if (armed === null || armed.button !== button) return false;
+  if (armed.guard !== undefined && !armed.guard()) {
+    disarmConfirm();
+    return false;
+  }
+  disarmConfirm();
+  return true;
+}
+
+document.addEventListener('click', (event) => {
+  if (armedConfirm === null) return;
+  if (event.target instanceof Node && armedConfirm.button.contains(event.target)) return;
+  disarmConfirm();
+}, true);
+
 function showNotice(message: string, tone: 'info' | 'warning' | 'error' | 'success' = 'info'): void {
   notice.className = tone === 'error' ? 'error' : tone === 'success' ? 'ok' : tone === 'warning' ? 'warning' : '';
   notice.textContent = message;
 }
 
-function showResult(value: unknown): void {
-  result.hidden = false;
-  result.textContent = typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+function showInlineError(node: HTMLParagraphElement, message: string): void {
+  node.textContent = message;
+  node.hidden = false;
+}
+
+function clearInlineError(node: HTMLParagraphElement): void {
+  node.textContent = '';
+  node.hidden = true;
 }
 
 function parseObject(text: string, what: string): Record<string, unknown> {
@@ -257,6 +322,7 @@ function renderHosts(): void {
     ] as const) {
       const button = document.createElement('button');
       button.textContent = label;
+      button.setAttribute('aria-label', `${label} ${alias}`);
       button.dataset.action = action;
       button.dataset.host = alias;
       if (extra) button.className = extra;
@@ -342,6 +408,7 @@ function renderNotice(): void {
 
 function fill(documentsValue: ConfigDocuments, directory: string): void {
   documents = documentsValue;
+  effectiveDirectory = directory;
   revision = documentsValue.revision;
   const draft = drafts.get(directory);
   hostsConfig.value = draft?.hosts ?? `${JSON.stringify(documentsValue.hosts, null, 2)}\n`;
@@ -375,6 +442,12 @@ async function load(): Promise<void> {
   }
 }
 
+function updateHostFormMode(): void {
+  hostEditing.hidden = editingAlias === null;
+  hostEditing.textContent = editingAlias === null ? '' : `Editing ${editingAlias}`;
+  hostSave.textContent = editingAlias === null ? 'Save host' : 'Save changes';
+}
+
 function hostFormVisible(value: boolean): void {
   const iroh = hostTransport.value === 'iroh';
   hostSshFields.classList.toggle('hidden', iroh);
@@ -382,6 +455,7 @@ function hostFormVisible(value: boolean): void {
   hostProbe.hidden = true;
   hostTrustRow.replaceChildren();
   if (!value) {
+    disarmConfirm();
     hostAlias.value = '';
     hostTags.value = '';
     hostMaxReplicas.value = '';
@@ -393,12 +467,14 @@ function hostFormVisible(value: boolean): void {
     hostAddrs.value = '';
     editingAlias = null;
     for (const checkbox of [allowWorkspace, allowScratch, allowTransfer, allowAttach]) checkbox.checked = true;
+    updateHostFormMode();
   }
 }
 
 function loadHostIntoForm(alias: string): void {
   const entry = documents?.hosts.hosts[alias];
   if (!entry) return;
+  disarmConfirm();
   editingAlias = alias;
   hostAlias.value = alias;
   hostTags.value = (entry.tags ?? []).join(', ');
@@ -418,6 +494,7 @@ function loadHostIntoForm(alias: string): void {
   hostFormVisible(true);
   hostProbe.hidden = true;
   hostTrustRow.replaceChildren();
+  updateHostFormMode();
 }
 
 function readHostForm(): { alias: string; entry: HostEntry } {
@@ -492,30 +569,58 @@ async function saveHost(): Promise<void> {
   showNotice(`Host ${alias} saved.`, 'success');
 }
 
+async function probeAndShow(ssh: string, port: number): Promise<void> {
+  const value = await service('/host-probe', { ssh, port }) as ProbeResult;
+  showProbe(value, ssh, port);
+}
+
 function showProbe(value: ProbeResult, ssh: string, port: number): void {
   const lines: string[] = [];
+  const known = value.hostKey?.known === true;
   if (value.hostKey?.fingerprint) {
-    lines.push(`Host key  ${value.hostKey.type ?? 'key'} ${value.hostKey.fingerprint}`);
+    lines.push(
+      `Host key  ${value.hostKey.type ?? 'key'} ${value.hostKey.fingerprint}${known ? ' · already in known_hosts' : ' · not trusted yet'}`,
+    );
   } else {
     lines.push('Host key  not scanned');
   }
-  lines.push(`SSH       ${value.reachable ? 'reachable' : 'not reachable from the service'}`);
+  if (value.reachable) lines.push('SSH       reachable');
+  else if (value.hostKeyUntrusted) lines.push('SSH       host key not trusted yet');
+  else lines.push('SSH       not reachable from the service');
   if (value.agentVersion) lines.push(`Agent     ${value.agentVersion}`);
   if (value.error) lines.push(`Detail    ${value.error}`);
   if (value.doctor !== undefined) lines.push(`Doctor    ${JSON.stringify(value.doctor)}`);
   hostProbe.hidden = false;
   hostProbe.textContent = lines.join('\n');
   hostTrustRow.replaceChildren();
-  if (value.hostKey?.line) {
+  if (value.hostKey?.line && !known) {
     const trust = document.createElement('button');
     trust.textContent = 'Trust this host';
     trust.addEventListener('click', () => {
       void (async () => {
+        trust.disabled = true;
         try {
-          const trusted = await service('/trust-host', { ssh, port }) as { fingerprint?: string; trusted?: boolean };
-          showNotice(trusted.trusted ? `Host key trusted: ${trusted.fingerprint ?? ''}` : 'Host key was not trusted.', trusted.trusted ? 'success' : 'error');
-          trust.disabled = true;
+          const fingerprint = value.hostKey?.fingerprint;
+          if (!fingerprint) throw new Error('The host key fingerprint is missing; run Check again.');
+          const trusted = await service('/trust-host', { ssh, port, fingerprint }) as {
+            fingerprint?: string;
+            trusted?: boolean;
+            alreadyKnown?: boolean;
+          };
+          if (trusted.trusted) {
+            showNotice(
+              trusted.alreadyKnown
+                ? `Host key was already trusted: ${trusted.fingerprint ?? fingerprint}`
+                : `Host key trusted: ${trusted.fingerprint ?? fingerprint}`,
+              'success',
+            );
+            await probeAndShow(ssh, port);
+          } else {
+            trust.disabled = false;
+            showNotice('Host key was not trusted.', 'error');
+          }
         } catch (error) {
+          trust.disabled = false;
           showNotice(error instanceof Error ? error.message : String(error), 'error');
         }
       })();
@@ -564,6 +669,7 @@ function collectProject(): ProjectFile {
 
 host.onReady((ready) => {
   applyHostReady(ready, document.documentElement);
+  const previousDirectory = effectiveDirectory;
   currentDirectory = ready.directory;
   directoryLabel.textContent = currentDirectory ?? 'Open a project to configure Tug.';
   void loadDefault().then(() => {
@@ -572,19 +678,19 @@ host.onReady((ready) => {
       if (fallback !== '') {
         currentDirectory = fallback;
         directoryLabel.textContent = `Default workspace: ${fallback}`;
-        void load();
       }
-    } else {
-      void load();
     }
+    // A repeated ready (theme switch, reconnect) must not overwrite unsaved edits.
+    if (currentDirectory !== previousDirectory || documents === null) void load();
   });
 });
 
 host.onDirectory((value) => {
   loadVersion += 1;
-  result.hidden = true;
+  disarmConfirm();
   if (value) {
     currentDirectory = value;
+    effectiveDirectory = value;
     directoryLabel.textContent = value;
     void load();
     return;
@@ -592,11 +698,13 @@ host.onDirectory((value) => {
   const fallback = defaultDirectory.value.trim();
   if (fallback !== '') {
     currentDirectory = fallback;
+    effectiveDirectory = fallback;
     directoryLabel.textContent = `Default workspace: ${fallback}`;
     void load();
     return;
   }
   currentDirectory = null;
+  effectiveDirectory = null;
   directoryLabel.textContent = 'Open a project to configure Tug.';
   revision = null;
   documents = null;
@@ -629,8 +737,7 @@ hostCheck.addEventListener('click', () => {
       const ssh = hostSsh.value.trim();
       if (ssh === '') throw new Error('Enter an SSH target first.');
       const port = hostPort.value.trim() === '' ? 22 : Number(hostPort.value);
-      const value = await service('/host-probe', { ssh, port }) as ProbeResult;
-      showProbe(value, ssh, port);
+      await probeAndShow(ssh, port);
     } catch (error) {
       showNotice(error instanceof Error ? error.message : String(error), 'error');
     }
@@ -638,6 +745,13 @@ hostCheck.addEventListener('click', () => {
 });
 
 hostSave.addEventListener('click', () => {
+  if (!takeArmed(hostSave)) {
+    const alias = hostAlias.value.trim();
+    if (editingAlias !== null && alias !== editingAlias) {
+      armConfirm(hostSave, `Rename ${editingAlias} → ${alias}`, () => hostAlias.value.trim() === alias);
+      return;
+    }
+  }
   void saveHost()
     .catch((error: unknown) => showNotice(error instanceof Error ? error.message : String(error), 'error'));
 });
@@ -663,8 +777,7 @@ hostsView.addEventListener('click', (event) => {
     void (async () => {
       try {
         const port = entry.port ?? 22;
-        const value = await service('/host-probe', { ssh: entry.ssh, port }) as ProbeResult;
-        showProbe(value, entry.ssh!, port);
+        await probeAndShow(entry.ssh!, port);
       } catch (error) {
         showNotice(error instanceof Error ? error.message : String(error), 'error');
       } finally {
@@ -674,7 +787,10 @@ hostsView.addEventListener('click', (event) => {
     return;
   }
   if (action === 'remove') {
-    if (!window.confirm(`Remove host ${alias}? Other projects that select it will fail until it is added again.`)) return;
+    if (!takeArmed(button)) {
+      armConfirm(button, `Remove ${alias}?`);
+      return;
+    }
     void (async () => {
       if (!documents) return;
       const hosts = JSON.parse(JSON.stringify(documents.hosts)) as HostsFile;
@@ -733,42 +849,81 @@ reload.addEventListener('click', () => {
 });
 
 setDefault.addEventListener('click', () => {
+  clearInlineError(defaultError);
+  defaultDirectory.removeAttribute('aria-invalid');
   void saveDefault(defaultDirectory.value.trim() || null)
     .then(() => showNotice('Default workspace saved.', 'success'))
-    .catch((error: unknown) => showNotice(error instanceof Error ? error.message : String(error), 'error'));
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      showInlineError(defaultError, message);
+      defaultDirectory.setAttribute('aria-invalid', 'true');
+      showNotice(message, 'error');
+    });
 });
 useProjectDefault.addEventListener('click', () => {
+  clearInlineError(defaultError);
   const project = documents?.workspaceRoot ?? currentDirectory;
   if (!project) {
+    showInlineError(defaultError, 'Open a project first.');
     showNotice('Open a project first.', 'error');
     return;
   }
   void saveDefault(project)
     .then(() => showNotice('This project is now the default workspace.', 'success'))
-    .catch((error: unknown) => showNotice(error instanceof Error ? error.message : String(error), 'error'));
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      showInlineError(defaultError, message);
+      showNotice(message, 'error');
+    });
 });
 clearDefault.addEventListener('click', () => {
+  clearInlineError(defaultError);
   void saveDefault(null)
     .then(() => showNotice('Default workspace cleared.', 'success'))
-    .catch((error: unknown) => showNotice(error instanceof Error ? error.message : String(error), 'error'));
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      showInlineError(defaultError, message);
+      showNotice(message, 'error');
+    });
 });
 
 hostsConfig.addEventListener('input', () => {
   if (currentDirectory) drafts.set(currentDirectory, { hosts: hostsConfig.value, project: projectConfig.value });
+  clearInlineError(jsonError);
+  hostsConfig.removeAttribute('aria-invalid');
 });
 projectConfig.addEventListener('input', () => {
   if (currentDirectory) drafts.set(currentDirectory, { hosts: hostsConfig.value, project: projectConfig.value });
+  clearInlineError(jsonError);
+  projectConfig.removeAttribute('aria-invalid');
 });
 
 saveJson.addEventListener('click', () => {
+  clearInlineError(jsonError);
+  hostsConfig.removeAttribute('aria-invalid');
+  projectConfig.removeAttribute('aria-invalid');
   void (async () => {
     try {
-      const parsedHosts = parseObject(hostsConfig.value, 'Host registry') as unknown as HostsFile;
-      const parsedProject = parseObject(projectConfig.value, 'Project configuration') as unknown as ProjectFile;
+      let parsedHosts: HostsFile;
+      try {
+        parsedHosts = parseObject(hostsConfig.value, 'Host registry') as unknown as HostsFile;
+      } catch (error) {
+        hostsConfig.setAttribute('aria-invalid', 'true');
+        throw error;
+      }
+      let parsedProject: ProjectFile;
+      try {
+        parsedProject = parseObject(projectConfig.value, 'Project configuration') as unknown as ProjectFile;
+      } catch (error) {
+        projectConfig.setAttribute('aria-invalid', 'true');
+        throw error;
+      }
       if (!parsedHosts.hosts || typeof parsedHosts.hosts !== 'object' || Array.isArray(parsedHosts.hosts)) {
+        hostsConfig.setAttribute('aria-invalid', 'true');
         throw new Error('Host registry needs a hosts object.');
       }
       if (typeof parsedProject.name !== 'string' || !parsedProject.name) {
+        projectConfig.setAttribute('aria-invalid', 'true');
         throw new Error('Project configuration needs a name.');
       }
       const saved = await service('/config', {
@@ -779,7 +934,9 @@ saveJson.addEventListener('click', () => {
       if (currentDirectory !== null) fill(saved, currentDirectory);
       showNotice('Local Tug configuration saved. Nothing was written to the repository.', 'success');
     } catch (error) {
-      showNotice(error instanceof Error ? error.message : String(error), 'error');
+      const message = error instanceof Error ? error.message : String(error);
+      showInlineError(jsonError, message);
+      showNotice(message, 'error');
     }
   })();
 });

@@ -7,40 +7,54 @@
   <style>
     :root { color-scheme: light dark; }
     * { box-sizing: border-box; }
-    body { margin: 0; padding: 12px; font: 13px/1.45 var(--oc-font, system-ui, sans-serif); color: var(--oc-foreground, #ddd); background: transparent; }
-    h1 { font-size: 14px; margin: 0 0 4px; }
-    h2 { font-size: 12px; margin: 18px 0 8px; color: var(--oc-muted, #888); text-transform: uppercase; letter-spacing: .08em; }
-    h3 { font-size: 12px; margin: 0 0 6px; }
+    body { margin: 0; padding: 12px; font: 0.9375rem/1.45 var(--oc-font, system-ui, sans-serif); background: transparent; }
+    h1 { font-size: 1rem; margin: 0 0 4px; }
+    h2 { font-size: 0.8125rem; margin: 18px 0 8px; color: var(--oc-muted, #888); text-transform: uppercase; letter-spacing: .08em; }
+    h3 { font-size: 0.8125rem; margin: 0 0 6px; }
     p { margin: 4px 0 10px; color: var(--oc-muted, #888); }
-    code, pre, textarea, input, select { font-family: var(--oc-mono, ui-monospace, monospace); }
+    code, pre { font-family: var(--oc-mono, ui-monospace, monospace); }
+    .mono { font-family: var(--oc-mono, ui-monospace, monospace); }
     code { overflow-wrap: anywhere; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
     .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-    .field > span { color: var(--oc-muted, #888); font-size: 11px; }
-    .host { border: 1px solid var(--oc-border, #333); border-radius: 8px; padding: 9px; margin: 8px 0; }
+    .field > span { color: var(--oc-muted, #888); font-size: 0.75rem; }
+    .host { border: 1px solid var(--oc-border, #333); border-radius: var(--oc-radius); padding: 9px; margin: 8px 0; }
     .host strong { min-width: 80px; }
-    .host small { color: var(--oc-muted, #888); overflow-wrap: anywhere; }
-    .card { border: 1px solid var(--oc-border, #333); border-radius: 8px; padding: 10px; margin: 8px 0; background: var(--oc-muted-surface, #1b1b1b); }
-    button { border: 1px solid var(--oc-border, #333); background: var(--oc-muted-surface, #222); color: inherit; border-radius: 6px; padding: 5px 8px; cursor: pointer; }
+    .host small { color: var(--oc-muted, #888); font-size: 0.75rem; overflow-wrap: anywhere; }
+    .card { border: 1px solid var(--oc-border, #333); border-radius: var(--oc-radius); padding: 10px; margin: 8px 0; background: var(--oc-muted-surface, #1b1b1b); }
+    button { border: 1px solid var(--oc-border, #333); background: var(--oc-muted-surface, #222); color: inherit; border-radius: calc(var(--oc-radius) - 2px); padding: 5px 8px; font: inherit; cursor: pointer; }
     button:hover { background: var(--oc-hover, #333); }
-    button.primary { background: var(--oc-primary, #5b8def); color: var(--oc-primary-foreground, white); border-color: transparent; }
+    button:active { background: var(--oc-active); }
+    button.primary { background: var(--oc-primary); color: var(--oc-primary-fg); border-color: transparent; }
     button.danger { color: var(--oc-error-text, #ef6666); }
+    button[data-armed="true"] { border-color: var(--oc-error); color: var(--oc-error-text, #ef6666); }
     button:disabled { opacity: .5; cursor: default; }
-    textarea, input, select { width: 100%; border: 1px solid var(--oc-border, #333); border-radius: 8px; background: var(--oc-background, #111); color: inherit; padding: 7px; }
+    textarea, input, select { width: 100%; border: 1px solid var(--oc-border, #333); border-radius: calc(var(--oc-radius) - 2px); background: var(--oc-elevated); color: inherit; padding: 7px; font: inherit; }
     textarea { min-height: 90px; resize: vertical; }
     .grow { flex: 1 1 240px; }
-    pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; padding: 8px; border-radius: 6px; background: var(--oc-muted-surface, #222); max-height: 280px; overflow: auto; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 8px 0 0; padding: 8px; border-radius: var(--oc-radius); background: var(--oc-muted-surface, #222); max-height: 280px; overflow: auto; }
     .error { color: var(--oc-error-text, #ef6666); }
     .ok { color: var(--oc-success-text, #5ecb8b); }
     .warning { color: var(--oc-warning-text, #e5b567); }
+    .editing { color: var(--oc-info-text, #6aa9ef); }
     details { margin: 10px 0; }
     summary { cursor: pointer; color: var(--oc-muted, #888); }
     .checks { display: flex; gap: 12px; flex-wrap: wrap; }
     .checks label { display: inline-flex; align-items: center; gap: 5px; color: inherit; }
     .checks input { width: auto; }
+    .group { border: 0; margin: 8px 0 0; padding: 0; min-width: 0; }
+    .group legend { color: var(--oc-muted, #888); font-size: 0.75rem; padding: 0; margin-bottom: 4px; }
     .hidden { display: none !important; }
     .spread { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; }
+    [aria-invalid="true"] { border-color: var(--oc-error); }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible {
+      outline: 2px solid var(--oc-focus);
+      outline-offset: 2px;
+    }
+    @media (pointer: coarse) {
+      input, textarea, select { font-size: max(16px, 0.9375rem); }
+    }
   </style>
 </head>
 <body>
@@ -55,6 +69,7 @@
   <details id="host-editor" open>
     <summary>Add or edit a host</summary>
     <div class="card">
+      <p id="host-editing" class="editing" hidden></p>
       <div class="grid">
         <label class="field"><span>Alias</span><input id="host-alias" spellcheck="false" placeholder="workstation"></label>
         <label class="field"><span>Transport</span><select id="host-transport"><option value="ssh">SSH</option><option value="iroh">iroh</option></select></label>
@@ -71,12 +86,15 @@
         <label class="field"><span>Relay</span><input id="host-relay" spellcheck="false" placeholder="n0, disabled or URL"></label>
         <label class="field"><span>Addresses (comma separated)</span><input id="host-addrs" spellcheck="false" placeholder="ip:port,ip:port"></label>
       </div>
-      <div class="checks" style="margin-top:8px">
-        <label><input id="allow-workspace" type="checkbox" checked> workspace</label>
-        <label><input id="allow-scratch" type="checkbox" checked> scratch</label>
-        <label><input id="allow-transfer" type="checkbox" checked> transfer</label>
-        <label><input id="allow-attach" type="checkbox" checked> attach</label>
-      </div>
+      <fieldset class="group">
+        <legend>Allowed operations</legend>
+        <div class="checks">
+          <label><input id="allow-workspace" type="checkbox" checked> workspace</label>
+          <label><input id="allow-scratch" type="checkbox" checked> scratch</label>
+          <label><input id="allow-transfer" type="checkbox" checked> transfer</label>
+          <label><input id="allow-attach" type="checkbox" checked> attach</label>
+        </div>
+      </fieldset>
       <div class="row" style="margin-top:10px">
         <button id="host-check">Check</button>
         <button id="host-save" class="primary">Save host</button>
@@ -120,27 +138,27 @@
   <h2>Default workspace</h2>
   <p>Used only by projectless chats. It is a real project directory, never a repository file.</p>
   <div class="row">
-    <input id="default-directory" class="grow" spellcheck="false" placeholder="/home/user/dev/project">
+    <input id="default-directory" class="grow" spellcheck="false" aria-label="Default workspace directory" placeholder="/home/user/dev/project">
     <button id="set-default">Set default</button>
     <button id="use-project-default">Use this project</button>
     <button id="clear-default">Clear</button>
   </div>
+  <p id="default-error" class="error" role="alert" hidden></p>
   <p id="default-status"></p>
 
   <details>
     <summary>Advanced JSON</summary>
     <p>The forms above are the normal path. Edit both documents directly only when you know the schema; saving writes the local configuration, never the repository.</p>
-    <h3>Host registry</h3>
-    <textarea id="hosts-config" spellcheck="false" placeholder="Hosts are not configured yet."></textarea>
-    <h3>Project configuration</h3>
-    <textarea id="project-config" spellcheck="false" placeholder="No project configuration yet."></textarea>
+    <h3 id="hosts-config-heading">Host registry</h3>
+    <textarea id="hosts-config" class="mono" aria-labelledby="hosts-config-heading" spellcheck="false" placeholder="Hosts are not configured yet."></textarea>
+    <h3 id="project-config-heading">Project configuration</h3>
+    <textarea id="project-config" class="mono" aria-labelledby="project-config-heading" spellcheck="false" placeholder="No project configuration yet."></textarea>
     <div class="row" style="margin-top:8px">
       <button id="save-json" class="primary">Save JSON</button>
     </div>
+    <p id="json-error" class="error" role="alert" hidden></p>
   </details>
 
-  <h2>Result</h2>
-  <pre id="result" hidden></pre>
   <script src="./main.js"></script>
 </body>
 </html>

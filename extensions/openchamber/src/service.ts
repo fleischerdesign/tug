@@ -44,6 +44,13 @@ import { statusView, type HostProbe } from '../../../src/status-view.js';
 import { readRoutingStatus } from '../../../src/plugin/routing-status.js';
 import { marksFromRecords } from '../../../src/jobs/marks.js';
 import { jobViewsForSessions, readJobRecords } from '../../../src/jobs/records.js';
+import {
+  hostKeyFingerprint,
+  isHostKeyFingerprint,
+  knownHostKey,
+  matchHostKeyFingerprint,
+  preferredHostKey,
+} from '../../../src/host-key.js';
 
 const port = Number(process.env.OPENCHAMBER_SERVICE_PORT || 0);
 const token = process.env.OPENCHAMBER_SERVICE_TOKEN || '';
@@ -336,6 +343,15 @@ async function scanHostKeys(ssh: string, port: number): Promise<HostKey[]> {
   return keys;
 }
 
+/** The keys already pinned for any host; a hashed entry still carries its readable key blob. */
+function knownHostsText(): string {
+  try {
+    return fs.readFileSync(path.join(os.homedir(), '.ssh', 'known_hosts'), 'utf8');
+  } catch {
+    return '';
+  }
+}
+
 async function fingerprintOf(key: HostKey): Promise<string> {
   const temporary = path.join(dataDir, `.hostkey-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
   try {
@@ -350,8 +366,7 @@ async function fingerprintOf(key: HostKey): Promise<string> {
   } finally {
     fs.rmSync(temporary, { force: true });
   }
-  const digest = crypto.createHash('sha256').update(Buffer.from(key.key, 'base64')).digest('base64').replace(/=+$/, '');
-  return `SHA256:${digest}`;
+  return hostKeyFingerprint(key.key);
 }
 
 function sshCommandArgs(ssh: string, port: number, command: string): string[] {
@@ -367,8 +382,9 @@ function sshCommandArgs(ssh: string, port: number, command: string): string[] {
 
 async function probeHost(ssh: string, port: number): Promise<Record<string, unknown>> {
   const keys = await scanHostKeys(ssh, port);
-  const key = keys.find((entry) => entry.type === 'ssh-ed25519') ?? keys[0] ?? null;
+  const key = preferredHostKey(keys);
   const fingerprint = key === null ? null : await fingerprintOf(key);
+  const known = key !== null && knownHostKey(knownHostsText(), key.key);
   const check = await runCommand('ssh', sshCommandArgs(ssh, port, 'tug-agent --version'), 10000);
   let agentVersion: string | null = null;
   let doctor: unknown = null;
@@ -383,25 +399,36 @@ async function probeHost(ssh: string, port: number): Promise<Record<string, unkn
       }
     }
   }
+  // A scanned key plus strict-host-key failure is "not trusted yet", not "unreachable".
+  const hostKeyUntrusted = !check.ok && key !== null && /host key verification failed/i.test(check.stderr);
   return {
-    ...(key === null ? { hostKey: null } : { hostKey: { type: key.type, fingerprint, line: key.line } }),
+    ...(key === null
+      ? { hostKey: null }
+      : { hostKey: { type: key.type, fingerprint, line: key.line, known } }),
     reachable: check.ok,
+    ...(hostKeyUntrusted ? { hostKeyUntrusted: true } : {}),
     agentVersion,
     ...(doctor === null ? {} : { doctor }),
     ...(check.ok ? {} : { error: (check.stderr || 'ssh failed').trim().slice(0, 500) }),
   };
 }
 
-async function trustHost(ssh: string, port: number): Promise<Record<string, unknown>> {
+async function trustHost(ssh: string, port: number, expectedFingerprint: unknown): Promise<Record<string, unknown>> {
+  if (!isHostKeyFingerprint(expectedFingerprint)) {
+    throw new AgentError('INVALID_REQUEST', 'the SHA-256 fingerprint shown for the host key is required before trusting it');
+  }
   const keys = await scanHostKeys(ssh, port);
-  const key = keys.find((entry) => entry.type === 'ssh-ed25519') ?? keys[0] ?? null;
-  if (key === null) return { trusted: false, error: 'no SSH host key was returned' };
-  const fingerprint = await fingerprintOf(key);
+  if (keys.length === 0) return { trusted: false, error: 'no SSH host key was returned' };
+  const scanned = [];
+  for (const key of keys) scanned.push({ key, fingerprint: await fingerprintOf(key) });
+  const match = matchHostKeyFingerprint(scanned, expectedFingerprint);
+  if (!match.ok) throw new AgentError('HOST_KEY_MISMATCH', match.error);
+  const key = match.key;
   const directory = path.join(os.homedir(), '.ssh');
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, 'known_hosts');
   const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '';
-  const known = existing.split(/\r?\n/).some((line) => line.split(/\s+/).includes(key.key));
+  const known = knownHostKey(existing, key.key);
   if (!known) {
     const separator = existing.length > 0 && !existing.endsWith('\n') ? '\n' : '';
     fs.appendFileSync(file, `${separator}${key.line}\n`, { mode: 0o600 });
@@ -411,7 +438,7 @@ async function trustHost(ssh: string, port: number): Promise<Record<string, unkn
       // Windows does not implement POSIX modes.
     }
   }
-  return { trusted: true, fingerprint, line: key.line };
+  return { trusted: true, alreadyKnown: known, fingerprint: match.fingerprint, line: key.line };
 }
 
 type ServiceHostClient = ReturnType<typeof createServiceHost>;
@@ -555,7 +582,7 @@ const server = http.createServer(async (request, response) => {
         const portNumber = portOf(body.port);
         const result = url.pathname === '/host-probe'
           ? await probeHost(ssh, portNumber)
-          : await trustHost(ssh, portNumber);
+          : await trustHost(ssh, portNumber, body.fingerprint);
         return reply(response, 200, { ok: true, result });
       } catch (error) {
         return reply(response, 400, { ok: false, error: errorFields(error) });
