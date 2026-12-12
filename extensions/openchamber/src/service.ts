@@ -49,6 +49,7 @@ import {
   certificateAuthorityForHost,
   formatKnownHostsLine,
   hostKeyFingerprint,
+  hostKeyTypePreference,
   isHostKeyFingerprint,
   knownHostKeyForHost,
   matchHostKeyFingerprint,
@@ -381,6 +382,7 @@ async function sshHostConfig(target: SshTarget, port: number): Promise<SshHostCo
         knownHostsCommand: null,
         proxyJump: null,
         proxyCommand: null,
+        hostKeyAlgorithms: [],
       };
   const names = sshNames(parsed, target.host, port);
   return {
@@ -443,7 +445,13 @@ async function probeHost(target: SshTarget, port: number): Promise<Record<string
   const fingerprint = key === null ? null : await fingerprintOf(key);
   const files = [...config.userKnownHostsFiles, ...config.globalKnownHostsFiles];
   const knownHosts = readKnownHostsFiles(files);
-  const assessment = assessHostKeys(knownHosts, config.lookupHost, config.matchPort, keys);
+  const assessment = assessHostKeys(
+    knownHosts,
+    config.lookupHost,
+    config.matchPort,
+    keys,
+    hostKeyTypePreference(config.hostKeyAlgorithms),
+  );
   const known = key !== null
     && knownHostKeyForHost(knownHosts, config.lookupHost, config.matchPort, key.key);
   const authority = certificateAuthorityForHost(knownHosts, config.lookupHost, config.matchPort);
@@ -564,14 +572,22 @@ async function trustHost(target: SshTarget, port: number, expectedFingerprint: u
   if (line === null) {
     throw new AgentError('INVALID_REQUEST', 'the scanned host key is malformed and cannot be written');
   }
-  const assessment = assessHostKeys(knownHosts, config.lookupHost, config.matchPort, keys);
+  const assessment = assessHostKeys(
+    knownHosts,
+    config.lookupHost,
+    config.matchPort,
+    keys,
+    hostKeyTypePreference(config.hostKeyAlgorithms),
+  );
   if (assessment.revoked !== null) {
     throw new AgentError(
       'HOST_KEY_REVOKED',
       `the host key is marked @revoked in known_hosts (${assessment.revoked.host}); it cannot be trusted until that revocation is removed`,
     );
   }
-  if (knownHostKeyForHost(knownHosts, config.lookupHost, config.matchPort, key.key)) {
+  // Already known only when the assessment's deciding pin is this key; an exact pin of a
+  // non-deciding type does not make the host trusted while ssh would refuse it as changed.
+  if (assessment.known !== null && assessment.known.key === key.key) {
     return { trusted: true, alreadyKnown: true, fingerprint: match.fingerprint, hostSpec: spec, line };
   }
   if (assessment.known !== null) {

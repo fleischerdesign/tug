@@ -234,34 +234,113 @@ export function hostKeyTrustState(knownHosts, host, port, type, key) {
     const pinned = pinnedHostKeysForHost(knownHosts, host, port);
     const known = pinned.some((entry) => entry.key === key);
     const revoked = revokedHostKeyForHost(knownHosts, host, port, type, key);
+    // Prefer the same-type pin when reporting the conflict; a host known only through other
+    // types reports its first pin, matching the canonical-tier rule in assessHostKeys.
+    const sameType = pinned.filter((entry) => entry.type === type);
+    const changedPin = changedHostKey(sameType, key)
+        ?? (sameType.length === 0 ? changedHostKey(pinned, key) : null);
     return {
         known,
         revoked,
-        changed: known || revoked !== null ? null : changedHostKey(pinned, key),
+        changed: known || revoked !== null ? null : changedPin,
     };
 }
 /**
- * Assess every scanned key against this host's pins. A pin of any offered key means the host is
- * known; changed is only reported when no offered key is pinned but something else is.
+ * Map an ssh host-key algorithm name to the known_hosts key type it presents: certificate
+ * variants present their plain type, and the rsa-sha2 names present `ssh-rsa`.
  */
-export function assessHostKeys(knownHosts, host, port, scanned) {
-    const pinned = pinnedHostKeysForHost(knownHosts, host, port);
+function hostKeyTypeForAlgorithm(algorithm) {
+    const base = algorithm.replace(/@openssh\.com$/, '').replace(/-cert-v01$|-cert$/, '');
+    return base === 'rsa-sha2-512' || base === 'rsa-sha2-256' ? 'ssh-rsa' : base;
+}
+/**
+ * The known_hosts key types in the order ssh would negotiate them, from a `HostKeyAlgorithms`
+ * list as reported by `ssh -G`. Duplicates collapse to their first occurrence.
+ */
+export function hostKeyTypePreference(algorithms) {
+    const preference = [];
+    for (const algorithm of algorithms) {
+        const type = hostKeyTypeForAlgorithm(algorithm.trim());
+        if (type !== '' && !preference.includes(type))
+            preference.push(type);
+    }
+    return preference;
+}
+/** OpenSSH's default plain-key ranking, used when no configured preference is known. */
+function defaultHostKeyRank(type) {
+    switch (hostKeyTypeForAlgorithm(type)) {
+        case 'ssh-ed25519': return 0;
+        case 'ecdsa-sha2-nistp256': return 1;
+        case 'ecdsa-sha2-nistp384': return 2;
+        case 'ecdsa-sha2-nistp521': return 3;
+        case 'ssh-rsa': return 4;
+        default: return 5;
+    }
+}
+/**
+ * The scanned keys in the order ssh would consider them: the configured preference when one is
+ * known (types ssh would not negotiate drop out), otherwise the default ranking, stable within
+ * a rank. A preference that excludes every scanned type falls back to the default ranking.
+ */
+function candidateKeysInOrder(scanned, preference) {
+    const indexed = scanned.map((key, index) => ({ key, index }));
+    if (preference.length > 0) {
+        const rank = new Map(preference.map((type, position) => [type, position]));
+        const configured = indexed
+            .filter(({ key }) => rank.has(hostKeyTypeForAlgorithm(key.type)))
+            .sort((a, b) => rank.get(hostKeyTypeForAlgorithm(a.key.type)) - rank.get(hostKeyTypeForAlgorithm(b.key.type)) || a.index - b.index);
+        if (configured.length > 0)
+            return configured.map(({ key }) => key);
+    }
+    return indexed
+        .sort((a, b) => defaultHostKeyRank(a.key.type) - defaultHostKeyRank(b.key.type) || a.index - b.index)
+        .map(({ key }) => key);
+}
+/**
+ * Assess the scanned keys the way ssh decides, verified against a live sshd on a non-default
+ * port (OpenSSH 10.6p2): candidates are considered in negotiation preference order. In the
+ * canonical tier the first candidate whose type is pinned decides — an exact pin is known, a
+ * different pin of that type is changed, even when a later type is pinned exactly. When no
+ * candidate type is pinned but the canonical tier is non-empty, the host is known through other
+ * types and the first candidate is changed. The bare-host fallback decides on the first
+ * candidate alone: an exact bare pin is known; anything else is reported changed (portless),
+ * where ssh itself only says the host is unknown — refusing more is deliberate.
+ */
+export function assessHostKeys(knownHosts, host, port, scanned, preference = []) {
     let revoked = null;
     for (const key of scanned) {
         revoked = revokedHostKeyForHost(knownHosts, host, port, key.type, key.key);
         if (revoked !== null)
             break;
     }
+    const candidates = candidateKeysInOrder(scanned, preference);
+    if (candidates.length === 0)
+        return { known: null, revoked, changed: null };
+    const { canonical, bare } = classifyPinnedHostKeys(knownHosts, host, port);
+    const canonicalTier = canonical.length > 0;
+    const tier = canonicalTier ? canonical : bare;
     let known = null;
-    for (const key of scanned) {
-        known = pinned.find((entry) => entry.key === key.key) ?? null;
-        if (known !== null)
+    let changed = null;
+    if (canonicalTier) {
+        for (const candidate of candidates) {
+            const pinsOfType = tier.filter((entry) => entry.type === candidate.type);
+            if (pinsOfType.length === 0)
+                continue;
+            known = pinsOfType.find((entry) => entry.key === candidate.key) ?? null;
+            changed = known === null ? pinsOfType[0] : null;
             break;
+        }
+        if (known === null && changed === null)
+            changed = tier[0];
     }
-    const changed = known === null && revoked === null && scanned.length > 0 && pinned.length > 0
-        ? pinned[0]
-        : null;
-    return { known, revoked, changed };
+    else {
+        const first = candidates[0];
+        known = tier.find((entry) => entry.type === first.type && entry.key === first.key) ?? null;
+        if (known === null && tier.length > 0) {
+            changed = tier.find((entry) => entry.type === first.type) ?? tier[0];
+        }
+    }
+    return { known, revoked, changed: revoked === null ? changed : null };
 }
 /** The trust route's branch order: revoked wins, then an exact pin, then a changed key. */
 export function hostKeyTrustAction(knownHosts, host, port, type, key) {

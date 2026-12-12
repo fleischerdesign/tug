@@ -34,6 +34,8 @@ export interface SshConfig {
   readonly knownHostsCommand: string | null;
   readonly proxyJump: string | null;
   readonly proxyCommand: string | null;
+  /** The `HostKeyAlgorithms` list, in ssh's preference order; empty when ssh -G did not report it. */
+  readonly hostKeyAlgorithms: string[];
 }
 
 /** A config value where `none` and empty both mean "not set". */
@@ -73,6 +75,10 @@ export function parseSshConfig(output: string): SshConfig {
     knownHostsCommand: optionalOption(values.get('knownhostscommand')),
     proxyJump: optionalOption(values.get('proxyjump')),
     proxyCommand: optionalOption(values.get('proxycommand')),
+    hostKeyAlgorithms: (values.get('hostkeyalgorithms') ?? '')
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== ''),
   };
 }
 

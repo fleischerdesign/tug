@@ -59,6 +59,10 @@ export function parseSshConfig(output) {
         knownHostsCommand: optionalOption(values.get('knownhostscommand')),
         proxyJump: optionalOption(values.get('proxyjump')),
         proxyCommand: optionalOption(values.get('proxycommand')),
+        hostKeyAlgorithms: (values.get('hostkeyalgorithms') ?? '')
+            .split(',')
+            .map((entry) => entry.trim())
+            .filter((entry) => entry !== ''),
     };
 }
 /** Characters OpenSSH refuses in a known_hosts host field. */
